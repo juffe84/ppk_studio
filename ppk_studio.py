@@ -87,6 +87,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_mask": "15",
     "ppk_tr": "",
     "ppk_delta_h": True,
+    "ppk_extra_dh": "0.0",
+    "ppk_atmo": "Auto",
+    "ppk_atx_path": "",
 }
 
 
@@ -199,6 +202,33 @@ def find_rtklib_binary(name: str, custom_dir: Optional[str] = None) -> Optional[
         found = shutil.which(exe)
         if found:
             return found
+    return None
+
+
+def find_antenna_atx(custom_path: Optional[str] = None) -> Optional[str]:
+    """Locate IGS/RTKLIB ANTEX (.atx) antenna phase center calibration file."""
+    cands: List[pathlib.Path] = []
+    if custom_path:
+        cands.append(pathlib.Path(custom_path).expanduser())
+    if getattr(sys, "frozen", False):
+        exe_dir = pathlib.Path(sys.executable).resolve().parent
+        cands.extend([exe_dir / "bin" / "igs14.atx", exe_dir / "igs14.atx"])
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cands.extend([pathlib.Path(meipass) / "bin" / "igs14.atx", pathlib.Path(meipass) / "igs14.atx"])
+    here = pathlib.Path(__file__).resolve().parent
+    cands.extend(
+        [
+            here / "bin" / "igs14.atx",
+            here / "igs14.atx",
+            WORK_DIR / "igs14.atx",
+            pathlib.Path.home() / "Documents" / "RTKLIB" / "data" / "ant" / "igs14.atx",
+            pathlib.Path.home() / "RTKLIB" / "data" / "ant" / "igs14.atx",
+        ]
+    )
+    for c in cands:
+        if c.is_file():
+            return str(c)
     return None
 
 
@@ -1023,28 +1053,123 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
 
     use_delta_h = bool(params.get("apply_delta_h", True))
     dh, de, dn = base_hdr.get("delta_hen", [0.0, 0.0, 0.0])
-    if use_delta_h and (abs(dh) > 1e-5 or abs(de) > 1e-5 or abs(dn) > 1e-5):
-        ref_xyz = apply_enu_offset_to_ecef(base_xyz[0], base_xyz[1], base_xyz[2], de, dn, dh)
+    extra_dh = float(params.get("extra_delta_h") or 0.0)
+    total_dh = (dh if use_delta_h else 0.0) + extra_dh
+    total_de = de if use_delta_h else 0.0
+    total_dn = dn if use_delta_h else 0.0
+    if abs(total_dh) > 1e-5 or abs(total_de) > 1e-5 or abs(total_dn) > 1e-5:
+        ref_xyz = apply_enu_offset_to_ecef(base_xyz[0], base_xyz[1], base_xyz[2], total_de, total_dn, total_dh)
     else:
         ref_xyz = (base_xyz[0], base_xyz[1], base_xyz[2])
 
+    baseline_km = 0.0
+    if rover_hdr.get("approx_xyz") and any(abs(v) > 1.0 for v in rover_hdr["approx_xyz"]):
+        rx, ry, rz = rover_hdr["approx_xyz"]
+        baseline_km = math.sqrt((rx - ref_xyz[0]) ** 2 + (ry - ref_xyz[1]) ** 2 + (rz - ref_xyz[2]) ** 2) / 1000.0
+
+    dur_s = 0.0
+    if rover_hdr.get("first_obs") and rover_hdr.get("last_obs"):
+        try:
+            t1 = dt.datetime.strptime(rover_hdr["first_obs"], "%Y-%m-%d %H:%M:%S")
+            t2 = dt.datetime.strptime(rover_hdr["last_obs"], "%Y-%m-%d %H:%M:%S")
+            dur_s = (t2 - t1).total_seconds()
+        except Exception:
+            pass
+
+    atmo_choice = str(params.get("atmo_mode") or "Auto")
+    if atmo_choice.startswith("Pitkä"):
+        ionoopt, tropopt = "est-stec", "est-ztd"
+    elif atmo_choice.startswith("Lyhyt"):
+        ionoopt, tropopt = "brdc", "saas"
+    else:
+        # Use est-stec + est-ztd only for long baselines (>= 15 km) with enough convergence time (>= 15 min)
+        if baseline_km >= 15.0 and dur_s >= 900.0:
+            ionoopt, tropopt = "est-stec", "est-ztd"
+        else:
+            ionoopt, tropopt = "brdc", "saas"
+
+    atx_path = find_antenna_atx(params.get("atx_path") or None)
     systems = str(params.get("systems") or "G,E")
     elev_mask = str(params.get("elev_mask") or "15")
     pos_llh = job_dir / "solution_llh.pos"
     pos_xyz = job_dir / "solution_xyz.pos"
 
+    conf_path = job_dir / "ppk.conf"
+    conf_lines = [
+        "pos1-posmode       =static",
+        "pos1-frequency     =l1+l2",
+        "pos1-soltype       =combined",
+        f"pos1-elmask        ={elev_mask}",
+        "pos1-dynamics      =off",
+        "pos1-tidecorr      =solid",
+        f"pos1-ionoopt       ={ionoopt}",
+        f"pos1-tropopt       ={tropopt}",
+        "pos1-sateph        =brdc",
+        "pos1-navsys        =9",
+        "pos2-armode        =continuous",
+        "pos2-gloarmode     =off",
+        "pos2-bdsarmode     =off",
+        "pos2-arfilter      =on",
+        "pos2-arthres       =3.0",
+        "pos2-arlockcnt     =5",
+        f"pos2-arelmask      ={elev_mask}",
+        "pos2-arminfix      =10",
+        f"pos2-elmaskhold    ={elev_mask}",
+        "pos2-aroutcnt      =20",
+        "pos2-slipthres     =0.05",
+        "pos2-maxage        =30",
+        "pos2-rejphase      =2",
+        "pos2-rejcode       =10",
+        "pos2-niter         =1",
+        "out-solformat      =llh",
+        "out-outhead        =on",
+        "out-outopt         =on",
+        "out-timesys        =gpst",
+        "out-timeform       =hms",
+        "out-height         =ellipsoidal",
+        "out-solstatic      =all",
+        "stats-eratio1      =300",
+        "stats-eratio2      =300",
+        "stats-errphase     =0.005",
+        "stats-errphaseel   =0.005",
+        "stats-errphasebl   =0",
+        "stats-errdoppler   =1",
+        "stats-stdbias      =30",
+        "stats-stdiono      =0.03",
+        "stats-stdtrop      =0.3",
+        "stats-prnaccelh    =3",
+        "stats-prnaccelv    =1",
+        "stats-prnbias      =0.0001",
+        "stats-prniono      =0.001",
+        "stats-prntrop      =0.0001",
+        "stats-clkstab      =5e-12",
+        "ant1-postype       =llh",
+        "ant1-pos1          =0",
+        "ant1-pos2          =0",
+        "ant1-pos3          =0",
+        f"ant1-anttype       ={'*' if atx_path else ''}",
+        "ant1-antdele       =0",
+        "ant1-antdeln       =0",
+        "ant1-antdelu       =0",
+        "ant2-postype       =xyz",
+        f"ant2-pos1          ={ref_xyz[0]:.4f}",
+        f"ant2-pos2          ={ref_xyz[1]:.4f}",
+        f"ant2-pos3          ={ref_xyz[2]:.4f}",
+        f"ant2-anttype       ={'*' if atx_path else ''}",
+        "ant2-antdele       =0",
+        "ant2-antdeln       =0",
+        "ant2-antdelu       =0",
+        f"file-rcvantfile    ={atx_path or ''}",
+    ]
+    conf_path.write_text("\n".join(conf_lines) + "\n", encoding="utf-8")
+
     common_args = [
+        "-k",
+        str(conf_path),
         "-r",
         f"{ref_xyz[0]:.4f}",
         f"{ref_xyz[1]:.4f}",
         f"{ref_xyz[2]:.4f}",
-        "-p",
-        "3",
-        "-m",
-        elev_mask,
-        "-f",
-        "2",
-        "-c",
         "-sys",
         systems,
     ]
@@ -1069,22 +1194,45 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
         raise RuntimeError(f"rnx2rtkp (XYZ) epäonnistui:\n{res_xyz.stderr or res_xyz.stdout}")
 
     q_counts: Dict[int, int] = {}
+    ratios: List[float] = []
+    bad_spans: List[Tuple[str, str, int]] = []
+    cur_bad_start: Optional[str] = None
+    cur_bad_end: Optional[str] = None
+    cur_bad_q = 0
     last_llh: Optional[List[str]] = None
+
     for line in pos_llh.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line or line.startswith("%"):
             continue
         cols = line.split()
         if len(cols) >= 14:
+            ts = f"{cols[0]} {cols[1][:8]}"
             q = int(cols[5])
+            rat = float(cols[14]) if len(cols) > 14 else 0.0
             q_counts[q] = q_counts.get(q, 0) + 1
+            if q == 1:
+                ratios.append(rat)
+            if q != 1:
+                if cur_bad_start is None:
+                    cur_bad_start = ts
+                    cur_bad_q = q
+                cur_bad_end = ts
+            else:
+                if cur_bad_start is not None:
+                    bad_spans.append((cur_bad_start, cur_bad_end or cur_bad_start, cur_bad_q))
+                    cur_bad_start = None
             last_llh = cols
+    if cur_bad_start is not None:
+        bad_spans.append((cur_bad_start, cur_bad_end or cur_bad_start, cur_bad_q))
 
+    xyz_rows: List[Tuple[float, float, float, int]] = []
     last_xyz: Optional[List[str]] = None
     for line in pos_xyz.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line or line.startswith("%"):
             continue
         cols = line.split()
         if len(cols) >= 14:
+            xyz_rows.append((float(cols[2]), float(cols[3]), float(cols[4]), int(cols[5])))
             last_xyz = cols
 
     if not last_llh or not last_xyz:
@@ -1100,6 +1248,17 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
     total_ep = sum(q_counts.values())
     fix_ep = q_counts.get(1, 0)
     sol_xyz = [float(last_xyz[2]), float(last_xyz[3]), float(last_xyz[4])]
+
+    fix_xyz = [(x, y, z) for x, y, z, q in xyz_rows if q == 1]
+    spread_mm = {"e_mm": 0.0, "n_mm": 0.0, "u_mm": 0.0}
+    if len(fix_xyz) > 1:
+        es, ns, us = [], [], []
+        for x, y, z in fix_xyz:
+            de_m, dn_m, du_m = ecef_diff_to_enu(sol_xyz[0], sol_xyz[1], sol_xyz[2], x, y, z)
+            es.append(abs(de_m) * 1000.0)
+            ns.append(abs(dn_m) * 1000.0)
+            us.append(abs(du_m) * 1000.0)
+        spread_mm = {"e_mm": round(max(es), 2), "n_mm": round(max(ns), 2), "u_mm": round(max(us), 2)}
 
     enu_diff_mm = None
     if rover_hdr.get("approx_xyz") and any(abs(v) > 1.0 for v in rover_hdr["approx_xyz"]):
@@ -1119,10 +1278,21 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
         "base_header": base_hdr,
         "ref_xyz_used": [round(v, 4) for v in ref_xyz],
         "delta_h_applied": use_delta_h,
+        "total_dh_m": round(total_dh, 4),
+        "atx_used": atx_path or "",
+        "ionoopt": ionoopt,
+        "tropopt": tropopt,
+        "baseline_km": round(baseline_km, 2),
         "total_epochs": total_ep,
         "fix_epochs": fix_ep,
         "fix_pct": round(100.0 * fix_ep / max(total_ep, 1), 2),
         "q_counts": q_counts,
+        "quality": {
+            "min_ratio": round(min(ratios), 2) if ratios else 0.0,
+            "mean_ratio": round(sum(ratios) / len(ratios), 2) if ratios else 0.0,
+            "max_spread_mm": spread_mm,
+            "bad_spans": bad_spans[:10],
+        },
         "solution": {
             "lat": float(last_llh[2]),
             "lon": float(last_llh[3]),
@@ -1816,15 +1986,33 @@ class PpkStudioWindow(QMainWindow):
         opt_row.setSpacing(10)
         self.cmb_sys = QComboBox()
         self.cmb_sys.addItems(["G,E", "G,E,C", "G,R,E,C"])
+        self.cmb_atmo = QComboBox()
+        self.cmb_atmo.addItems(["Auto", "Lyhyt (brdc + saas)", "Pitkä (est-stec + est-ztd)"])
         self.ed_mask = QLineEdit()
+        self.ed_extra_dh = QLineEdit()
+        self.ed_extra_dh.setPlaceholderText("0.000")
         self.ed_tr = QLineEdit()
         self.ed_tr.setPlaceholderText("valinnainen: YYYY/MM/DD HH:MM:SS")
-        self.chk_delta_h = QCheckBox("Lisää tukiaseman ANTENNA: DELTA H (SWEPOS / MML)")
+        self.chk_delta_h = QCheckBox("Lisää tukiaseman RINEX ANTENNA: DELTA H (SWEPOS / MML)")
         opt_row.addLayout(self._field("Konstellaatiot", self.cmb_sys))
+        opt_row.addLayout(self._field("Atmosfäärimalli", self.cmb_atmo))
         opt_row.addLayout(self._field("Elevaatiomaski (°)", self.ed_mask))
+        opt_row.addLayout(self._field("Lisä-antennikorkeus (m)", self.ed_extra_dh))
         opt_row.addLayout(self._field("RTCM3-aika", self.ed_tr))
         il.addLayout(opt_row)
-        il.addWidget(self.chk_delta_h)
+
+        atx_row = QHBoxLayout()
+        atx_found = find_antenna_atx(self.cfg.get("ppk_atx_path"))
+        self.lbl_atx = QLabel(
+            f"Antennikalibrointi (.atx): {pathlib.Path(atx_found).name}"
+            if atx_found
+            else "Antennikalibrointi (.atx): ei löydy"
+        )
+        self.lbl_atx.setObjectName("BadgeOk" if atx_found else "BadgeWarn")
+        atx_row.addWidget(self.chk_delta_h)
+        atx_row.addStretch(1)
+        atx_row.addWidget(self.lbl_atx)
+        il.addLayout(atx_row)
 
         act_row = QHBoxLayout()
         self.btn_solve = QPushButton("▶ Laske tarkat koordinaatit (RTKLIB)")
@@ -1943,7 +2131,11 @@ class PpkStudioWindow(QMainWindow):
         idx = self.cmb_sys.findText(c.get("ppk_systems", "G,E"))
         if idx >= 0:
             self.cmb_sys.setCurrentIndex(idx)
+        idx_atmo = self.cmb_atmo.findText(c.get("ppk_atmo", "Auto"))
+        if idx_atmo >= 0:
+            self.cmb_atmo.setCurrentIndex(idx_atmo)
         self.ed_mask.setText(str(c.get("ppk_mask", "15")))
+        self.ed_extra_dh.setText(str(c.get("ppk_extra_dh", "0.0")))
         self.ed_tr.setText(c.get("ppk_tr", ""))
         self.chk_delta_h.setChecked(bool(c.get("ppk_delta_h", True)))
 
@@ -1980,7 +2172,9 @@ class PpkStudioWindow(QMainWindow):
                 "base_paths": [l.strip() for l in self.txt_base_paths.toPlainText().splitlines() if l.strip()],
                 "nav_paths": [l.strip() for l in self.txt_nav_paths.toPlainText().splitlines() if l.strip()],
                 "ppk_systems": self.cmb_sys.currentText(),
+                "ppk_atmo": self.cmb_atmo.currentText(),
                 "ppk_mask": self.ed_mask.text().strip(),
+                "ppk_extra_dh": self.ed_extra_dh.text().strip(),
                 "ppk_tr": self.ed_tr.text().strip(),
                 "ppk_delta_h": self.chk_delta_h.isChecked(),
             }
@@ -2383,9 +2577,12 @@ class PpkStudioWindow(QMainWindow):
             "base_paths": self.txt_base_paths.toPlainText().splitlines(),
             "nav_paths": self.txt_nav_paths.toPlainText().splitlines(),
             "systems": self.cmb_sys.currentText(),
+            "atmo_mode": self.cmb_atmo.currentText(),
             "elev_mask": self.ed_mask.text().strip(),
+            "extra_delta_h": float(self.ed_extra_dh.text().strip() or 0.0),
             "rtcm_time": self.ed_tr.text().strip(),
             "apply_delta_h": self.chk_delta_h.isChecked(),
+            "atx_path": self.cfg.get("ppk_atx_path") or "",
         }
         self.btn_solve.setEnabled(False)
         self.pbar.setVisible(True)
@@ -2428,15 +2625,30 @@ class PpkStudioWindow(QMainWindow):
             self.ed_copy_llh.setText(f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f}")
             self.ed_copy_dms.setText(dms_str)
 
+            q_map = res.get("q_counts", {})
+            qual = res.get("quality", {})
+            sp = qual.get("max_spread_mm", {})
+            atx_name = pathlib.Path(res["atx_used"]).name if res.get("atx_used") else "ei käytössä"
             lines = [
                 f"GPS Dec (Lat, Lon, H): {s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f} m",
                 f"GPS DDM (Deg Min)    : {ddm_str}",
                 f"GPS DMS (Deg Min Sec): {dms_str}",
                 f"ECEF XYZ             : {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f} m",
-                f"Tukiasema ARP        : {res['ref_xyz_used']} ({'DELTA H lisätty' if res['delta_h_applied'] else 'ilman DELTA H'})",
-                f"LLH-tiedosto         : {res['pos_llh_file']}",
-                f"XYZ-tiedosto         : {res['pos_xyz_file']}",
+                f"Kantaväli / Malli    : {res.get('baseline_km', 0.0)} km · {res.get('ionoopt')} + {res.get('tropopt')} · solid tide · ATX: {atx_name}",
+                f"Tukiasema ARP        : {res['ref_xyz_used']} (DELTA H + lisä = {res.get('total_dh_m', 0.0)} m)",
+                f"Laaturaportti        : Q1(FIX)={q_map.get(1,0)}, Q2(Float)={q_map.get(2,0)}, Q5(Single)={q_map.get(5,0)} | Min/Ka ratio={qual.get('min_ratio')}/{qual.get('mean_ratio')} | Max heilahdus E/N/U={sp.get('e_mm',0)}/{sp.get('n_mm',0)}/{sp.get('u_mm',0)} mm",
             ]
+            if qual.get("bad_spans"):
+                spans_txt = "; ".join(f"Q={q} ({a} – {b})" for a, b, q in qual["bad_spans"])
+                lines.append(f"Heikommat välit      : {spans_txt}")
+            else:
+                lines.append("Heikommat välit      : Ei yhtään (koko jakso Q=1 FIX)")
+            lines.extend(
+                [
+                    f"LLH-tiedosto         : {res['pos_llh_file']}",
+                    f"XYZ-tiedosto         : {res['pos_xyz_file']}",
+                ]
+            )
             self.txt_ppk_log.setPlainText("\n".join(lines))
 
         def err(msg: str) -> None:
