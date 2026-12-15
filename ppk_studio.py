@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """
-GNSS PPK Studio — Cross-platform (Windows / Linux / macOS) desktop application
-for GNSS static post-processing (RTKLIB), SWEPOS Open FTP downloads, Finnish MML
-RINEX data, and built-in NTRIP stream recording (str2str).
-
-Zero third-party Python dependencies (Python 3.8+ standard library + tkinter).
+GNSS PPK Studio — Cross-platform (Windows / Linux / macOS) modern desktop
+application for GNSS static post-processing (RTKLIB), SWEPOS Open FTP,
+Finnish MML RINEX .zip packages, and NTRIP stream recording (str2str).
 """
 
 from __future__ import annotations
@@ -14,6 +12,7 @@ import base64
 import datetime as dt
 import ftplib
 import gzip
+import json
 import math
 import os
 import pathlib
@@ -27,12 +26,90 @@ import time
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 
 
 APP_TITLE = "GNSS PPK Studio"
 WORK_DIR = pathlib.Path.home() / "gnss_ppk_studio"
+CONFIG_PATH = WORK_DIR / "config.json"
+
+
+# ---------------------------------------------------------------------------
+# Persistent local configuration (stored only on user's machine)
+# ---------------------------------------------------------------------------
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "ntrip_host": "",
+    "ntrip_port": "2101",
+    "ntrip_mount": "",
+    "ntrip_user": "",
+    "ntrip_pass": "",
+    "ntrip_dir": str(WORK_DIR / "recordings"),
+    "ntrip_file": "stream.rtcm3",
+    "ntrip_daily": False,
+    "ntrip_gga": False,
+    "ntrip_lat": "0.0",
+    "ntrip_lon": "0.0",
+    "ntrip_hgt": "0.0",
+    "ftp_host": "swepos-open.lantmateriet.se",
+    "ftp_user": "",
+    "ftp_pass": "",
+    "ftp_station": "0LUL00SWE",
+    "ftp_year": str(dt.datetime.now(dt.timezone.utc).year),
+    "ftp_doy": "",
+    "rover_path": "",
+    "base_paths": [],
+    "nav_paths": [],
+    "ppk_systems": "G,E",
+    "ppk_mask": "15",
+    "ppk_tr": "",
+    "ppk_delta_h": True,
+}
+
+
+def load_config() -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        if CONFIG_PATH.is_file():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    try:
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(CONFIG_PATH, 0o600)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -44,7 +121,6 @@ _WGS84_E2 = _WGS84_F * (2.0 - _WGS84_F)
 
 
 def ecef_to_llh(x: float, y: float, z: float) -> Tuple[float, float, float]:
-    """Convert ECEF (m) to geodetic lat (deg), lon (deg), ellipsoidal height (m)."""
     lon = math.atan2(y, x)
     p = math.hypot(x, y)
     lat = math.atan2(z, p * (1.0 - _WGS84_E2))
@@ -62,7 +138,6 @@ def ecef_to_llh(x: float, y: float, z: float) -> Tuple[float, float, float]:
 def apply_enu_offset_to_ecef(
     x: float, y: float, z: float, de: float, dn: float, du: float
 ) -> Tuple[float, float, float]:
-    """Shift an ECEF coordinate by local (East, North, Up) offset in meters."""
     lat_deg, lon_deg, _ = ecef_to_llh(x, y, z)
     lat = math.radians(lat_deg)
     lon = math.radians(lon_deg)
@@ -77,7 +152,6 @@ def apply_enu_offset_to_ecef(
 def ecef_diff_to_enu(
     x_ref: float, y_ref: float, z_ref: float, x: float, y: float, z: float
 ) -> Tuple[float, float, float]:
-    """Return (East, North, Up) vector in meters from ref to target."""
     lat_deg, lon_deg, _ = ecef_to_llh(x_ref, y_ref, z_ref)
     lat = math.radians(lat_deg)
     lon = math.radians(lon_deg)
@@ -94,7 +168,6 @@ def ecef_diff_to_enu(
 # RTKLIB binary discovery
 # ---------------------------------------------------------------------------
 def find_rtklib_binary(name: str, custom_dir: Optional[str] = None) -> Optional[str]:
-    """Locate rnx2rtkp / convbin / str2str across Windows, Linux, and macOS."""
     exe_names = [f"{name}.exe", name] if os.name == "nt" else [name]
     search_dirs: List[pathlib.Path] = []
     if custom_dir:
@@ -130,11 +203,9 @@ def find_rtklib_binary(name: str, custom_dir: Optional[str] = None) -> Optional[
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Hatanaka CRINEX (CRX -> RNX) decompressor
+# Archive & CRINEX helpers
 # ---------------------------------------------------------------------------
 class _DiffArc:
-    """Polynomial differential integrator used by Hatanaka CRINEX."""
-
     __slots__ = ("order", "state")
 
     def __init__(self) -> None:
@@ -199,25 +270,17 @@ def _update_char_diff(prev: str, diff_line: str) -> str:
 
 
 def decompress_crx_text(crx_text: str) -> str:
-    """Decompress CRINEX 3.0 (or 1.0/2.0) text to standard RINEX observation text."""
     lines = crx_text.splitlines()
-    if not lines:
-        return ""
-
-    first = lines[0]
-    if "COMPACT RINEX FORMAT" not in first:
+    if not lines or "COMPACT RINEX FORMAT" not in lines[0]:
         return crx_text
 
-    crx_ver = first[:20].strip()
-    is_crx3 = crx_ver.startswith("3")
-
+    is_crx3 = lines[0][:20].strip().startswith("3")
     out_lines: List[str] = []
     sys_obs_counts: Dict[str, int] = {}
     rinex_obs_count_v2 = 0
     idx = 0
     n_lines = len(lines)
 
-    cur_sys: Optional[str] = None
     while idx < n_lines:
         line = lines[idx]
         idx += 1
@@ -225,13 +288,10 @@ def decompress_crx_text(crx_text: str) -> str:
         if label in ("CRINEX VERS   / TYPE", "CRINEX PROG / DATE"):
             continue
         out_lines.append(line)
-        if label == "SYS / # / OBS TYPES":
-            if line[0] != " ":
-                cur_sys = line[0]
-                sys_obs_counts[cur_sys] = int(line[3:6].strip())
-        elif label == "# / TYPES OF OBSERV":
-            if line[:6].strip():
-                rinex_obs_count_v2 = int(line[:6].strip())
+        if label == "SYS / # / OBS TYPES" and line[0] != " ":
+            sys_obs_counts[line[0]] = int(line[3:6].strip())
+        elif label == "# / TYPES OF OBSERV" and line[:6].strip():
+            rinex_obs_count_v2 = int(line[:6].strip())
         if label == "END OF HEADER":
             break
 
@@ -329,8 +389,7 @@ def decompress_crx_text(crx_text: str) -> str:
                         clk_arc.reset(int(ord_s.strip() or "0"), int(val_s.strip()))
                     else:
                         clk_arc.step(int(clk_line.strip()))
-            first_row = epoch_buf[:32] + "".join(sats[:12])
-            out_lines.append(first_row)
+            out_lines.append(epoch_buf[:32] + "".join(sats[:12]))
             for off in range(12, len(sats), 12):
                 out_lines.append(" " * 32 + "".join(sats[off : off + 12]))
             n_obs = rinex_obs_count_v2
@@ -365,10 +424,7 @@ def decompress_crx_text(crx_text: str) -> str:
 
 
 def is_nav_file(path: pathlib.Path) -> bool:
-    name = path.name.lower()
-    if re.search(r"(\.nav$|\.rx[nglfp]$|_[gercjm]n\.rnx$|\.\d{2}[nglp]$)", name):
-        return True
-    return False
+    return bool(re.search(r"(\.nav$|\.rx[nglfp]$|_[gercjm]n\.rnx$|\.\d{2}[nglp]$)", path.name.lower()))
 
 
 def is_ignored_file(path: pathlib.Path) -> bool:
@@ -376,7 +432,6 @@ def is_ignored_file(path: pathlib.Path) -> bool:
 
 
 def prepare_rinex_file(src_path: pathlib.Path, out_dir: pathlib.Path) -> List[pathlib.Path]:
-    """Unpack .gz / .zip / .crx / .crx.gz into plain RINEX files inside out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
     name = src_path.name
     lower = name.lower()
@@ -420,7 +475,7 @@ def prepare_rinex_file(src_path: pathlib.Path, out_dir: pathlib.Path) -> List[pa
 
 
 # ---------------------------------------------------------------------------
-# RINEX header parser
+# RINEX & RTCM3 inspection
 # ---------------------------------------------------------------------------
 def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
     info: Dict[str, Any] = {
@@ -478,9 +533,51 @@ def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
                         )
                 elif label == "END OF HEADER":
                     break
+
+        # If TIME OF LAST OBS wasn't in header, scan file tail for last epoch line
+        if not info["last_obs"] and path.is_file():
+            sz = path.stat().st_size
+            with open(path, "rb") as fb:
+                fb.seek(max(0, sz - 16384))
+                tail = fb.read().decode("utf-8", errors="replace")
+            matches = re.findall(
+                r"^>\s*(\d{4})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+([\d.]+)",
+                tail,
+                flags=re.MULTILINE,
+            )
+            if matches:
+                y, mo, d, h, mi, s = matches[-1]
+                info["last_obs"] = (
+                    f"{int(y):04d}-{int(mo):02d}-{int(d):02d} "
+                    f"{int(h):02d}:{int(mi):02d}:{int(float(s)):02d}"
+                )
     except Exception as exc:
         info["error"] = str(exc)
     return info
+
+
+def inspect_gnss_file(path: pathlib.Path, tr_hint: str = "") -> Dict[str, Any]:
+    """Inspect a RINEX or RTCM3 file (converting RTCM3 to temp .obs via convbin)."""
+    if not path.is_file():
+        return {"error": "Tiedostoa ei löydy"}
+    if path.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+        convbin = find_rtklib_binary("convbin")
+        if not convbin:
+            return {"first_obs": None, "last_obs": None, "note": "convbin puuttuu"}
+        tmp_dir = WORK_DIR / "inspect_cache"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_obs = tmp_dir / f"{path.stem}.obs"
+        cmd = [convbin, "-r", "rtcm3", "-o", str(tmp_obs)]
+        if tr_hint.strip():
+            cmd.extend(["-tr", *tr_hint.strip().split()])
+        cmd.append(str(path))
+        subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if tmp_obs.is_file():
+            hdr = parse_rinex_header(tmp_obs)
+            hdr["source_path"] = str(path)
+            return hdr
+        return {"first_obs": None, "last_obs": None}
+    return parse_rinex_header(path)
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +586,6 @@ def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
 def fetch_ntrip_sourcetable(
     host: str, port: int = 2101, user: str = "", password: str = ""
 ) -> List[Dict[str, str]]:
-    """Fetch and parse STR mountpoints from an NTRIP caster sourcetable."""
     if not host.strip():
         raise ValueError("Anna casterin osoite (host).")
     with socket.create_connection((host.strip(), int(port)), timeout=10.0) as sock:
@@ -573,8 +669,7 @@ class NtripRecorder:
             if p.is_file():
                 st["bytes"] = p.stat().st_size
             elif "%" in st["current_file"]:
-                now = dt.datetime.now(dt.timezone.utc)
-                cand = pathlib.Path(now.strftime(st["current_file"]))
+                cand = pathlib.Path(dt.datetime.now(dt.timezone.utc).strftime(st["current_file"]))
                 if cand.is_file():
                     st["bytes"] = cand.stat().st_size
         st["elapsed_s"] = int(time.time() - st["started_at"]) if st["running"] and st["started_at"] else 0
@@ -631,7 +726,6 @@ class NtripRecorder:
                 )
             return
 
-        # Fallback if str2str binary is not present (e.g. Windows CMake build)
         self._stop_evt.clear()
         with self._lock:
             self.state.update(
@@ -854,7 +948,7 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             raise RuntimeError(f"convbin epäonnistui:\n{res.stderr or res.stdout}")
     else:
         prepared = prepare_rinex_file(rover_raw, job_dir / "rover")
-        obs_cands = [p for p in prepared if not re.search(r"(nav|n\.rnx|[gercj]n\.rnx)$", p.name, re.I)]
+        obs_cands = [p for p in prepared if not is_nav_file(p) and not is_ignored_file(p)]
         rover_obs = obs_cands[0] if obs_cands else prepared[0]
 
     rover_hdr = parse_rinex_header(rover_obs)
@@ -891,7 +985,7 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
         if np_p.is_file():
             nav_list.extend(prepare_rinex_file(np_p, job_dir / "nav"))
     if not nav_list:
-        raise ValueError("Navigointi-/efemeriditiedosto (.nav / _GN.rnx) puuttuu.")
+        raise ValueError("Navigointi-/efemeriditiedosto (.nav / _GN.rnx / .rxn) puuttuu.")
 
     base_xyz = base_hdr.get("approx_xyz")
     if not base_xyz or not any(abs(v) > 1.0 for v in base_xyz):
@@ -1018,355 +1112,935 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Desktop GUI (tkinter)
+# Background Qt worker
 # ---------------------------------------------------------------------------
-class PpkStudioApp:
-    def __init__(self, root: tk.Tk) -> None:
-        self.root = root
-        self.root.title(APP_TITLE)
-        self.root.geometry("920x700")
-        self.root.minsize(780, 600)
+class _BgWorker(QObject):
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(str)
 
+    def __init__(self, fn: Callable[[], Any]) -> None:
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.finished.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class FileDropZone(QFrame):
+    filesDropped = pyqtSignal(list)
+    clicked = pyqtSignal()
+
+    def __init__(self, title: str, subtitle: str) -> None:
+        super().__init__()
+        self.setObjectName("DropZone")
+        self.setAcceptDrops(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(4)
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setObjectName("DropTitle")
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sub = QLabel(subtitle)
+        self.lbl_sub.setObjectName("Muted")
+        self.lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.lbl_title)
+        lay.addWidget(self.lbl_sub)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self.clicked.emit()
+        super().mousePressEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.setProperty("drag", True)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+    def dragLeaveEvent(self, event: Any) -> None:
+        self.setProperty("drag", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.setProperty("drag", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.filesDropped.emit(paths)
+
+
+# ---------------------------------------------------------------------------
+# Modern PyQt6 Main Window
+# ---------------------------------------------------------------------------
+QSS = """
+QMainWindow, QWidget {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    font-family: "Inter", "Segoe UI", "SF Pro Text", system-ui, sans-serif;
+    font-size: 13px;
+}
+#Sidebar {
+    background-color: #080d1a;
+    border-right: 1px solid #1e293b;
+}
+#AppLogo {
+    font-size: 17px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+#AppSub {
+    font-size: 11px;
+    color: #64748b;
+}
+QPushButton#NavBtn {
+    text-align: left;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background-color: transparent;
+    color: #94a3b8;
+    font-weight: 600;
+    font-size: 13px;
+    border: 1px solid transparent;
+}
+QPushButton#NavBtn:hover {
+    background-color: #131c31;
+    color: #e2e8f0;
+}
+QPushButton#NavBtn[active="true"] {
+    background-color: #172554;
+    color: #38bdf8;
+    border: 1px solid #1d4ed8;
+}
+QFrame#Card {
+    background-color: #111827;
+    border: 1px solid #1f2937;
+    border-radius: 12px;
+}
+QFrame#DropZone {
+    background-color: #0d1526;
+    border: 2px dashed #334155;
+    border-radius: 12px;
+}
+QFrame#DropZone:hover, QFrame#DropZone[drag="true"] {
+    border-color: #38bdf8;
+    background-color: #111f38;
+}
+QLabel#CardTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #f1f5f9;
+}
+QLabel#PageTitle {
+    font-size: 20px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+QLabel#DropTitle {
+    font-size: 14px;
+    font-weight: 600;
+    color: #38bdf8;
+}
+QLabel#Muted {
+    color: #94a3b8;
+    font-size: 12px;
+}
+QLabel#FieldLabel {
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#BadgeOk {
+    background-color: #052e16;
+    color: #4ade80;
+    border: 1px solid #166534;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#BadgeWarn {
+    background-color: #451a03;
+    color: #fbbf24;
+    border: 1px solid #92400e;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#BadgeErr {
+    background-color: #450a0a;
+    color: #f87171;
+    border: 1px solid #991b1b;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLineEdit, QComboBox, QTextEdit {
+    background-color: #0b1222;
+    border: 1px solid #293548;
+    border-radius: 8px;
+    padding: 7px 10px;
+    color: #f1f5f9;
+    selection-background-color: #0284c7;
+}
+QLineEdit:focus, QComboBox:focus, QTextEdit:focus {
+    border-color: #38bdf8;
+}
+QPushButton {
+    background-color: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #273549;
+    border-color: #475569;
+}
+QPushButton#PrimaryBtn {
+    background-color: #0284c7;
+    color: #ffffff;
+    border: 1px solid #0369a1;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #0369a1;
+}
+QPushButton#PrimaryBtn:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+    border-color: #334155;
+}
+QPushButton#SuccessBtn {
+    background-color: #16a34a;
+    color: #ffffff;
+    border: 1px solid #15803d;
+}
+QPushButton#DangerBtn {
+    background-color: #dc2626;
+    color: #ffffff;
+    border: 1px solid #b91c1c;
+}
+QTableWidget {
+    background-color: #0b1222;
+    border: 1px solid #293548;
+    border-radius: 8px;
+    gridline-color: #1e293b;
+    alternate-background-color: #0f172a;
+}
+QTableWidget::item:selected {
+    background-color: #0284c7;
+    color: #ffffff;
+}
+QHeaderView::section {
+    background-color: #162033;
+    color: #94a3b8;
+    border: 0px;
+    border-bottom: 1px solid #293548;
+    padding: 7px 8px;
+    font-weight: 700;
+    font-size: 11px;
+}
+QFrame#KpiBox {
+    background-color: #0b1222;
+    border: 1px solid #1f2937;
+    border-radius: 10px;
+}
+QProgressBar {
+    background-color: #0b1222;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    height: 8px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #38bdf8;
+    border-radius: 5px;
+}
+"""
+
+
+class PpkStudioWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1080, 760)
+        self.setMinimumSize(900, 640)
+
+        self.cfg = load_config()
         self.recorder = NtripRecorder()
+        self.mount_entries: List[Dict[str, str]] = []
+        self._threads: List[QThread] = []
         self.last_job_dir: Optional[str] = None
+        self.rover_hdr: Dict[str, Any] = {}
+        self.base_hdr: Dict[str, Any] = {}
 
-        self._apply_modern_theme()
         self._build_ui()
-        self._poll_recorder()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._load_values_into_ui()
 
-    def _apply_modern_theme(self) -> None:
-        bg = "#0f172a"
-        card = "#1e293b"
-        inp = "#0b1324"
-        fg = "#e2e8f0"
-        muted = "#94a3b8"
-        accent = "#0284c7"
-        accent_hover = "#0369a1"
-        border = "#334155"
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_recorder)
+        self._poll_timer.start(1000)
 
-        self.root.configure(bg=bg)
-        style = ttk.Style()
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
+    def _make_card(self, title: str = "") -> Tuple[QFrame, QVBoxLayout]:
+        frame = QFrame()
+        frame.setObjectName("Card")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        if title:
+            lbl = QLabel(title)
+            lbl.setObjectName("CardTitle")
+            lay.addWidget(lbl)
+        return frame, lay
 
-        style.configure(".", background=bg, foreground=fg, fieldbackground=inp, bordercolor=border)
-        style.configure("TFrame", background=bg)
-        style.configure("TLabelframe", background=card, bordercolor=border, relief="solid", borderwidth=1)
-        style.configure("TLabelframe.Label", background=card, foreground="#38bdf8", font=("TkDefaultFont", 10, "bold"))
-        style.configure("TLabel", background=bg, foreground=fg)
-        style.configure("Card.TLabel", background=card, foreground=fg)
-        style.configure("Muted.TLabel", background=bg, foreground=muted)
-        style.configure("TCheckbutton", background=card, foreground=fg)
-        style.map("TCheckbutton", background=[("active", card)])
+    def _field(self, label: str, widget: QWidget) -> QVBoxLayout:
+        box = QVBoxLayout()
+        box.setSpacing(4)
+        lbl = QLabel(label)
+        lbl.setObjectName("FieldLabel")
+        box.addWidget(lbl)
+        box.addWidget(widget)
+        return box
 
-        style.configure("TEntry", fieldbackground=inp, foreground=fg, insertcolor=fg, padding=5)
-        style.configure("TCombobox", fieldbackground=inp, foreground=fg, background=card, padding=4)
-        style.map("TCombobox", fieldbackground=[("readonly", inp)], selectbackground=[("readonly", accent)])
-
-        style.configure("TButton", background=accent, foreground="#ffffff", padding=(10, 6), font=("TkDefaultFont", 9, "bold"), borderwidth=0)
-        style.map("TButton", background=[("active", accent_hover), ("disabled", "#334155")], foreground=[("disabled", muted)])
-
-        style.configure("TNotebook", background=bg, borderwidth=0)
-        style.configure("TNotebook.Tab", background="#1e293b", foreground=muted, padding=(14, 8), font=("TkDefaultFont", 10, "bold"), borderwidth=0)
-        style.map("TNotebook.Tab", background=[("selected", accent)], foreground=[("selected", "#ffffff")])
+    def _make_pw_row(self, edit: QLineEdit) -> QWidget:
+        edit.setEchoMode(QLineEdit.EchoMode.Password)
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
+        btn = QPushButton("Näytä")
+        btn.setCheckable(True)
+        btn.setFixedWidth(58)
+        btn.toggled.connect(
+            lambda checked: (
+                edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password),
+                btn.setText("Piilota" if checked else "Näytä"),
+            )
+        )
+        h.addWidget(edit, 1)
+        h.addWidget(btn)
+        return w
 
     def _build_ui(self) -> None:
-        top = ttk.Frame(self.root, padding=(12, 8))
-        top.pack(fill="x")
-        ttk.Label(top, text=APP_TITLE, font=("TkDefaultFont", 14, "bold")).pack(side="left")
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_lay = QHBoxLayout(central)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
 
-        rnx_ok = bool(find_rtklib_binary("rnx2rtkp"))
-        conv_ok = bool(find_rtklib_binary("convbin"))
-        str_ok = bool(find_rtklib_binary("str2str"))
-        status_txt = (
-            f"rnx2rtkp: {'OK' if rnx_ok else 'PUUTTUU'}  |  "
-            f"convbin: {'OK' if conv_ok else 'PUUTTUU'}  |  "
-            f"str2str: {'OK' if str_ok else 'PUUTTUU'}"
+        # Sidebar
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(235)
+        sb_lay = QVBoxLayout(sidebar)
+        sb_lay.setContentsMargins(16, 20, 16, 16)
+        sb_lay.setSpacing(8)
+
+        logo = QLabel(APP_TITLE)
+        logo.setObjectName("AppLogo")
+        sub = QLabel("RTKLIB Post-Processing")
+        sub.setObjectName("AppSub")
+        sb_lay.addWidget(logo)
+        sb_lay.addWidget(sub)
+        sb_lay.addSpacing(18)
+
+        self.nav_btns: List[QPushButton] = []
+        for idx, text in enumerate(
+            [
+                "1 · NTRIP-tallennin",
+                "2 · Tukiasema (MML / SWEPOS)",
+                "3 · Jälkilaskenta (PPK)",
+            ]
+        ):
+            b = QPushButton(text)
+            b.setObjectName("NavBtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, i=idx: self._switch_page(i))
+            sb_lay.addWidget(b)
+            self.nav_btns.append(b)
+
+        sb_lay.addStretch(1)
+
+        # RTKLIB tools badge block
+        tools_card = QFrame()
+        tools_card.setObjectName("Card")
+        tc_lay = QVBoxLayout(tools_card)
+        tc_lay.setContentsMargins(12, 10, 12, 10)
+        tc_lay.setSpacing(6)
+        tc_lay.addWidget(QLabel("RTKLIB-moottori"))
+        for tool in ("rnx2rtkp", "convbin", "str2str"):
+            ok = bool(find_rtklib_binary(tool))
+            row = QHBoxLayout()
+            row.addWidget(QLabel(tool))
+            badge = QLabel("OK" if ok else "Fallback" if tool == "str2str" else "Puuttuu")
+            badge.setObjectName("BadgeOk" if ok else "BadgeWarn" if tool == "str2str" else "BadgeErr")
+            row.addWidget(badge)
+            tc_lay.addLayout(row)
+        sb_lay.addWidget(tools_card)
+
+        btn_work = QPushButton("Avaa työkansio")
+        btn_work.clicked.connect(lambda: self._open_folder(str(WORK_DIR)))
+        sb_lay.addWidget(btn_work)
+
+        root_lay.addWidget(sidebar)
+
+        # Right main stack inside ScrollArea
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.stack = QStackedWidget()
+        scroll.setWidget(self.stack)
+        root_lay.addWidget(scroll, 1)
+
+        self.stack.addWidget(self._build_page_ntrip())
+        self.stack.addWidget(self._build_page_base())
+        self.stack.addWidget(self._build_page_ppk())
+
+        self._switch_page(0)
+
+    def _switch_page(self, idx: int) -> None:
+        self.stack.setCurrentIndex(idx)
+        for i, btn in enumerate(self.nav_btns):
+            btn.setProperty("active", "true" if i == idx else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if idx == 2:
+            self._refresh_overlap_status()
+
+    # ---------------- Page 1: NTRIP Recorder ----------------
+    def _build_page_ntrip(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 22, 24, 24)
+        lay.setSpacing(14)
+
+        title = QLabel("1. NTRIP-tallennin & Mountpoint-selain")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+
+        card_conn, cl = self._make_card("Caster-yhteys (tallennetaan automaattisesti)")
+        grid = QGridLayout()
+        grid.setSpacing(10)
+
+        self.ed_rec_host = QLineEdit()
+        self.ed_rec_host.setPlaceholderText("esim. caster.centipede.fr")
+        self.ed_rec_port = QLineEdit()
+        self.ed_rec_mount = QLineEdit()
+        self.ed_rec_mount.setPlaceholderText("valitse taulukosta tai kirjoita")
+        self.ed_rec_user = QLineEdit()
+        self.ed_rec_pass = QLineEdit()
+
+        grid.addLayout(self._field("Caster (osoite)", self.ed_rec_host), 0, 0)
+        grid.addLayout(self._field("Portti", self.ed_rec_port), 0, 1)
+        grid.addLayout(self._field("Mountpoint", self.ed_rec_mount), 0, 2)
+        grid.addLayout(self._field("Käyttäjä", self.ed_rec_user), 0, 3)
+        grid.addLayout(self._field("Salasana", self._make_pw_row(self.ed_rec_pass)), 0, 4)
+        cl.addLayout(grid)
+
+        rec_row = QHBoxLayout()
+        rec_row.setSpacing(10)
+        self.ed_rec_dir = QLineEdit()
+        btn_dir = QPushButton("Selaa...")
+        btn_dir.clicked.connect(self._pick_rec_dir)
+        dir_box = QWidget()
+        dh = QHBoxLayout(dir_box)
+        dh.setContentsMargins(0, 0, 0, 0)
+        dh.setSpacing(4)
+        dh.addWidget(self.ed_rec_dir, 1)
+        dh.addWidget(btn_dir)
+
+        self.ed_rec_file = QLineEdit()
+        self.chk_rec_daily = QCheckBox("Päiväjako (UTC)")
+        self.chk_rec_gga = QCheckBox("Lähetä GGA (VRS)")
+        self.ed_rec_lat = QLineEdit()
+        self.ed_rec_lon = QLineEdit()
+        self.ed_rec_hgt = QLineEdit()
+
+        rec_row.addLayout(self._field("Tallennuskansio", dir_box), 3)
+        rec_row.addLayout(self._field("Tiedostonimi", self.ed_rec_file), 2)
+        cl.addLayout(rec_row)
+
+        opts_row = QHBoxLayout()
+        opts_row.addWidget(self.chk_rec_daily)
+        opts_row.addWidget(self.chk_rec_gga)
+        opts_row.addWidget(QLabel("Lat:"))
+        self.ed_rec_lat.setFixedWidth(90)
+        opts_row.addWidget(self.ed_rec_lat)
+        opts_row.addWidget(QLabel("Lon:"))
+        self.ed_rec_lon.setFixedWidth(90)
+        opts_row.addWidget(self.ed_rec_lon)
+        opts_row.addWidget(QLabel("H:"))
+        self.ed_rec_hgt.setFixedWidth(65)
+        opts_row.addWidget(self.ed_rec_hgt)
+        opts_row.addStretch(1)
+        cl.addLayout(opts_row)
+
+        act_row = QHBoxLayout()
+        btn_browse = QPushButton("Hae mountpointit (Sourcetable)")
+        btn_browse.clicked.connect(self._on_browse_mounts)
+        self.btn_rec_start = QPushButton("● Aloita tallennus")
+        self.btn_rec_start.setObjectName("PrimaryBtn")
+        self.btn_rec_start.clicked.connect(self._on_start_rec)
+        self.btn_rec_stop = QPushButton("■ Pysäytä ja siirrä laskentaan →")
+        self.btn_rec_stop.setObjectName("DangerBtn")
+        self.btn_rec_stop.clicked.connect(self._on_stop_rec)
+        self.lbl_rec_status = QLabel("Valmis")
+        self.lbl_rec_status.setObjectName("Muted")
+        act_row.addWidget(btn_browse)
+        act_row.addWidget(self.btn_rec_start)
+        act_row.addWidget(self.btn_rec_stop)
+        act_row.addStretch(1)
+        act_row.addWidget(self.lbl_rec_status)
+        cl.addLayout(act_row)
+
+        lay.addWidget(card_conn)
+
+        card_tbl, tl = self._make_card("Casterin mountpointit")
+        self.ed_mount_filter = QLineEdit()
+        self.ed_mount_filter.setPlaceholderText("Suodata nimellä, formaatilla tai maalla...")
+        self.ed_mount_filter.textChanged.connect(self._render_mount_table)
+        tl.addWidget(self.ed_mount_filter)
+
+        self.tbl_mounts = QTableWidget(0, 5)
+        self.tbl_mounts.setHorizontalHeaderLabels(["Mountpoint", "Formaatti", "Järjestelmät", "Maa", "Kuvaus"])
+        self.tbl_mounts.setAlternatingRowColors(True)
+        self.tbl_mounts.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_mounts.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_mounts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_mounts.setMinimumHeight(250)
+        self.tbl_mounts.itemSelectionChanged.connect(self._on_mount_selected)
+        tl.addWidget(self.tbl_mounts)
+        lay.addWidget(card_tbl, 1)
+
+        return page
+
+    # ---------------- Page 2: Base Station ----------------
+    def _build_page_base(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 22, 24, 24)
+        lay.setSpacing(14)
+
+        title = QLabel("2. Tukiaseman data (Suomi MML / Ruotsi SWEPOS)")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+
+        # Card A: Finnish MML .zip / local RINEX
+        card_mml, ml = self._make_card("Suomi — Maanmittauslaitos (MML .zip tai paikallinen RINEX)")
+        self.base_drop = FileDropZone(
+            "Pudota MML .zip -paketti tähän tai klikkaa valitaksesi tiedostoselaimella",
+            "Purkaa automaattisesti .rxo / .obs / .crx.gz havainnot sekä nav/.rxn/.rxg/.rxl/.rxf/.rxp efemeridit",
         )
-        ttk.Label(top, text=status_txt).pack(side="right")
+        self.base_drop.clicked.connect(self._pick_base_files)
+        self.base_drop.filesDropped.connect(self._ingest_base_files)
+        ml.addWidget(self.base_drop)
 
-        nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        self.nb = nb
+        btn_row = QHBoxLayout()
+        b_obs = QPushButton("Valitse MML .zip / RINEX...")
+        b_obs.setObjectName("PrimaryBtn")
+        b_obs.clicked.connect(self._pick_base_files)
+        b_nav = QPushButton("Lisää erillinen efemeridi (.nav / _GN.rnx)...")
+        b_nav.clicked.connect(self._pick_nav_files)
+        btn_row.addWidget(b_obs)
+        btn_row.addWidget(b_nav)
+        btn_row.addStretch(1)
+        ml.addLayout(btn_row)
+        lay.addWidget(card_mml)
 
-        self.tab_rec = ttk.Frame(nb, padding=12)
-        self.tab_base = ttk.Frame(nb, padding=12)
-        self.tab_ppk = ttk.Frame(nb, padding=12)
+        # Card B: SWEPOS FTP
+        card_ftp, fl = self._make_card("Ruotsi — SWEPOS Open FTP (automaattinen CRX → RNX purku)")
+        g = QGridLayout()
+        g.setSpacing(10)
+        self.ed_ftp_host = QLineEdit()
+        self.ed_ftp_user = QLineEdit()
+        self.ed_ftp_pass = QLineEdit()
+        self.ed_ftp_year = QLineEdit()
+        self.ed_ftp_doy = QLineEdit()
+        self.ed_ftp_station = QLineEdit()
 
-        nb.add(self.tab_rec, text="1. NTRIP-tallennin (str2str)")
-        nb.add(self.tab_base, text="2. Tukiasema (SWEPOS / MML)")
-        nb.add(self.tab_ppk, text="3. Jälkilaskenta (RTKLIB PPK)")
+        g.addLayout(self._field("FTP-palvelin", self.ed_ftp_host), 0, 0, 1, 2)
+        g.addLayout(self._field("Käyttäjä", self.ed_ftp_user), 0, 2)
+        g.addLayout(self._field("Salasana", self._make_pw_row(self.ed_ftp_pass)), 0, 3, 1, 2)
 
-        self._build_rec_tab()
-        self._build_base_tab()
-        self._build_ppk_tab()
+        g.addLayout(self._field("Vuosi", self.ed_ftp_year), 1, 0)
+        g.addLayout(self._field("Päivä (DOY)", self.ed_ftp_doy), 1, 1)
+        g.addLayout(self._field("Asema", self.ed_ftp_station), 1, 2)
 
-    # --- Tab 1: Base Station (SWEPOS FTP / MML Local) ---
-    def _build_base_tab(self) -> None:
-        lf_ftp = ttk.LabelFrame(self.tab_base, text="SWEPOS Open FTP (Ruotsi)", padding=10)
-        lf_ftp.pack(fill="x", pady=(0, 10))
+        ftp_btns = QHBoxLayout()
+        b_auto = QPushButton("⚡ Hae tallennuksen ajalta")
+        b_auto.setObjectName("PrimaryBtn")
+        b_auto.clicked.connect(self._on_ftp_auto_from_rover)
+        b_days = QPushButton("Hae päivät")
+        b_days.clicked.connect(self._on_ftp_days)
+        b_st = QPushButton("Listaa asemat")
+        b_st.clicked.connect(self._on_ftp_stations)
+        b_dl = QPushButton("Lataa päivä")
+        b_dl.clicked.connect(self._on_ftp_download)
+        ftp_btns.addWidget(b_auto)
+        ftp_btns.addWidget(b_days)
+        ftp_btns.addWidget(b_st)
+        ftp_btns.addWidget(b_dl)
+        ftp_btns.addStretch(1)
+        fl.addLayout(g)
+        fl.addLayout(ftp_btns)
 
-        self.ftp_host = tk.StringVar(value="swepos-open.lantmateriet.se")
-        self.ftp_user = tk.StringVar()
-        self.ftp_pass = tk.StringVar()
-        self.ftp_year = tk.StringVar(value=str(dt.datetime.now(dt.timezone.utc).year))
-        self.ftp_doy = tk.StringVar()
-        self.ftp_station = tk.StringVar(value="0LUL00SWE")
+        self.lbl_ftp_status = QLabel("Tunnukset tallennetaan paikallisesti seuraavaa käyttökertaa varten.")
+        self.lbl_ftp_status.setObjectName("Muted")
+        self.lbl_ftp_status.setWordWrap(True)
+        fl.addWidget(self.lbl_ftp_status)
+        lay.addWidget(card_ftp)
 
-        row1 = ttk.Frame(lf_ftp)
-        row1.pack(fill="x", pady=3)
-        self._labeled_entry(row1, "FTP-palvelin", self.ftp_host, 28).pack(side="left", padx=(0, 8))
-        self._labeled_entry(row1, "Käyttäjä", self.ftp_user, 16).pack(side="left", padx=(0, 8))
-        self._labeled_entry(row1, "Salasana", self.ftp_pass, 18, show="*").pack(side="left")
+        # Card C: Selected Base summary
+        card_sel, sl = self._make_card("Valitut tukiasematiedostot")
+        self.lbl_base_summary = QLabel("Ei vielä valittua tukiasematiedostoa.")
+        self.lbl_base_summary.setObjectName("Muted")
+        self.lbl_base_summary.setWordWrap(True)
+        sl.addWidget(self.lbl_base_summary)
 
-        row2 = ttk.Frame(lf_ftp)
-        row2.pack(fill="x", pady=6)
-        self._labeled_entry(row2, "Vuosi", self.ftp_year, 8).pack(side="left", padx=(0, 8))
-        self._labeled_entry(row2, "Päivä (DOY)", self.ftp_doy, 8).pack(side="left", padx=(0, 4))
-        ttk.Button(row2, text="Hae päivät", command=self._on_ftp_days).pack(side="left", padx=(0, 10), pady=(14, 0))
-        self._labeled_entry(row2, "Asema", self.ftp_station, 14).pack(side="left", padx=(0, 4))
-        ttk.Button(row2, text="Listaa asemat", command=self._on_ftp_stations).pack(side="left", padx=(0, 8), pady=(14, 0))
-        ttk.Button(row2, text="Lataa & pura (.crx.gz → .rnx)", command=self._on_ftp_download).pack(side="left", padx=(0, 8), pady=(14, 0))
-        ttk.Button(row2, text="Hae tallennuksen ajalta", command=self._on_ftp_auto_from_rover).pack(side="left", pady=(14, 0))
+        paths_row = QHBoxLayout()
+        self.txt_base_paths = QTextEdit()
+        self.txt_base_paths.setFixedHeight(68)
+        self.txt_nav_paths = QTextEdit()
+        self.txt_nav_paths.setFixedHeight(68)
+        paths_row.addLayout(self._field("Havainnot (.obs / .rnx / .rxo)", self.txt_base_paths))
+        paths_row.addLayout(self._field("Efemeridit (.nav / .rxn / _GN.rnx)", self.txt_nav_paths))
+        sl.addLayout(paths_row)
+        lay.addWidget(card_sel)
 
-        self.ftp_status = tk.StringVar(value="Syötä SWEPOS-tunnukset tai käytä alla paikallista MML RINEX -dataa.")
-        ttk.Label(lf_ftp, textvariable=self.ftp_status, wraplength=840).pack(anchor="w", pady=(4, 0))
+        return page
 
-        lf_files = ttk.LabelFrame(
-            self.tab_base,
-            text="Valitut tukiaseman tiedostot (SWEPOS tai Suomen MML / FINPOS)",
-            padding=10,
+    # ---------------- Page 3: PPK Solver ----------------
+    def _build_page_ppk(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 22, 24, 24)
+        lay.setSpacing(14)
+
+        title = QLabel("3. Staattinen PPK-laskenta (RTKLIB)")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+
+        card_in, il = self._make_card("Oman tukiaseman / Roverin tiedosto & asetukset")
+        self.rover_drop = FileDropZone(
+            "Pudota .rtcm3 / .obs / .rnx / .crx.gz tähän tai klikkaa valitaksesi",
+            "Tukee sekä raakoja str2str-tallenteita (.rtcm3) että RINEX-tiedostoja",
         )
-        lf_files.pack(fill="both", expand=True)
+        self.rover_drop.clicked.connect(self._pick_rover_file)
+        self.rover_drop.filesDropped.connect(lambda p: self._set_rover_file(p[0]))
+        il.addWidget(self.rover_drop)
 
-        btn_row = ttk.Frame(lf_files)
-        btn_row.pack(fill="x", pady=(0, 6))
-        ttk.Button(btn_row, text="Valitse havaintotiedosto(t) (.obs/.rnx/.crx.gz/.zip)...", command=self._pick_base_files).pack(side="left", padx=(0, 8))
-        ttk.Button(btn_row, text="Valitse navigointitiedosto(t) (.nav/_GN.rnx)...", command=self._pick_nav_files).pack(side="left")
+        r_row = QHBoxLayout()
+        self.ed_rover_path = QLineEdit()
+        self.ed_rover_path.editingFinished.connect(self._refresh_rover_header)
+        b_pick_r = QPushButton("Selaa...")
+        b_pick_r.clicked.connect(self._pick_rover_file)
+        r_row.addWidget(self.ed_rover_path, 1)
+        r_row.addWidget(b_pick_r)
+        il.addLayout(self._field("Rover-tiedosto", self._wrap_widget(r_row)))
 
-        ttk.Label(lf_files, text="Tukiaseman havaintotiedosto(t):").pack(anchor="w")
-        self.base_paths_txt = tk.Text(lf_files, height=3, bg="#0b1324", fg="#e2e8f0", insertbackground="#e2e8f0", relief="flat", bd=4)
-        self.base_paths_txt.pack(fill="x", pady=(2, 8))
+        self.lbl_overlap = QLabel("Valitse rover- ja tukiasematiedosto nähdäksesi aikavälin yhteensopivuuden.")
+        self.lbl_overlap.setObjectName("Muted")
+        self.lbl_overlap.setWordWrap(True)
+        il.addWidget(self.lbl_overlap)
 
-        ttk.Label(lf_files, text="Navigointi- / efemeriditiedosto(t):").pack(anchor="w")
-        self.nav_paths_txt = tk.Text(lf_files, height=4, bg="#0b1324", fg="#e2e8f0", insertbackground="#e2e8f0", relief="flat", bd=4)
-        self.nav_paths_txt.pack(fill="x", pady=(2, 6))
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(10)
+        self.cmb_sys = QComboBox()
+        self.cmb_sys.addItems(["G,E", "G,E,C", "G,R,E,C"])
+        self.ed_mask = QLineEdit()
+        self.ed_tr = QLineEdit()
+        self.ed_tr.setPlaceholderText("valinnainen: YYYY/MM/DD HH:MM:SS")
+        self.chk_delta_h = QCheckBox("Lisää tukiaseman ANTENNA: DELTA H (SWEPOS / MML)")
+        opt_row.addLayout(self._field("Konstellaatiot", self.cmb_sys))
+        opt_row.addLayout(self._field("Elevaatiomaski (°)", self.ed_mask))
+        opt_row.addLayout(self._field("RTCM3-aika", self.ed_tr))
+        il.addLayout(opt_row)
+        il.addWidget(self.chk_delta_h)
 
-        self.base_hdr_var = tk.StringVar(value="")
-        ttk.Label(lf_files, textvariable=self.base_hdr_var, wraplength=840).pack(anchor="w")
+        act_row = QHBoxLayout()
+        self.btn_solve = QPushButton("▶ Laske tarkat koordinaatit (RTKLIB)")
+        self.btn_solve.setObjectName("PrimaryBtn")
+        self.btn_solve.setMinimumHeight(38)
+        self.btn_solve.clicked.connect(self._on_solve_ppk)
+        self.btn_open_job = QPushButton("Avaa tuloskansio")
+        self.btn_open_job.clicked.connect(lambda: self._open_folder(self.last_job_dir or str(WORK_DIR / "jobs")))
+        act_row.addWidget(self.btn_solve)
+        act_row.addWidget(self.btn_open_job)
+        act_row.addStretch(1)
+        il.addLayout(act_row)
 
-    # --- Tab 2: PPK Solver ---
-    def _build_ppk_tab(self) -> None:
-        lf_in = ttk.LabelFrame(self.tab_ppk, text="Oma tukiasema (Rover) & asetukset", padding=10)
-        lf_in.pack(fill="x", pady=(0, 10))
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 0)
+        self.pbar.setVisible(False)
+        il.addWidget(self.pbar)
+        lay.addWidget(card_in)
 
-        self.rover_path_var = tk.StringVar()
-        r1 = ttk.Frame(lf_in)
-        r1.pack(fill="x", pady=3)
-        self._labeled_entry(r1, "Rover-tiedosto (.obs, .rnx, .crx.gz tai .rtcm3)", self.rover_path_var, 68).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ttk.Button(r1, text="Valitse tiedosto...", command=self._pick_rover_file).pack(side="left", pady=(14, 0))
+        # Result Hero Card
+        card_res, rl = self._make_card("Laskentatulos & kopioitavat koordinaatit")
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_fix = self._make_kpi("FIX-aste", "-")
+        self.kpi_std = self._make_kpi("Keskihajonta N/E/U", "-")
+        self.kpi_ratio = self._make_kpi("Ratio / Satelliitit", "-")
+        self.kpi_enu = self._make_kpi("Ero nykyiseen (E/N/U)", "-")
+        for k in (self.kpi_fix[0], self.kpi_std[0], self.kpi_ratio[0], self.kpi_enu[0]):
+            kpi_row.addWidget(k)
+        rl.addLayout(kpi_row)
 
-        r2 = ttk.Frame(lf_in)
-        r2.pack(fill="x", pady=6)
-        self.sys_var = tk.StringVar(value="G,E")
-        self.mask_var = tk.StringVar(value="15")
-        self.tr_var = tk.StringVar()
-        self.apply_dh_var = tk.BooleanVar(value=True)
+        self.ed_copy_xyz = QLineEdit()
+        self.ed_copy_xyz.setReadOnly(True)
+        self.ed_copy_xyz.setFont(QFont("Monospace", 11))
+        self.btn_copy_xyz = QPushButton("Kopioi XYZ")
+        self.btn_copy_xyz.clicked.connect(lambda: self._copy_with_feedback(self.ed_copy_xyz.text(), self.btn_copy_xyz, "Kopioi XYZ"))
 
-        f_sys = ttk.Frame(r2)
-        f_sys.pack(side="left", padx=(0, 12))
-        ttk.Label(f_sys, text="Konstellaatiot").pack(anchor="w")
-        ttk.Combobox(f_sys, textvariable=self.sys_var, values=["G,E", "G,E,C", "G,R,E,C"], width=12, state="readonly").pack()
+        self.ed_copy_llh = QLineEdit()
+        self.ed_copy_llh.setReadOnly(True)
+        self.ed_copy_llh.setFont(QFont("Monospace", 11))
+        self.btn_copy_llh = QPushButton("Kopioi LLH")
+        self.btn_copy_llh.clicked.connect(lambda: self._copy_with_feedback(self.ed_copy_llh.text(), self.btn_copy_llh, "Kopioi LLH"))
 
-        self._labeled_entry(r2, "Elevaatiomaski (°)", self.mask_var, 10).pack(side="left", padx=(0, 12))
-        self._labeled_entry(r2, "RTCM3-aika (valinnainen: YYYY/MM/DD HH:MM:SS)", self.tr_var, 30).pack(side="left")
+        cgrid = QGridLayout()
+        cgrid.setSpacing(8)
+        cgrid.addWidget(QLabel("ECEF XYZ (m):"), 0, 0)
+        cgrid.addWidget(self.ed_copy_xyz, 0, 1)
+        cgrid.addWidget(self.btn_copy_xyz, 0, 2)
+        cgrid.addWidget(QLabel("LLH (Lat Lon H):"), 1, 0)
+        cgrid.addWidget(self.ed_copy_llh, 1, 1)
+        cgrid.addWidget(self.btn_copy_llh, 1, 2)
+        rl.addLayout(cgrid)
 
-        ttk.Checkbutton(
-            lf_in,
-            text="Lisää tukiaseman RINEX ANTENNA: DELTA H (käytä SWEPOS / MML RINEX -asemilla)",
-            variable=self.apply_dh_var,
-        ).pack(anchor="w", pady=(6, 6))
+        self.txt_ppk_log = QTextEdit()
+        self.txt_ppk_log.setReadOnly(True)
+        self.txt_ppk_log.setMinimumHeight(130)
+        rl.addWidget(self.txt_ppk_log)
+        lay.addWidget(card_res, 1)
 
-        btn_row = ttk.Frame(lf_in)
-        btn_row.pack(fill="x")
-        self.btn_solve = ttk.Button(btn_row, text="Laske staattinen PPK (RTKLIB)", command=self._on_solve_ppk)
-        self.btn_solve.pack(side="left", padx=(0, 10))
-        ttk.Button(btn_row, text="Avaa tuloskansio", command=self._open_job_dir).pack(side="left")
+        return page
 
-        lf_out = ttk.LabelFrame(self.tab_ppk, text="Tulokset & kopioitavat tukiasemakoordinaatit", padding=10)
-        lf_out.pack(fill="both", expand=True)
+    def _wrap_widget(self, lay: QHBoxLayout) -> QWidget:
+        w = QWidget()
+        w.setLayout(lay)
+        return w
 
-        self.copy_xyz_var = tk.StringVar()
-        self.copy_llh_var = tk.StringVar()
+    def _make_kpi(self, title: str, initial: str) -> Tuple[QFrame, QLabel]:
+        box = QFrame()
+        box.setObjectName("KpiBox")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(12, 10, 12, 10)
+        v.setSpacing(2)
+        lt = QLabel(title)
+        lt.setObjectName("FieldLabel")
+        lv = QLabel(initial)
+        lv.setStyleSheet("font-size: 15px; font-weight: 700; color: #f8fafc;")
+        v.addWidget(lt)
+        v.addWidget(lv)
+        return box, lv
 
-        c1 = ttk.Frame(lf_out)
-        c1.pack(fill="x", pady=2)
-        ttk.Label(c1, text="ECEF XYZ (m):", width=16).pack(side="left")
-        ttk.Entry(c1, textvariable=self.copy_xyz_var, font=("TkFixedFont", 10)).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(c1, text="Kopioi XYZ", command=lambda: self._copy_text(self.copy_xyz_var.get())).pack(side="left")
+    # ---------------- Config Load / Save ----------------
+    def _load_values_into_ui(self) -> None:
+        c = self.cfg
+        self.ed_rec_host.setText(c.get("ntrip_host", ""))
+        self.ed_rec_port.setText(str(c.get("ntrip_port", "2101")))
+        self.ed_rec_mount.setText(c.get("ntrip_mount", ""))
+        self.ed_rec_user.setText(c.get("ntrip_user", ""))
+        self.ed_rec_pass.setText(c.get("ntrip_pass", ""))
+        self.ed_rec_dir.setText(c.get("ntrip_dir", str(WORK_DIR / "recordings")))
+        self.ed_rec_file.setText(c.get("ntrip_file", "stream.rtcm3"))
+        self.chk_rec_daily.setChecked(bool(c.get("ntrip_daily", False)))
+        self.chk_rec_gga.setChecked(bool(c.get("ntrip_gga", False)))
+        self.ed_rec_lat.setText(str(c.get("ntrip_lat", "0.0")))
+        self.ed_rec_lon.setText(str(c.get("ntrip_lon", "0.0")))
+        self.ed_rec_hgt.setText(str(c.get("ntrip_hgt", "0.0")))
 
-        c2 = ttk.Frame(lf_out)
-        c2.pack(fill="x", pady=(2, 8))
-        ttk.Label(c2, text="LLH (Lat Lon H):", width=16).pack(side="left")
-        ttk.Entry(c2, textvariable=self.copy_llh_var, font=("TkFixedFont", 10)).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(c2, text="Kopioi LLH", command=lambda: self._copy_text(self.copy_llh_var.get())).pack(side="left")
+        self.ed_ftp_host.setText(c.get("ftp_host", "swepos-open.lantmateriet.se"))
+        self.ed_ftp_user.setText(c.get("ftp_user", ""))
+        self.ed_ftp_pass.setText(c.get("ftp_pass", ""))
+        self.ed_ftp_station.setText(c.get("ftp_station", "0LUL00SWE"))
+        self.ed_ftp_year.setText(str(c.get("ftp_year", dt.datetime.now(dt.timezone.utc).year)))
+        self.ed_ftp_doy.setText(str(c.get("ftp_doy", "")))
 
-        self.ppk_out = scrolledtext.ScrolledText(lf_out, height=13, font=("TkFixedFont", 10), bg="#0b1324", fg="#e2e8f0", insertbackground="#e2e8f0", relief="flat", bd=4)
-        self.ppk_out.pack(fill="both", expand=True)
+        self.ed_rover_path.setText(c.get("rover_path", ""))
+        self.txt_base_paths.setPlainText("\n".join(c.get("base_paths", [])))
+        self.txt_nav_paths.setPlainText("\n".join(c.get("nav_paths", [])))
+        idx = self.cmb_sys.findText(c.get("ppk_systems", "G,E"))
+        if idx >= 0:
+            self.cmb_sys.setCurrentIndex(idx)
+        self.ed_mask.setText(str(c.get("ppk_mask", "15")))
+        self.ed_tr.setText(c.get("ppk_tr", ""))
+        self.chk_delta_h.setChecked(bool(c.get("ppk_delta_h", True)))
 
-    # --- Tab 3: NTRIP Recorder ---
-    def _build_rec_tab(self) -> None:
-        lf_rec = ttk.LabelFrame(self.tab_rec, text="NTRIP-striimin tallennus (sisäänrakennettu str2str)", padding=10)
-        lf_rec.pack(fill="x")
+        if c.get("base_paths"):
+            bp = pathlib.Path(c["base_paths"][0])
+            if bp.is_file():
+                self.base_hdr = parse_rinex_header(bp)
+                self._update_base_summary()
+        if c.get("rover_path") and pathlib.Path(c["rover_path"]).is_file():
+            self._refresh_rover_header()
 
-        self.rec_host = tk.StringVar()
-        self.rec_port = tk.StringVar(value="2101")
-        self.rec_mount = tk.StringVar()
-        self.rec_user = tk.StringVar()
-        self.rec_pass = tk.StringVar()
-        self.rec_file = tk.StringVar(value="stream.rtcm3")
-        self.rec_dir = tk.StringVar(value=str(WORK_DIR / "recordings"))
-        self.rec_daily = tk.BooleanVar(value=False)
-        self.rec_gga = tk.BooleanVar(value=False)
-        self.rec_lat = tk.StringVar(value="0.0")
-        self.rec_lon = tk.StringVar(value="0.0")
-        self.rec_hgt = tk.StringVar(value="0.0")
+    def _save_ui_to_config(self) -> None:
+        self.cfg.update(
+            {
+                "ntrip_host": self.ed_rec_host.text().strip(),
+                "ntrip_port": self.ed_rec_port.text().strip(),
+                "ntrip_mount": self.ed_rec_mount.text().strip(),
+                "ntrip_user": self.ed_rec_user.text().strip(),
+                "ntrip_pass": self.ed_rec_pass.text(),
+                "ntrip_dir": self.ed_rec_dir.text().strip(),
+                "ntrip_file": self.ed_rec_file.text().strip(),
+                "ntrip_daily": self.chk_rec_daily.isChecked(),
+                "ntrip_gga": self.chk_rec_gga.isChecked(),
+                "ntrip_lat": self.ed_rec_lat.text().strip(),
+                "ntrip_lon": self.ed_rec_lon.text().strip(),
+                "ntrip_hgt": self.ed_rec_hgt.text().strip(),
+                "ftp_host": self.ed_ftp_host.text().strip(),
+                "ftp_user": self.ed_ftp_user.text().strip(),
+                "ftp_pass": self.ed_ftp_pass.text(),
+                "ftp_station": self.ed_ftp_station.text().strip(),
+                "ftp_year": self.ed_ftp_year.text().strip(),
+                "ftp_doy": self.ed_ftp_doy.text().strip(),
+                "rover_path": self.ed_rover_path.text().strip(),
+                "base_paths": [l.strip() for l in self.txt_base_paths.toPlainText().splitlines() if l.strip()],
+                "nav_paths": [l.strip() for l in self.txt_nav_paths.toPlainText().splitlines() if l.strip()],
+                "ppk_systems": self.cmb_sys.currentText(),
+                "ppk_mask": self.ed_mask.text().strip(),
+                "ppk_tr": self.ed_tr.text().strip(),
+                "ppk_delta_h": self.chk_delta_h.isChecked(),
+            }
+        )
+        save_config(self.cfg)
 
-        r1 = ttk.Frame(lf_rec)
-        r1.pack(fill="x", pady=4)
-        self._labeled_entry(r1, "Caster (host)", self.rec_host, 26).pack(side="left", padx=(0, 8))
-        self._labeled_entry(r1, "Portti", self.rec_port, 8).pack(side="left", padx=(0, 8))
-        self._labeled_entry(r1, "Mountpoint", self.rec_mount, 18).pack(side="left", padx=(0, 8))
-        self._labeled_entry(r1, "Käyttäjä", self.rec_user, 14).pack(side="left", padx=(0, 8))
-        self._labeled_entry(r1, "Salasana", self.rec_pass, 14, show="*").pack(side="left")
+    # ---------------- Background Thread Runner ----------------
+    def _run_bg(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_err: Callable[[str], None]) -> None:
+        thread = QThread()
+        worker = _BgWorker(fn)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
 
-        r2 = ttk.Frame(lf_rec)
-        r2.pack(fill="x", pady=4)
-        self._labeled_entry(r2, "Tallennuskansio", self.rec_dir, 46).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(r2, text="Valitse...", command=self._pick_rec_dir).pack(side="left", padx=(0, 8), pady=(14, 0))
-        self._labeled_entry(r2, "Tiedostonimi", self.rec_file, 22).pack(side="left")
+        def cleanup() -> None:
+            thread.quit()
+            thread.wait(1000)
+            if thread in self._threads:
+                self._threads.remove(thread)
 
-        r3 = ttk.Frame(lf_rec)
-        r3.pack(fill="x", pady=6)
-        ttk.Checkbutton(r3, text="Päiväkohtainen jako (UTC)", variable=self.rec_daily).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(r3, text="Lähetä GGA (VRS):", variable=self.rec_gga).pack(side="left", padx=(0, 6))
-        self._labeled_entry(r3, "Lat", self.rec_lat, 10).pack(side="left", padx=(0, 4))
-        self._labeled_entry(r3, "Lon", self.rec_lon, 10).pack(side="left", padx=(0, 4))
-        self._labeled_entry(r3, "H (m)", self.rec_hgt, 8).pack(side="left")
+        worker.finished.connect(lambda res: (cleanup(), on_ok(res)))
+        worker.failed.connect(lambda err: (cleanup(), on_err(err)))
+        self._threads.append(thread)
+        thread.start()
 
-        r4 = ttk.Frame(lf_rec)
-        r4.pack(fill="x", pady=8)
-        ttk.Button(r4, text="Hae mountpointit", command=self._on_browse_mounts).pack(side="left", padx=(0, 8))
-        ttk.Button(r4, text="Aloita tallennus", command=self._on_start_rec).pack(side="left", padx=(0, 8))
-        ttk.Button(r4, text="Pysäytä ja siirrä laskentaan", command=self._on_stop_rec).pack(side="left")
+    # ---------------- Page 1 Actions ----------------
+    def _pick_rec_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Valitse tallennuskansio", self.ed_rec_dir.text() or str(WORK_DIR))
+        if d:
+            self.ed_rec_dir.setText(d)
+            self._save_ui_to_config()
 
-        self.rec_status_var = tk.StringVar(value="Valmis")
-        ttk.Label(lf_rec, textvariable=self.rec_status_var, font=("TkFixedFont", 10)).pack(anchor="w", pady=(6, 0))
+    def _on_browse_mounts(self) -> None:
+        self._save_ui_to_config()
+        host = self.ed_rec_host.text().strip()
+        port = int(self.ed_rec_port.text().strip() or 2101)
+        user = self.ed_rec_user.text().strip()
+        passwd = self.ed_rec_pass.text()
+        self.lbl_rec_status.setText(f"Haetaan sourcetablea ({host}:{port})...")
 
-        lf_mounts = ttk.LabelFrame(self.tab_rec, text="Casterin mountpointit (klikkaa valitaksesi)", padding=8)
-        lf_mounts.pack(fill="both", expand=True, pady=(10, 0))
-        self.mount_entries: List[Dict[str, str]] = []
-        self.mount_list = tk.Listbox(lf_mounts, height=10, font=("TkFixedFont", 9), bg="#0b1324", fg="#e2e8f0", selectbackground="#0284c7", selectforeground="#ffffff", relief="flat", bd=4)
-        self.mount_list.pack(fill="both", expand=True)
-        self.mount_list.bind("<<ListboxSelect>>", self._on_select_mount)
+        def ok(entries: List[Dict[str, str]]) -> None:
+            self.mount_entries = entries
+            self._render_mount_table()
+            self.lbl_rec_status.setText(f"Löytyi {len(entries)} mountpointia.")
 
-    def _labeled_entry(
-        self, parent: tk.Widget, label: str, var: tk.StringVar, width: int, show: str = ""
-    ) -> ttk.Frame:
-        f = ttk.Frame(parent)
-        ttk.Label(f, text=label).pack(anchor="w")
-        ttk.Entry(f, textvariable=var, width=width, show=show).pack(fill="x")
-        return f
-
-    # --- Actions ---
-    def _run_bg(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_err: Callable[[Exception], None]) -> None:
-        def worker() -> None:
-            try:
-                res = fn()
-                self.root.after(0, lambda: on_ok(res))
-            except Exception as exc:
-                self.root.after(0, lambda e=exc: on_err(e))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_ftp_days(self) -> None:
-        self.ftp_status.set("Haetaan päiviä SWEPOS FTP:stä...")
         self._run_bg(
-            lambda: swepos_list_days(
-                self.ftp_host.get().strip(),
-                self.ftp_user.get().strip(),
-                self.ftp_pass.get(),
-                int(self.ftp_year.get()),
-            ),
-            lambda days: (
-                self.ftp_doy.set(days[0] if days else ""),
-                self.ftp_status.set(f"Tuoreimmat päivät (DOY): {', '.join(days[:15])}"),
-            ),
-            lambda e: self.ftp_status.set(f"FTP-virhe: {e}"),
-        )
-
-    def _on_ftp_stations(self) -> None:
-        doy = self.ftp_doy.get().strip()
-        if not doy:
-            messagebox.showwarning(APP_TITLE, "Anna päivä (DOY), esim. 348.")
-            return
-        self.ftp_status.set("Listataan asemia...")
-        self._run_bg(
-            lambda: swepos_list_stations(
-                self.ftp_host.get().strip(),
-                self.ftp_user.get().strip(),
-                self.ftp_pass.get(),
-                int(self.ftp_year.get()),
-                doy,
-            ),
-            lambda st: self.ftp_status.set(f"Asemat ({len(st)}): {', '.join(st[:30])}..."),
-            lambda e: self.ftp_status.set(f"FTP-virhe: {e}"),
-        )
-
-    def _on_ftp_download(self) -> None:
-        doy = self.ftp_doy.get().strip()
-        station = self.ftp_station.get().strip()
-        year = int(self.ftp_year.get())
-        if not doy or not station:
-            messagebox.showwarning(APP_TITLE, "Anna päivä (DOY) ja asema.")
-            return
-        self.ftp_status.set(f"Ladataan & puretaan {station} ({year}/{doy})...")
-        dest = WORK_DIR / "swepos" / f"{year}_{doy}_{station}"
-
-        def ok(res: Dict[str, Any]) -> None:
-            self.base_paths_txt.delete("1.0", "end")
-            self.base_paths_txt.insert("1.0", "\n".join(res["obs_files"]))
-            self.nav_paths_txt.delete("1.0", "end")
-            self.nav_paths_txt.insert("1.0", "\n".join(res["nav_files"]))
-            h = res.get("header") or {}
-            self.base_hdr_var.set(
-                f"Tukiasema: {h.get('marker_name', '-')} | Antenni: {h.get('antenna', '-')} | "
-                f"DELTA H: {(h.get('delta_hen') or [0.0])[0]} m"
-            )
-            self.ftp_status.set("Lataus ja CRX -> RNX purku valmis!")
-
-        self._run_bg(
-            lambda: swepos_download_day(
-                self.ftp_host.get().strip(),
-                self.ftp_user.get().strip(),
-                self.ftp_pass.get(),
-                year,
-                doy,
-                station,
-                dest,
-            ),
+            lambda: fetch_ntrip_sourcetable(host, port, user, passwd),
             ok,
-            lambda e: self.ftp_status.set(f"Latausvirhe: {e}"),
+            lambda err: self.lbl_rec_status.setText(f"Sourcetable-virhe: {err}"),
         )
 
-    def _pick_base_files(self) -> None:
-        paths = filedialog.askopenfilenames(
-            title="Valitse tukiaseman RINEX- tai MML .zip -tiedosto(t)",
-            filetypes=[("GNSS / MML tiedostot", "*.zip *.obs *.rnx *.rxo *.crx *.gz"), ("Kaikki tiedostot", "*.*")],
-        )
-        if not paths:
+    def _render_mount_table(self) -> None:
+        q = self.ed_mount_filter.text().strip().lower()
+        filtered = [
+            e
+            for e in self.mount_entries
+            if not q
+            or q in e["mount"].lower()
+            or q in e["format"].lower()
+            or q in e["country"].lower()
+            or q in e["identifier"].lower()
+            or q in e["nav_system"].lower()
+        ]
+        self.tbl_mounts.setRowCount(len(filtered))
+        for r, e in enumerate(filtered):
+            for c, key in enumerate(("mount", "format", "nav_system", "country", "identifier")):
+                self.tbl_mounts.setItem(r, c, QTableWidgetItem(e[key]))
+
+    def _on_mount_selected(self) -> None:
+        row = self.tbl_mounts.currentRow()
+        if row < 0:
             return
+        item = self.tbl_mounts.item(row, 0)
+        if not item:
+            return
+        mp = item.text().strip()
+        self.ed_rec_mount.setText(mp)
+        cur_fn = self.ed_rec_file.text().strip()
+        if not cur_fn or cur_fn == "stream.rtcm3" or cur_fn.endswith(".rtcm3"):
+            self.ed_rec_file.setText(f"{mp.lower()}.rtcm3")
+        self._save_ui_to_config()
+
+    def _on_start_rec(self) -> None:
+        self._save_ui_to_config()
+        try:
+            self.recorder.start(
+                {
+                    "host": self.ed_rec_host.text(),
+                    "port": int(self.ed_rec_port.text() or 2101),
+                    "mount": self.ed_rec_mount.text(),
+                    "user": self.ed_rec_user.text(),
+                    "password": self.ed_rec_pass.text(),
+                    "out_dir": self.ed_rec_dir.text(),
+                    "filename": self.ed_rec_file.text(),
+                    "daily_rotate": self.chk_rec_daily.isChecked(),
+                    "send_gga": self.chk_rec_gga.isChecked(),
+                    "lat": float(self.ed_rec_lat.text() or 0.0),
+                    "lon": float(self.ed_rec_lon.text() or 0.0),
+                    "hgt": float(self.ed_rec_hgt.text() or 0.0),
+                }
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, APP_TITLE, str(exc))
+
+    def _on_stop_rec(self) -> None:
+        recorded = self.recorder.stop()
+        if recorded and pathlib.Path(recorded).is_file():
+            self._set_rover_file(recorded)
+            self.lbl_rec_status.setText(f"Tallennettu: {pathlib.Path(recorded).name}")
+            self._switch_page(1)
+
+    def _poll_recorder(self) -> None:
+        st = self.recorder.get_status()
+        mb = st["bytes"] / 1048576.0
+        self.lbl_rec_status.setText(
+            f"{st['status']} · {mb:.2f} MB · {st['elapsed_s']} s"
+        )
+
+    # ---------------- Page 2 Actions ----------------
+    def _pick_base_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Valitse MML .zip tai tukiaseman RINEX-tiedosto(t)",
+            str(pathlib.Path.home() / "Downloads"),
+            "GNSS / MML (*.zip *.obs *.rnx *.rxo *.crx *.gz);;Kaikki tiedostot (*)",
+        )
+        if paths:
+            self._ingest_base_files(paths)
+
+    def _ingest_base_files(self, paths: List[str]) -> None:
         obs_list: List[str] = []
         nav_list: List[str] = []
         for raw_p in paths:
@@ -1387,154 +2061,249 @@ class PpkStudioApp:
                 obs_list.append(str(p))
 
         if obs_list:
-            self.base_paths_txt.delete("1.0", "end")
-            self.base_paths_txt.insert("1.0", "\n".join(obs_list))
-            h = parse_rinex_header(pathlib.Path(obs_list[0]))
-            self.base_hdr_var.set(
-                f"Tukiasema: {h.get('marker_name') or '-'} | Alku: {h.get('first_obs') or '-'} | "
-                f"Antenni: {h.get('antenna') or '-'} | DELTA H: {(h.get('delta_hen') or [0.0])[0]} m"
-            )
+            self.txt_base_paths.setPlainText("\n".join(obs_list))
+            self.base_hdr = parse_rinex_header(pathlib.Path(obs_list[0]))
+            self._update_base_summary()
         if nav_list:
-            self.nav_paths_txt.delete("1.0", "end")
-            self.nav_paths_txt.insert("1.0", "\n".join(nav_list))
+            self.txt_nav_paths.setPlainText("\n".join(nav_list))
+        self._save_ui_to_config()
+        self._refresh_overlap_status()
 
     def _pick_nav_files(self) -> None:
-        paths = filedialog.askopenfilenames(title="Valitse navigointitiedosto(t)")
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Valitse navigointitiedosto(t)",
+            str(pathlib.Path.home() / "Downloads"),
+            "Navigointi (*.nav *.rxn *.rxg *.rxl *.rxf *.rxp *.rnx *.gz);;Kaikki (*)",
+        )
         if paths:
-            self.nav_paths_txt.delete("1.0", "end")
-            self.nav_paths_txt.insert("1.0", "\n".join(paths))
+            self.txt_nav_paths.setPlainText("\n".join(paths))
+            self._save_ui_to_config()
 
-    def _pick_rover_file(self) -> None:
-        path = filedialog.askopenfilename(title="Valitse oman aseman tiedosto (.obs/.rnx/.crx.gz/.rtcm3)")
-        if path:
-            self.rover_path_var.set(path)
+    def _update_base_summary(self) -> None:
+        h = self.base_hdr
+        if not h or not h.get("path"):
+            return
+        span = f"{h.get('first_obs') or '?'} – {h.get('last_obs') or '?'}"
+        self.lbl_base_summary.setText(
+            f"Asema: {h.get('marker_name') or '-'}  ·  Aikaväli: {span}  ·  "
+            f"Antenni: {h.get('antenna') or '-'}  ·  DELTA H: {(h.get('delta_hen') or [0.0])[0]} m"
+        )
 
-    def _pick_rec_dir(self) -> None:
-        d = filedialog.askdirectory(title="Valitse tallennuskansio")
-        if d:
-            self.rec_dir.set(d)
+    def _on_ftp_days(self) -> None:
+        self._save_ui_to_config()
+        self.lbl_ftp_status.setText("Haetaan päiviä SWEPOS FTP:stä...")
+        self._run_bg(
+            lambda: swepos_list_days(
+                self.ed_ftp_host.text().strip(),
+                self.ed_ftp_user.text().strip(),
+                self.ed_ftp_pass.text(),
+                int(self.ed_ftp_year.text()),
+            ),
+            lambda days: (
+                self.ed_ftp_doy.setText(days[0] if days else ""),
+                self.lbl_ftp_status.setText(f"Tuoreimmat päivät (DOY): {', '.join(days[:15])}"),
+                self._save_ui_to_config(),
+            ),
+            lambda err: self.lbl_ftp_status.setText(f"FTP-virhe: {err}"),
+        )
 
-    def _on_solve_ppk(self) -> None:
-        base_paths = self.base_paths_txt.get("1.0", "end").splitlines()
-        nav_paths = self.nav_paths_txt.get("1.0", "end").splitlines()
-        params = {
-            "rover_path": self.rover_path_var.get(),
-            "base_paths": base_paths,
-            "nav_paths": nav_paths,
-            "systems": self.sys_var.get(),
-            "elev_mask": self.mask_var.get(),
-            "rtcm_time": self.tr_var.get(),
-            "apply_delta_h": self.apply_dh_var.get(),
-        }
-        self.btn_solve.configure(state="disabled")
-        self.ppk_out.delete("1.0", "end")
-        self.ppk_out.insert("end", "Lasketaan staattista PPK-ratkaisua RTKLIB:llä...\n")
+    def _on_ftp_stations(self) -> None:
+        self._save_ui_to_config()
+        doy = self.ed_ftp_doy.text().strip()
+        if not doy:
+            QMessageBox.warning(self, APP_TITLE, "Anna päivä (DOY), esim. 348.")
+            return
+        self.lbl_ftp_status.setText("Listataan asemia...")
+        self._run_bg(
+            lambda: swepos_list_stations(
+                self.ed_ftp_host.text().strip(),
+                self.ed_ftp_user.text().strip(),
+                self.ed_ftp_pass.text(),
+                int(self.ed_ftp_year.text()),
+                doy,
+            ),
+            lambda st: self.lbl_ftp_status.setText(f"Asemat ({len(st)}): {', '.join(st[:30])}..."),
+            lambda err: self.lbl_ftp_status.setText(f"FTP-virhe: {err}"),
+        )
+
+    def _on_ftp_auto_from_rover(self) -> None:
+        target_dt = dt.datetime.now(dt.timezone.utc)
+        if self.rover_hdr.get("first_obs"):
+            try:
+                target_dt = dt.datetime.strptime(self.rover_hdr["first_obs"], "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+        elif self.ed_rover_path.text().strip():
+            rp = pathlib.Path(self.ed_rover_path.text().strip())
+            if rp.is_file():
+                target_dt = dt.datetime.fromtimestamp(rp.stat().st_mtime, tz=dt.timezone.utc)
+        self.ed_ftp_year.setText(str(target_dt.year))
+        self.ed_ftp_doy.setText(f"{target_dt.timetuple().tm_yday:03d}")
+        self._on_ftp_download()
+
+    def _on_ftp_download(self) -> None:
+        self._save_ui_to_config()
+        doy = self.ed_ftp_doy.text().strip()
+        station = self.ed_ftp_station.text().strip()
+        year = int(self.ed_ftp_year.text())
+        if not doy or not station:
+            QMessageBox.warning(self, APP_TITLE, "Anna päivä (DOY) ja asema.")
+            return
+        self.lbl_ftp_status.setText(f"Ladataan & puretaan {station} ({year}/{doy})...")
+        dest = WORK_DIR / "swepos" / f"{year}_{doy}_{station}"
 
         def ok(res: Dict[str, Any]) -> None:
-            self.btn_solve.configure(state="normal")
+            self.txt_base_paths.setPlainText("\n".join(res["obs_files"]))
+            self.txt_nav_paths.setPlainText("\n".join(res["nav_files"]))
+            self.base_hdr = res.get("header") or {}
+            self._update_base_summary()
+            self.lbl_ftp_status.setText("SWEPOS-lataus ja CRX → RNX purku valmis!")
+            self._save_ui_to_config()
+            self._refresh_overlap_status()
+
+        self._run_bg(
+            lambda: swepos_download_day(
+                self.ed_ftp_host.text().strip(),
+                self.ed_ftp_user.text().strip(),
+                self.ed_ftp_pass.text(),
+                year,
+                doy,
+                station,
+                dest,
+            ),
+            ok,
+            lambda err: self.lbl_ftp_status.setText(f"Latausvirhe: {err}"),
+        )
+
+    # ---------------- Page 3 Actions ----------------
+    def _pick_rover_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Valitse Rover-tiedosto",
+            self.ed_rec_dir.text() or str(WORK_DIR),
+            "GNSS (*.rtcm3 *.rtcm *.obs *.rnx *.rxo *.crx *.gz);;Kaikki (*)",
+        )
+        if path:
+            self._set_rover_file(path)
+
+    def _set_rover_file(self, path: str) -> None:
+        self.ed_rover_path.setText(path)
+        self._save_ui_to_config()
+        self._refresh_rover_header()
+
+    def _refresh_rover_header(self) -> None:
+        rp = pathlib.Path(self.ed_rover_path.text().strip())
+        if not rp.is_file():
+            self.rover_hdr = {}
+            self._refresh_overlap_status()
+            return
+        self.lbl_overlap.setText("Tarkistetaan Rover-tiedoston aikaväliä...")
+        self._run_bg(
+            lambda: inspect_gnss_file(rp, self.ed_tr.text().strip()),
+            lambda hdr: (setattr(self, "rover_hdr", hdr), self._refresh_overlap_status()),
+            lambda _err: self._refresh_overlap_status(),
+        )
+
+    def _refresh_overlap_status(self) -> None:
+        r_first, r_last = self.rover_hdr.get("first_obs"), self.rover_hdr.get("last_obs")
+        b_first, b_last = self.base_hdr.get("first_obs"), self.base_hdr.get("last_obs")
+        if not r_first or not b_first:
+            parts = []
+            if r_first:
+                parts.append(f"Rover: {r_first} – {r_last or '?'}")
+            if b_first:
+                parts.append(f"Tukiasema: {b_first} – {b_last or '?'}")
+            self.lbl_overlap.setText("  |  ".join(parts) if parts else "Valitse rover- ja tukiasematiedosto.")
+            self.lbl_overlap.setStyleSheet("color: #94a3b8;")
+            return
+        try:
+            rf = dt.datetime.strptime(r_first, "%Y-%m-%d %H:%M:%S")
+            rl = dt.datetime.strptime(r_last or r_first, "%Y-%m-%d %H:%M:%S")
+            bf = dt.datetime.strptime(b_first, "%Y-%m-%d %H:%M:%S")
+            bl = dt.datetime.strptime(b_last or b_first, "%Y-%m-%d %H:%M:%S")
+            overlap = min(rl, bl) >= max(rf, bf)
+            msg = f"Rover: {r_first} – {r_last or '?'}   |   Tukiasema: {b_first} – {b_last or '?'}"
+            if overlap:
+                self.lbl_overlap.setText(f"✓ Ajat osuvat päällekkäin!   {msg}")
+                self.lbl_overlap.setStyleSheet("color: #4ade80; font-weight: 600;")
+            else:
+                self.lbl_overlap.setText(f"⚠ Ajat eivät osu päällekkäin!   {msg}")
+                self.lbl_overlap.setStyleSheet("color: #fbbf24; font-weight: 600;")
+        except Exception:
+            pass
+
+    def _on_solve_ppk(self) -> None:
+        self._save_ui_to_config()
+        params = {
+            "rover_path": self.ed_rover_path.text().strip(),
+            "base_paths": self.txt_base_paths.toPlainText().splitlines(),
+            "nav_paths": self.txt_nav_paths.toPlainText().splitlines(),
+            "systems": self.cmb_sys.currentText(),
+            "elev_mask": self.ed_mask.text().strip(),
+            "rtcm_time": self.ed_tr.text().strip(),
+            "apply_delta_h": self.chk_delta_h.isChecked(),
+        }
+        self.btn_solve.setEnabled(False)
+        self.pbar.setVisible(True)
+        self.txt_ppk_log.setPlainText("Lasketaan staattista PPK-ratkaisua RTKLIB:llä...")
+
+        def ok(res: Dict[str, Any]) -> None:
+            self.btn_solve.setEnabled(True)
+            self.pbar.setVisible(False)
             self.last_job_dir = res["job_dir"]
             s = res["solution"]
             enu = res["enu_diff_vs_rover_header_mm"]
+
+            self.kpi_fix[1].setText(f"{res['fix_pct']}% ({res['fix_epochs']}/{res['total_epochs']})")
+            self.kpi_std[1].setText(f"{s['sdn_m']*1000:.1f} / {s['sde_m']*1000:.1f} / {s['sdu_m']*1000:.1f} mm")
+            self.kpi_ratio[1].setText(f"{s['ratio']:.1f} / {s['ns']}")
+            self.kpi_enu[1].setText(
+                f"{enu['e_mm']} / {enu['n_mm']} / {enu['u_mm']} mm" if enu else "-"
+            )
+
+            self.ed_copy_xyz.setText(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
+            self.ed_copy_llh.setText(f"{s['lat']:.9f} {s['lon']:.9f} {s['height']:.4f}")
+
             lines = [
-                "=== STAATTINEN PPK-TULOS (RTKLIB) ===",
                 f"Lat / Lon        : {s['lat']:.9f}°, {s['lon']:.9f}°",
                 f"Korkeus (ellips.): {s['height']:.4f} m",
                 f"ECEF XYZ         : {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f} m",
-                f"FIX-aste         : {res['fix_pct']}% ({res['fix_epochs']}/{res['total_epochs']} epookkia)",
-                f"Ratio / Satell.  : {s['ratio']:.1f} / {s['ns']}",
-                f"Keskihajonta N/E/U: {s['sdn_m']*1000:.1f} / {s['sde_m']*1000:.1f} / {s['sdu_m']*1000:.1f} mm",
                 f"Tukiasema ARP    : {res['ref_xyz_used']} ({'DELTA H lisätty' if res['delta_h_applied'] else 'ilman DELTA H'})",
+                f"LLH-tiedosto     : {res['pos_llh_file']}",
+                f"XYZ-tiedosto     : {res['pos_xyz_file']}",
             ]
-            if enu:
-                lines.append(
-                    f"Ero rover-otsikkoon (E/N/U): {enu['e_mm']} / {enu['n_mm']} / {enu['u_mm']} mm"
-                )
-            lines.extend(
-                [
-                    f"LLH-tiedosto     : {res['pos_llh_file']}",
-                    f"XYZ-tiedosto     : {res['pos_xyz_file']}",
-                ]
-            )
-            self.ppk_out.delete("1.0", "end")
-            self.ppk_out.insert("end", "\n".join(lines) + "\n")
-            self.copy_xyz_var.set(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
-            self.copy_llh_var.set(f"{s['lat']:.9f} {s['lon']:.9f} {s['height']:.4f}")
+            self.txt_ppk_log.setPlainText("\n".join(lines))
 
-        def err(e: Exception) -> None:
-            self.btn_solve.configure(state="normal")
-            self.ppk_out.insert("end", f"\nVIRHE: {e}\n")
-            messagebox.showerror(APP_TITLE, str(e))
+        def err(msg: str) -> None:
+            self.btn_solve.setEnabled(True)
+            self.pbar.setVisible(False)
+            self.txt_ppk_log.setPlainText(f"VIRHE:\n{msg}")
+            QMessageBox.warning(self, APP_TITLE, msg)
 
         self._run_bg(lambda: run_ppk_job(params), ok, err)
 
-    def _copy_text(self, text: str) -> None:
+    def _copy_with_feedback(self, text: str, btn: QPushButton, orig_label: str) -> None:
         if not text:
             return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.root.update()
-
-    def _on_browse_mounts(self) -> None:
-        host = self.rec_host.get().strip()
-        port = int(self.rec_port.get() or 2101)
-        user = self.rec_user.get().strip()
-        passwd = self.rec_pass.get()
-        self.rec_status_var.set(f"Haetaan sourcetablea ({host}:{port})...")
-
-        def ok(entries: List[Dict[str, str]]) -> None:
-            self.mount_entries = entries
-            self.mount_list.delete(0, "end")
-            for e in entries:
-                self.mount_list.insert(
-                    "end",
-                    f"{e['mount']:<18} | {e['format']:<12} | {e['nav_system']:<14} | {e['country']} | {e['identifier']}",
-                )
-            self.rec_status_var.set(f"Löytyi {len(entries)} mountpointia.")
-
-        self._run_bg(
-            lambda: fetch_ntrip_sourcetable(host, port, user, passwd),
-            ok,
-            lambda e: self.rec_status_var.set(f"Sourcetable-virhe: {e}"),
+        cb = QApplication.clipboard()
+        if cb:
+            cb.setText(text)
+        btn.setText("Kopioitu ✓")
+        btn.setObjectName("SuccessBtn")
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+        QTimer.singleShot(
+            1400,
+            lambda: (
+                btn.setText(orig_label),
+                btn.setObjectName(""),
+                btn.style().unpolish(btn),
+                btn.style().polish(btn),
+            ),
         )
 
-    def _on_select_mount(self, _event: Any) -> None:
-        sel = self.mount_list.curselection()
-        if not sel:
-            return
-        idx = int(sel[0])
-        if 0 <= idx < len(self.mount_entries):
-            mp = self.mount_entries[idx]["mount"]
-            self.rec_mount.set(mp)
-            if self.rec_file.get() in ("", "stream.rtcm3") or self.rec_file.get().endswith(".rtcm3"):
-                self.rec_file.set(f"{mp.lower()}.rtcm3")
-
-    def _on_stop_rec(self) -> None:
-        recorded = self.recorder.stop()
-        if recorded and pathlib.Path(recorded).is_file():
-            self.rover_path_var.set(recorded)
-            self.rec_status_var.set(f"Tallennettu & siirretty laskentaan: {recorded}")
-            self.nb.select(self.tab_base)
-
-    def _on_ftp_auto_from_rover(self) -> None:
-        rover_str = self.rover_path_var.get().strip()
-        target_dt = dt.datetime.now(dt.timezone.utc)
-        if rover_str and pathlib.Path(rover_str).is_file():
-            rp = pathlib.Path(rover_str)
-            if rp.suffix.lower() not in (".rtcm3", ".rtcm", ".bin"):
-                hdr = parse_rinex_header(rp)
-                if hdr.get("first_obs"):
-                    try:
-                        target_dt = dt.datetime.strptime(hdr["first_obs"], "%Y-%m-%d %H:%M:%S")
-                    except Exception:
-                        pass
-            else:
-                target_dt = dt.datetime.fromtimestamp(rp.stat().st_mtime, tz=dt.timezone.utc)
-        self.ftp_year.set(str(target_dt.year))
-        self.ftp_doy.set(f"{target_dt.timetuple().tm_yday:03d}")
-        self._on_ftp_download()
-
-    def _open_job_dir(self) -> None:
-        target = self.last_job_dir or str(WORK_DIR / "jobs")
+    def _open_folder(self, target: str) -> None:
         pathlib.Path(target).mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
             os.startfile(target)  # type: ignore[attr-defined]
@@ -1543,47 +2312,21 @@ class PpkStudioApp:
         else:
             subprocess.Popen(["xdg-open", target])
 
-    def _on_start_rec(self) -> None:
-        try:
-            self.recorder.start(
-                {
-                    "host": self.rec_host.get(),
-                    "port": int(self.rec_port.get() or 2101),
-                    "mount": self.rec_mount.get(),
-                    "user": self.rec_user.get(),
-                    "password": self.rec_pass.get(),
-                    "out_dir": self.rec_dir.get(),
-                    "filename": self.rec_file.get(),
-                    "daily_rotate": self.rec_daily.get(),
-                    "send_gga": self.rec_gga.get(),
-                    "lat": float(self.rec_lat.get() or 0.0),
-                    "lon": float(self.rec_lon.get() or 0.0),
-                    "hgt": float(self.rec_hgt.get() or 0.0),
-                }
-            )
-        except Exception as exc:
-            messagebox.showerror(APP_TITLE, str(exc))
-
-    def _poll_recorder(self) -> None:
-        st = self.recorder.get_status()
-        mb = st["bytes"] / 1048576.0
-        self.rec_status_var.set(
-            f"{st['status']} | {mb:.2f} MB | {st['elapsed_s']} s | {st['current_file'] or '-'}"
-        )
-        self.root.after(1000, self._poll_recorder)
-
-    def _on_close(self) -> None:
+    def closeEvent(self, event: Any) -> None:
+        self._save_ui_to_config()
         self.recorder.stop()
-        self.root.destroy()
+        super().closeEvent(event)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GNSS PPK Studio (Desktop)")
     parser.parse_args()
     WORK_DIR.mkdir(parents=True, exist_ok=True)
-    root = tk.Tk()
-    PpkStudioApp(root)
-    root.mainloop()
+    app = QApplication(sys.argv)
+    app.setStyleSheet(QSS)
+    win = PpkStudioWindow()
+    win.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
