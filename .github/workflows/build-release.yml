@@ -79,34 +79,13 @@ jobs:
 
       - name: Build RTKLIB binaries (Windows MSVC)
         if: runner.os == 'Windows'
-        shell: bash
+        shell: cmd
         run: |
-          mkdir -p rtklib_bin
-          FLAGS="/nologo /O2 /DWIN32 /DWIN_STATIC /D_CRT_SECURE_NO_WARNINGS /DTRACE /DENAGLO /DENAQZS /DENAGAL /DENACMP /DENAIRN /DNFREQ=6 /DNEXOBS=3 /I rtklib_src/src"
-          LIBS="ws2_32.lib winmm.lib"
-          cl $FLAGS rtklib_src/app/consapp/rnx2rtkp/rnx2rtkp.c \
-            rtklib_src/src/rtkcmn.c rtklib_src/src/trace.c rtklib_src/src/rinex.c \
-            rtklib_src/src/rtkpos.c rtklib_src/src/postpos.c rtklib_src/src/solution.c \
-            rtklib_src/src/lambda.c rtklib_src/src/geoid.c rtklib_src/src/sbas.c \
-            rtklib_src/src/preceph.c rtklib_src/src/pntpos.c rtklib_src/src/ephemeris.c \
-            rtklib_src/src/options.c rtklib_src/src/ppp.c rtklib_src/src/ppp_ar.c \
-            rtklib_src/src/rtcm.c rtklib_src/src/rtcm2.c rtklib_src/src/rtcm3.c \
-            rtklib_src/src/rtcm3e.c rtklib_src/src/ionex.c rtklib_src/src/tides.c \
-            rtklib_src/src/sofa.c \
-            /Fe:rtklib_bin/rnx2rtkp.exe /link $LIBS
-          cl $FLAGS rtklib_src/app/consapp/convbin/convbin.c \
-            rtklib_src/src/rtkcmn.c rtklib_src/src/trace.c rtklib_src/src/rinex.c \
-            rtklib_src/src/sbas.c rtklib_src/src/preceph.c rtklib_src/src/rcvraw.c \
-            rtklib_src/src/convrnx.c rtklib_src/src/rtcm.c rtklib_src/src/rtcm2.c \
-            rtklib_src/src/rtcm3.c rtklib_src/src/rtcm3e.c rtklib_src/src/pntpos.c \
-            rtklib_src/src/ephemeris.c rtklib_src/src/ionex.c rtklib_src/src/sofa.c \
-            rtklib_src/src/rcv/novatel.c rtklib_src/src/rcv/ublox.c \
-            rtklib_src/src/rcv/crescent.c rtklib_src/src/rcv/skytraq.c \
-            rtklib_src/src/rcv/javad.c rtklib_src/src/rcv/nvs.c \
-            rtklib_src/src/rcv/binex.c rtklib_src/src/rcv/rt17.c \
-            rtklib_src/src/rcv/septentrio.c rtklib_src/src/rcv/swiftnav.c \
-            rtklib_src/src/rcv/unicore.c \
-            /Fe:rtklib_bin/convbin.exe /link $LIBS
+          if not exist rtklib_bin mkdir rtklib_bin
+          set FLAGS=/nologo /O2 /DWIN32 /DWIN_STATIC /D_CRT_SECURE_NO_WARNINGS /DTRACE /DENAGLO /DENAQZS /DENAGAL /DENACMP /DENAIRN /DNFREQ=6 /DNEXOBS=3 /I rtklib_src\src
+          set LIBS=ws2_32.lib winmm.lib
+          cl %FLAGS% rtklib_src\app\consapp\rnx2rtkp\rnx2rtkp.c rtklib_src\src\rtkcmn.c rtklib_src\src\trace.c rtklib_src\src\rinex.c rtklib_src\src\rtkpos.c rtklib_src\src\postpos.c rtklib_src\src\solution.c rtklib_src\src\lambda.c rtklib_src\src\geoid.c rtklib_src\src\sbas.c rtklib_src\src\preceph.c rtklib_src\src\pntpos.c rtklib_src\src\ephemeris.c rtklib_src\src\options.c rtklib_src\src\ppp.c rtklib_src\src\ppp_ar.c rtklib_src\src\rtcm.c rtklib_src\src\rtcm2.c rtklib_src\src\rtcm3.c rtklib_src\src\rtcm3e.c rtklib_src\src\ionex.c rtklib_src\src\tides.c rtklib_src\src\sofa.c /Fe:rtklib_bin\rnx2rtkp.exe /link %LIBS%
+          cl %FLAGS% rtklib_src\app\consapp\convbin\convbin.c rtklib_src\src\rtkcmn.c rtklib_src\src\trace.c rtklib_src\src\rinex.c rtklib_src\src\sbas.c rtklib_src\src\preceph.c rtklib_src\src\rcvraw.c rtklib_src\src\convrnx.c rtklib_src\src\rtcm.c rtklib_src\src\rtcm2.c rtklib_src\src\rtcm3.c rtklib_src\src\rtcm3e.c rtklib_src\src\pntpos.c rtklib_src\src\ephemeris.c rtklib_src\src\ionex.c rtklib_src\src\sofa.c rtklib_src\src\rcv\novatel.c rtklib_src\src\rcv\ublox.c rtklib_src\src\rcv\crescent.c rtklib_src\src\rcv\skytraq.c rtklib_src\src\rcv\javad.c rtklib_src\src\rcv\nvs.c rtklib_src\src\rcv\binex.c rtklib_src\src\rcv\rt17.c rtklib_src\src\rcv\septentrio.c rtklib_src\src\rcv\swiftnav.c rtklib_src\src\rcv\unicore.c /Fe:rtklib_bin\convbin.exe /link %LIBS%
 
       - name: Build Single-File Desktop App with PyInstaller (Linux/macOS)
         if: runner.os != 'Windows'
