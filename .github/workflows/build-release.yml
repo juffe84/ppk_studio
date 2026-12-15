@@ -1,0 +1,148 @@
+name: Build and Release PPK Studio
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os_label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_label: linux-x64
+            runner: ubuntu-latest
+            zip_name: ppk_studio-linux-x64.zip
+          - os_label: macos-arm64
+            runner: macos-latest
+            zip_name: ppk_studio-macos-arm64.zip
+          - os_label: windows-x64
+            runner: windows-latest
+            zip_name: ppk_studio-windows-x64.zip
+
+    steps:
+      - name: Checkout ppk_studio
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install tkinter on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+
+      - name: Install PyInstaller
+        run: pip install --upgrade pip pyinstaller
+
+      - name: Setup MSYS2 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            make
+            git
+
+      - name: Clone rtklibexplorer/RTKLIB
+        shell: bash
+        run: |
+          git clone --depth 1 https://github.com/rtklibexplorer/RTKLIB.git rtklib_src
+
+      - name: Build RTKLIB binaries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p rtklib_bin
+          for app in rnx2rtkp convbin str2str; do
+            make -C "rtklib_src/app/consapp/${app}/gcc" -j4 LDLIBS="-lm -lpthread"
+            cp "rtklib_src/app/consapp/${app}/gcc/${app}" "rtklib_bin/"
+          done
+
+      - name: Build RTKLIB binaries (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p rtklib_bin
+          for app in rnx2rtkp convbin str2str; do
+            make -C "rtklib_src/app/consapp/${app}/gcc" -j4 CC=clang LDLIBS="-lm -lpthread"
+            cp "rtklib_src/app/consapp/${app}/gcc/${app}" "rtklib_bin/"
+          done
+
+      - name: Build RTKLIB binaries (Windows MSYS2)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          mkdir -p rtklib_bin
+          OPTS="-DWIN32 -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=4 -DNEXOBS=3"
+          for app in rnx2rtkp convbin str2str; do
+            make -C "rtklib_src/app/consapp/${app}/gcc" -j4 CC=gcc OPTS="$OPTS" LDLIBS="-lm -lws2_32 -lwinmm -lpthread"
+            cp "rtklib_src/app/consapp/${app}/gcc/${app}.exe" "rtklib_bin/"
+          done
+          ldd rtklib_bin/rnx2rtkp.exe | awk '/mingw64/ {print $3}' | xargs -r -I{} cp -u "{}" rtklib_bin/ || true
+
+      - name: Build Desktop App with PyInstaller (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --name PPKStudio \
+            --add-data "rtklib_bin:bin" \
+            ppk_studio.py
+          cp README.md dist/
+
+      - name: Build Desktop App with PyInstaller (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --name PPKStudio \
+            --add-data "rtklib_bin;bin" \
+            ppk_studio.py
+          cp README.md dist/
+
+      - name: Package release zip
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cd dist
+            ditto -c -k --sequesterRsrc --keepParent PPKStudio.app "../${{ matrix.zip_name }}"
+          elif [ "${{ runner.os }}" = "Linux" ]; then
+            cd dist
+            zip -r "../${{ matrix.zip_name }}" PPKStudio README.md
+          else
+            powershell -Command "Compress-Archive -Path dist/PPKStudio,dist/README.md -DestinationPath '${{ matrix.zip_name }}' -Force"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os_label }}
+          path: ${{ matrix.zip_name }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'PPK Studio (Desktop)' }}
+          generate_release_notes: true
+          files: release_assets/*.zip

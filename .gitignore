@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+bin/
+jobs/
+recordings/
+swepos/
+uploads/
+.DS_Store
