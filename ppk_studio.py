@@ -10,6 +10,7 @@ Zero third-party Python dependencies (Python 3.8+ standard library + tkinter).
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import ftplib
 import gzip
@@ -18,6 +19,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -468,14 +470,70 @@ def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# RTKLIB str2str NTRIP Stream Recorder
+# NTRIP Sourcetable Browser & str2str Recorder
 # ---------------------------------------------------------------------------
+def fetch_ntrip_sourcetable(
+    host: str, port: int = 2101, user: str = "", password: str = ""
+) -> List[Dict[str, str]]:
+    """Fetch and parse STR mountpoints from an NTRIP caster sourcetable."""
+    if not host.strip():
+        raise ValueError("Anna casterin osoite (host).")
+    with socket.create_connection((host.strip(), int(port)), timeout=10.0) as sock:
+        sock.settimeout(10.0)
+        auth_hdr = ""
+        if user or password:
+            tok = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+            auth_hdr = f"Authorization: Basic {tok}\r\n"
+        req = (
+            f"GET / HTTP/1.1\r\n"
+            f"Host: {host.strip()}:{port}\r\n"
+            f"Ntrip-Version: Ntrip/2.0\r\n"
+            f"User-Agent: NTRIP PPKStudio/1.0\r\n"
+            f"{auth_hdr}"
+            f"Connection: close\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        chunks: List[bytes] = []
+        while True:
+            try:
+                data = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not data:
+                break
+            chunks.append(data)
+            if b"ENDSOURCETABLE" in data:
+                break
+    raw = b"".join(chunks).decode("latin-1", errors="replace")
+    entries: List[Dict[str, str]] = []
+    for line in raw.splitlines():
+        if not line.startswith("STR;"):
+            continue
+        cols = line.split(";")
+        if len(cols) < 12:
+            continue
+        entries.append(
+            {
+                "mount": cols[1].strip(),
+                "identifier": cols[2].strip(),
+                "format": cols[3].strip(),
+                "nav_system": cols[6].strip(),
+                "country": cols[8].strip(),
+                "lat": cols[9].strip(),
+                "lon": cols[10].strip(),
+            }
+        )
+    return entries
+
+
 class NtripRecorder:
-    """Wrapper around RTKLIB str2str binary for NTRIP stream recording."""
+    """Wrapper around RTKLIB str2str binary (with socket fallback if str2str.exe is absent)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
         self.state: Dict[str, Any] = {
             "running": False,
             "status": "Valmis",
@@ -510,9 +568,6 @@ class NtripRecorder:
 
     def start(self, cfg: Dict[str, Any]) -> None:
         self.stop()
-        str2str = find_rtklib_binary("str2str")
-        if not str2str:
-            raise FileNotFoundError("str2str-binääriä ei löytynyt.")
         host = str(cfg.get("host", "")).strip()
         port = int(cfg.get("port", 2101))
         mount = str(cfg.get("mount", "")).strip().lstrip("/")
@@ -530,56 +585,134 @@ class NtripRecorder:
             p = pathlib.Path(filename)
             filename = f"{p.stem}_%Y%m%d{p.suffix or '.rtcm3'}"
         out_path = out_dir / filename
-        out_spec = f"file://{out_path}::T" + ("::S=24" if daily else "")
 
-        auth = f"{user}:{passwd}@" if (user or passwd) else ""
-        in_spec = f"ntrip://{auth}{host}:{port}/{mount}"
+        str2str = find_rtklib_binary("str2str")
+        if str2str:
+            out_spec = f"file://{out_path}::T" + ("::S=24" if daily else "")
+            auth = f"{user}:{passwd}@" if (user or passwd) else ""
+            in_spec = f"ntrip://{auth}{host}:{port}/{mount}"
+            cmd = [str2str, "-in", in_spec, "-out", out_spec]
+            if cfg.get("send_gga"):
+                cmd.extend(
+                    [
+                        "-n",
+                        "2000",
+                        "-p",
+                        str(cfg.get("lat") or "0.0"),
+                        str(cfg.get("lon") or "0.0"),
+                        str(cfg.get("hgt") or "0.0"),
+                    ]
+                )
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            with self._lock:
+                self._proc = proc
+                self.state.update(
+                    {
+                        "running": True,
+                        "status": f"str2str tallentaa ({host}/{mount})",
+                        "bytes": 0,
+                        "started_at": time.time(),
+                        "current_file": str(out_path),
+                    }
+                )
+            return
 
-        cmd = [str2str, "-in", in_spec, "-out", out_spec]
-        if cfg.get("send_gga"):
-            cmd.extend(
-                [
-                    "-n",
-                    "2000",
-                    "-p",
-                    str(cfg.get("lat") or "0.0"),
-                    str(cfg.get("lon") or "0.0"),
-                    str(cfg.get("hgt") or "0.0"),
-                ]
-            )
-
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
+        # Fallback if str2str binary is not present (e.g. Windows CMake build)
+        self._stop_evt.clear()
         with self._lock:
-            self._proc = proc
             self.state.update(
                 {
                     "running": True,
-                    "status": f"str2str tallentaa ({host}/{mount})",
+                    "status": f"Tallennetaan ({host}/{mount})",
                     "bytes": 0,
                     "started_at": time.time(),
                     "current_file": str(out_path),
                 }
             )
+        self._thread = threading.Thread(
+            target=self._run_socket_fallback,
+            args=(host, port, mount, user, passwd, out_path, daily),
+            daemon=True,
+        )
+        self._thread.start()
 
-    def stop(self) -> None:
+    def _run_socket_fallback(
+        self, host: str, port: int, mount: str, user: str, passwd: str, out_path: pathlib.Path, daily: bool
+    ) -> None:
+        while not self._stop_evt.is_set():
+            sock: Optional[socket.socket] = None
+            fout = None
+            try:
+                sock = socket.create_connection((host, port), timeout=10.0)
+                sock.settimeout(10.0)
+                auth_hdr = ""
+                if user or passwd:
+                    tok = base64.b64encode(f"{user}:{passwd}".encode("utf-8")).decode("ascii")
+                    auth_hdr = f"Authorization: Basic {tok}\r\n"
+                req = (
+                    f"GET /{mount} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                    f"Ntrip-Version: Ntrip/2.0\r\nUser-Agent: NTRIP PPKStudio/1.0\r\n"
+                    f"{auth_hdr}Connection: close\r\n\r\n"
+                )
+                sock.sendall(req.encode("ascii"))
+                buf = b""
+                while b"\r\n\r\n" not in buf and b"ICY 200 OK\r\n" not in buf and len(buf) < 8192:
+                    c = sock.recv(1024)
+                    if not c:
+                        raise ConnectionError("EOF")
+                    buf += c
+                sep = b"\r\n\r\n" if b"\r\n\r\n" in buf else b"ICY 200 OK\r\n"
+                idx = buf.find(sep)
+                leftover = buf[idx + len(sep) :] if idx != -1 else b""
+                cur = ""
+                while not self._stop_evt.is_set():
+                    target = pathlib.Path(dt.datetime.now(dt.timezone.utc).strftime(str(out_path))) if daily else out_path
+                    if str(target) != cur:
+                        if fout:
+                            fout.close()
+                        fout = open(target, "ab")
+                        cur = str(target)
+                    if leftover:
+                        fout.write(leftover)
+                        fout.flush()
+                        leftover = b""
+                    data = sock.recv(4096)
+                    if not data:
+                        raise ConnectionError("EOF")
+                    fout.write(data)
+                    fout.flush()
+            except Exception:
+                if not self._stop_evt.is_set():
+                    self._stop_evt.wait(10.0)
+            finally:
+                if fout:
+                    fout.close()
+                if sock:
+                    sock.close()
+
+    def stop(self) -> Optional[str]:
+        self._stop_evt.set()
         with self._lock:
             proc = self._proc
             self._proc = None
+            last_file = self.state.get("current_file", "")
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
         with self._lock:
             self.state["running"] = False
-            if self.state["status"].startswith("str2str tallentaa"):
+            if "tallentaa" in self.state["status"] or "Tallennetaan" in self.state["status"]:
                 self.state["status"] = "Pysäytetty"
+        if last_file and "%" in last_file:
+            cand = dt.datetime.now(dt.timezone.utc).strftime(last_file)
+            if pathlib.Path(cand).is_file():
+                return cand
+        return last_file or None
 
 
 # ---------------------------------------------------------------------------
@@ -899,18 +1032,19 @@ class PpkStudioApp:
 
         nb = ttk.Notebook(self.root)
         nb.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.nb = nb
 
-        self.tab_ppk = ttk.Frame(nb, padding=12)
-        self.tab_base = ttk.Frame(nb, padding=12)
         self.tab_rec = ttk.Frame(nb, padding=12)
+        self.tab_base = ttk.Frame(nb, padding=12)
+        self.tab_ppk = ttk.Frame(nb, padding=12)
 
-        nb.add(self.tab_base, text="1. Tukiasema (SWEPOS / MML)")
-        nb.add(self.tab_ppk, text="2. Jälkilaskenta (RTKLIB PPK)")
-        nb.add(self.tab_rec, text="3. NTRIP-tallennin (str2str)")
+        nb.add(self.tab_rec, text="1. NTRIP-tallennin (str2str)")
+        nb.add(self.tab_base, text="2. Tukiasema (SWEPOS / MML)")
+        nb.add(self.tab_ppk, text="3. Jälkilaskenta (RTKLIB PPK)")
 
+        self._build_rec_tab()
         self._build_base_tab()
         self._build_ppk_tab()
-        self._build_rec_tab()
 
     # --- Tab 1: Base Station (SWEPOS FTP / MML Local) ---
     def _build_base_tab(self) -> None:
@@ -936,8 +1070,9 @@ class PpkStudioApp:
         self._labeled_entry(row2, "Päivä (DOY)", self.ftp_doy, 8).pack(side="left", padx=(0, 4))
         ttk.Button(row2, text="Hae päivät", command=self._on_ftp_days).pack(side="left", padx=(0, 10), pady=(14, 0))
         self._labeled_entry(row2, "Asema", self.ftp_station, 14).pack(side="left", padx=(0, 4))
-        ttk.Button(row2, text="Listaa asemat", command=self._on_ftp_stations).pack(side="left", padx=(0, 10), pady=(14, 0))
-        ttk.Button(row2, text="Lataa & pura (.crx.gz → .rnx)", command=self._on_ftp_download).pack(side="left", pady=(14, 0))
+        ttk.Button(row2, text="Listaa asemat", command=self._on_ftp_stations).pack(side="left", padx=(0, 8), pady=(14, 0))
+        ttk.Button(row2, text="Lataa & pura (.crx.gz → .rnx)", command=self._on_ftp_download).pack(side="left", padx=(0, 8), pady=(14, 0))
+        ttk.Button(row2, text="Hae tallennuksen ajalta", command=self._on_ftp_auto_from_rover).pack(side="left", pady=(14, 0))
 
         self.ftp_status = tk.StringVar(value="Syötä SWEPOS-tunnukset tai käytä alla paikallista MML RINEX -dataa.")
         ttk.Label(lf_ftp, textvariable=self.ftp_status, wraplength=840).pack(anchor="w", pady=(4, 0))
@@ -1003,9 +1138,25 @@ class PpkStudioApp:
         self.btn_solve.pack(side="left", padx=(0, 10))
         ttk.Button(btn_row, text="Avaa tuloskansio", command=self._open_job_dir).pack(side="left")
 
-        lf_out = ttk.LabelFrame(self.tab_ppk, text="Tulokset", padding=10)
+        lf_out = ttk.LabelFrame(self.tab_ppk, text="Tulokset & kopioitavat tukiasemakoordinaatit", padding=10)
         lf_out.pack(fill="both", expand=True)
-        self.ppk_out = scrolledtext.ScrolledText(lf_out, height=16, font=("TkFixedFont", 10))
+
+        self.copy_xyz_var = tk.StringVar()
+        self.copy_llh_var = tk.StringVar()
+
+        c1 = ttk.Frame(lf_out)
+        c1.pack(fill="x", pady=2)
+        ttk.Label(c1, text="ECEF XYZ (m):", width=16).pack(side="left")
+        ttk.Entry(c1, textvariable=self.copy_xyz_var, font=("TkFixedFont", 10)).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(c1, text="Kopioi XYZ", command=lambda: self._copy_text(self.copy_xyz_var.get())).pack(side="left")
+
+        c2 = ttk.Frame(lf_out)
+        c2.pack(fill="x", pady=(2, 8))
+        ttk.Label(c2, text="LLH (Lat Lon H):", width=16).pack(side="left")
+        ttk.Entry(c2, textvariable=self.copy_llh_var, font=("TkFixedFont", 10)).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(c2, text="Kopioi LLH", command=lambda: self._copy_text(self.copy_llh_var.get())).pack(side="left")
+
+        self.ppk_out = scrolledtext.ScrolledText(lf_out, height=13, font=("TkFixedFont", 10))
         self.ppk_out.pack(fill="both", expand=True)
 
     # --- Tab 3: NTRIP Recorder ---
@@ -1050,11 +1201,19 @@ class PpkStudioApp:
 
         r4 = ttk.Frame(lf_rec)
         r4.pack(fill="x", pady=8)
+        ttk.Button(r4, text="Hae mountpointit", command=self._on_browse_mounts).pack(side="left", padx=(0, 8))
         ttk.Button(r4, text="Aloita tallennus", command=self._on_start_rec).pack(side="left", padx=(0, 8))
-        ttk.Button(r4, text="Pysäytä", command=self.recorder.stop).pack(side="left")
+        ttk.Button(r4, text="Pysäytä ja siirrä laskentaan", command=self._on_stop_rec).pack(side="left")
 
         self.rec_status_var = tk.StringVar(value="Valmis")
         ttk.Label(lf_rec, textvariable=self.rec_status_var, font=("TkFixedFont", 10)).pack(anchor="w", pady=(6, 0))
+
+        lf_mounts = ttk.LabelFrame(self.tab_rec, text="Casterin mountpointit (klikkaa valitaksesi)", padding=8)
+        lf_mounts.pack(fill="both", expand=True, pady=(10, 0))
+        self.mount_entries: List[Dict[str, str]] = []
+        self.mount_list = tk.Listbox(lf_mounts, height=10, font=("TkFixedFont", 9))
+        self.mount_list.pack(fill="both", expand=True)
+        self.mount_list.bind("<<ListboxSelect>>", self._on_select_mount)
 
     def _labeled_entry(
         self, parent: tk.Widget, label: str, var: tk.StringVar, width: int, show: str = ""
@@ -1210,6 +1369,8 @@ class PpkStudioApp:
             )
             self.ppk_out.delete("1.0", "end")
             self.ppk_out.insert("end", "\n".join(lines) + "\n")
+            self.copy_xyz_var.set(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
+            self.copy_llh_var.set(f"{s['lat']:.9f} {s['lon']:.9f} {s['height']:.4f}")
 
         def err(e: Exception) -> None:
             self.btn_solve.configure(state="normal")
@@ -1217,6 +1378,72 @@ class PpkStudioApp:
             messagebox.showerror(APP_TITLE, str(e))
 
         self._run_bg(lambda: run_ppk_job(params), ok, err)
+
+    def _copy_text(self, text: str) -> None:
+        if not text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
+
+    def _on_browse_mounts(self) -> None:
+        host = self.rec_host.get().strip()
+        port = int(self.rec_port.get() or 2101)
+        user = self.rec_user.get().strip()
+        passwd = self.rec_pass.get()
+        self.rec_status_var.set(f"Haetaan sourcetablea ({host}:{port})...")
+
+        def ok(entries: List[Dict[str, str]]) -> None:
+            self.mount_entries = entries
+            self.mount_list.delete(0, "end")
+            for e in entries:
+                self.mount_list.insert(
+                    "end",
+                    f"{e['mount']:<18} | {e['format']:<12} | {e['nav_system']:<14} | {e['country']} | {e['identifier']}",
+                )
+            self.rec_status_var.set(f"Löytyi {len(entries)} mountpointia.")
+
+        self._run_bg(
+            lambda: fetch_ntrip_sourcetable(host, port, user, passwd),
+            ok,
+            lambda e: self.rec_status_var.set(f"Sourcetable-virhe: {e}"),
+        )
+
+    def _on_select_mount(self, _event: Any) -> None:
+        sel = self.mount_list.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.mount_entries):
+            mp = self.mount_entries[idx]["mount"]
+            self.rec_mount.set(mp)
+            if self.rec_file.get() in ("", "stream.rtcm3") or self.rec_file.get().endswith(".rtcm3"):
+                self.rec_file.set(f"{mp.lower()}.rtcm3")
+
+    def _on_stop_rec(self) -> None:
+        recorded = self.recorder.stop()
+        if recorded and pathlib.Path(recorded).is_file():
+            self.rover_path_var.set(recorded)
+            self.rec_status_var.set(f"Tallennettu & siirretty laskentaan: {recorded}")
+            self.nb.select(self.tab_base)
+
+    def _on_ftp_auto_from_rover(self) -> None:
+        rover_str = self.rover_path_var.get().strip()
+        target_dt = dt.datetime.now(dt.timezone.utc)
+        if rover_str and pathlib.Path(rover_str).is_file():
+            rp = pathlib.Path(rover_str)
+            if rp.suffix.lower() not in (".rtcm3", ".rtcm", ".bin"):
+                hdr = parse_rinex_header(rp)
+                if hdr.get("first_obs"):
+                    try:
+                        target_dt = dt.datetime.strptime(hdr["first_obs"], "%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        pass
+            else:
+                target_dt = dt.datetime.fromtimestamp(rp.stat().st_mtime, tz=dt.timezone.utc)
+        self.ftp_year.set(str(target_dt.year))
+        self.ftp_doy.set(f"{target_dt.timetuple().tm_yday:03d}")
+        self._on_ftp_download()
 
     def _open_job_dir(self) -> None:
         target = self.last_job_dir or str(WORK_DIR / "jobs")

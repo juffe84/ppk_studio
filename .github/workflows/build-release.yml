@@ -50,17 +50,6 @@ jobs:
       - name: Install PyInstaller
         run: python -m pip install pyinstaller
 
-      - name: Setup MSYS2 (Windows)
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: false
-          install: >-
-            mingw-w64-x86_64-gcc
-            make
-            git
-
       - name: Clone rtklibexplorer/RTKLIB
         shell: bash
         run: |
@@ -84,16 +73,15 @@ jobs:
             cp "rtklib_src/app/consapp/${app}/gcc/${app}" "rtklib_bin/"
           done
 
-      - name: Build RTKLIB binaries (Windows MSYS2)
+      - name: Build RTKLIB binaries (Windows CMake/MSVC)
         if: runner.os == 'Windows'
-        shell: msys2 {0}
+        shell: bash
         run: |
+          cmake -S rtklib_src -B rtklib_build
+          cmake --build rtklib_build --config Release --target rnx2rtkp convbin -j 4
           mkdir -p rtklib_bin
-          WIN_CFLAGS="-std=c99 -O3 -DWIN32 -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=6 -DNEXOBS=3 -DSVR_REUSEADDR -I../../../../src"
-          for app in rnx2rtkp convbin str2str; do
-            make -C "rtklib_src/app/consapp/${app}/gcc" -j4 CC=gcc CFLAGS="$WIN_CFLAGS" LDFLAGS="-static" LDLIBS="-lm -lws2_32 -lwinmm -lpthread"
-            cp "rtklib_src/app/consapp/${app}/gcc/${app}.exe" "rtklib_bin/"
-          done
+          cp rtklib_src/bin/Release/rnx2rtkp.exe rtklib_bin/
+          cp rtklib_src/bin/Release/convbin.exe rtklib_bin/
 
       - name: Build Single-File Desktop App with PyInstaller (Linux/macOS)
         if: runner.os != 'Windows'
