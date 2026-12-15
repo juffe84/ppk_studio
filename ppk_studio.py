@@ -919,6 +919,26 @@ def swepos_download_day(
 # ---------------------------------------------------------------------------
 # PPK Solver (convbin + rnx2rtkp)
 # ---------------------------------------------------------------------------
+def _convert_rtcm3(
+    src: pathlib.Path,
+    out_path: pathlib.Path,
+    is_nav: bool,
+    convbin: str,
+    tr_hint: str = "",
+) -> pathlib.Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    flag = "-n" if is_nav else "-o"
+    cmd = [convbin, "-r", "rtcm3", flag, str(out_path)]
+    tag_file = pathlib.Path(str(src) + ".tag")
+    if tr_hint.strip() and not tag_file.is_file():
+        cmd.extend(["-tr", *tr_hint.strip().split()])
+    cmd.append(str(src))
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if res.returncode != 0 or not out_path.is_file():
+        raise RuntimeError(f"convbin epäonnistui ({src.name}):\n{res.stderr or res.stdout}")
+    return out_path
+
+
 def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
     job_dir = WORK_DIR / "jobs" / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -930,23 +950,17 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             "rnx2rtkp-työkalua ei löytynyt. Laita RTKLIB-binäärit bin/-kansioon tai PATHiin."
         )
 
+    tr_hint = str(params.get("rtcm_time") or "").strip()
+    convbin = find_rtklib_binary("convbin", rtklib_dir)
+
     rover_raw = pathlib.Path(str(params["rover_path"]).strip()).expanduser()
     if not rover_raw.is_file():
         raise FileNotFoundError(f"Rover-tiedostoa ei löydy: {rover_raw}")
 
     if rover_raw.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
-        convbin = find_rtklib_binary("convbin", rtklib_dir)
         if not convbin:
             raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
-        rover_obs = job_dir / (rover_raw.stem + ".obs")
-        cmd = [convbin, "-r", "rtcm3", "-o", str(rover_obs)]
-        tr_hint = str(params.get("rtcm_time") or "").strip()
-        if tr_hint:
-            cmd.extend(["-tr", *tr_hint.split()])
-        cmd.append(str(rover_raw))
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if res.returncode != 0 or not rover_obs.is_file():
-            raise RuntimeError(f"convbin epäonnistui:\n{res.stderr or res.stdout}")
+        rover_obs = _convert_rtcm3(rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint)
     else:
         prepared = prepare_rinex_file(rover_raw, job_dir / "rover")
         obs_cands = [p for p in prepared if not is_nav_file(p) and not is_ignored_file(p)]
@@ -961,7 +975,14 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
     for bp in base_paths_raw:
         if not bp.is_file():
             raise FileNotFoundError(f"Tukiasematiedostoa ei löydy: {bp}")
-        base_prepared.extend(prepare_rinex_file(bp, job_dir / "base"))
+        if bp.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+            if not convbin:
+                raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
+            base_prepared.append(
+                _convert_rtcm3(bp, job_dir / "base" / (bp.stem + ".obs"), False, convbin, tr_hint)
+            )
+        else:
+            base_prepared.extend(prepare_rinex_file(bp, job_dir / "base"))
 
     base_obs_list: List[pathlib.Path] = []
     extra_nav_list: List[pathlib.Path] = []
@@ -973,7 +994,7 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
         else:
             base_obs_list.append(p)
     if not base_obs_list:
-        raise ValueError("Tukiaseman havaintotiedostoa (.obs/.rnx/.rxo) ei löytynyt.")
+        raise ValueError("Tukiaseman havaintotiedostoa (.obs/.rnx/.rxo/.rtcm3) ei löytynyt.")
 
     base_obs = base_obs_list[0]
     base_hdr = parse_rinex_header(base_obs)
@@ -983,10 +1004,18 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
         if not np_str.strip():
             continue
         np_p = pathlib.Path(np_str.strip()).expanduser()
-        if np_p.is_file():
+        if not np_p.is_file():
+            continue
+        if np_p.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+            if not convbin:
+                raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> .nav -muunnokseen.")
+            nav_list.append(
+                _convert_rtcm3(np_p, job_dir / "nav" / (np_p.stem + ".nav"), True, convbin, tr_hint)
+            )
+        else:
             nav_list.extend(prepare_rinex_file(np_p, job_dir / "nav"))
     if not nav_list:
-        raise ValueError("Navigointi-/efemeriditiedosto (.nav / _GN.rnx / .rxn) puuttuu.")
+        raise ValueError("Navigointi-/efemeriditiedosto (.nav / _GN.rnx / .rxn / .rtcm3) puuttuu.")
 
     base_xyz = base_hdr.get("approx_xyz")
     if not base_xyz or not any(abs(v) > 1.0 for v in base_xyz):
@@ -1662,10 +1691,10 @@ class PpkStudioWindow(QMainWindow):
         title.setObjectName("PageTitle")
         lay.addWidget(title)
 
-        # Card A: Finnish MML .zip / local RINEX
-        card_mml, ml = self._make_card("Suomi — Maanmittauslaitos (MML .zip tai paikallinen RINEX)")
+        # Card A: Finnish MML .zip / local RINEX / RTCM3 folder
+        card_mml, ml = self._make_card("Paikalliset tiedostot — MML .zip, RINEX tai .rtcm3-kansio")
         self.base_drop = FileDropZone(
-            "Pudota MML .zip -paketti tähän tai klikkaa valitaksesi tiedostoselaimella",
+            "Pudota MML .zip, RINEX tai .rtcm3 tähän tai klikkaa valitaksesi",
             "Purkaa automaattisesti .rxo / .obs / .crx.gz havainnot sekä nav/.rxn/.rxg/.rxl/.rxf/.rxp efemeridit",
         )
         self.base_drop.clicked.connect(self._pick_base_files)
@@ -1673,12 +1702,15 @@ class PpkStudioWindow(QMainWindow):
         ml.addWidget(self.base_drop)
 
         btn_row = QHBoxLayout()
-        b_obs = QPushButton("Valitse MML .zip / RINEX...")
+        b_obs = QPushButton("Valitse MML .zip / RINEX / .rtcm3...")
         b_obs.setObjectName("PrimaryBtn")
         b_obs.clicked.connect(self._pick_base_files)
-        b_nav = QPushButton("Lisää erillinen efemeridi (.nav / _GN.rnx)...")
+        b_dir = QPushButton("Lataa RTCM3-kansio (oma + tukiasema + eph)...")
+        b_dir.clicked.connect(self._pick_rtcm3_folder)
+        b_nav = QPushButton("Lisää erillinen efemeridi...")
         b_nav.clicked.connect(self._pick_nav_files)
         btn_row.addWidget(b_obs)
+        btn_row.addWidget(b_dir)
         btn_row.addWidget(b_nav)
         btn_row.addStretch(1)
         ml.addLayout(btn_row)
@@ -1833,17 +1865,26 @@ class PpkStudioWindow(QMainWindow):
         self.ed_copy_llh = QLineEdit()
         self.ed_copy_llh.setReadOnly(True)
         self.ed_copy_llh.setFont(QFont("Monospace", 11))
-        self.btn_copy_llh = QPushButton("Kopioi LLH")
-        self.btn_copy_llh.clicked.connect(lambda: self._copy_with_feedback(self.ed_copy_llh.text(), self.btn_copy_llh, "Kopioi LLH"))
+        self.btn_copy_llh = QPushButton("Kopioi GPS Dec")
+        self.btn_copy_llh.clicked.connect(lambda: self._copy_with_feedback(self.ed_copy_llh.text(), self.btn_copy_llh, "Kopioi GPS Dec"))
+
+        self.ed_copy_dms = QLineEdit()
+        self.ed_copy_dms.setReadOnly(True)
+        self.ed_copy_dms.setFont(QFont("Monospace", 11))
+        self.btn_copy_dms = QPushButton("Kopioi DMS")
+        self.btn_copy_dms.clicked.connect(lambda: self._copy_with_feedback(self.ed_copy_dms.text(), self.btn_copy_dms, "Kopioi DMS"))
 
         cgrid = QGridLayout()
         cgrid.setSpacing(8)
         cgrid.addWidget(QLabel("ECEF XYZ (m):"), 0, 0)
         cgrid.addWidget(self.ed_copy_xyz, 0, 1)
         cgrid.addWidget(self.btn_copy_xyz, 0, 2)
-        cgrid.addWidget(QLabel("LLH (Lat Lon H):"), 1, 0)
+        cgrid.addWidget(QLabel("GPS Dec (Lat, Lon, H):"), 1, 0)
         cgrid.addWidget(self.ed_copy_llh, 1, 1)
         cgrid.addWidget(self.btn_copy_llh, 1, 2)
+        cgrid.addWidget(QLabel("GPS DMS (D° M' S\"):"), 2, 0)
+        cgrid.addWidget(self.ed_copy_dms, 2, 1)
+        cgrid.addWidget(self.btn_copy_dms, 2, 2)
         rl.addLayout(cgrid)
 
         self.txt_ppk_log = QTextEdit()
@@ -2080,19 +2121,64 @@ class PpkStudioWindow(QMainWindow):
     def _pick_base_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Valitse MML .zip tai tukiaseman RINEX-tiedosto(t)",
+            "Valitse MML .zip, tukiaseman RINEX tai .rtcm3",
             str(pathlib.Path.home() / "Downloads"),
-            "GNSS / MML (*.zip *.obs *.rnx *.rxo *.crx *.gz);;Kaikki tiedostot (*)",
+            "GNSS / MML (*.zip *.obs *.rnx *.rxo *.crx *.gz *.rtcm3 *.rtcm);;Kaikki tiedostot (*)",
         )
         if paths:
             self._ingest_base_files(paths)
 
+    def _pick_rtcm3_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Valitse RTCM3-kansio (esim. testi2)",
+            str(pathlib.Path.home() / "gnss_logs"),
+        )
+        if not folder:
+            return
+        d = pathlib.Path(folder)
+        rtcms = sorted(d.glob("*.rtcm3"))
+        rover_p: Optional[pathlib.Path] = None
+        base_p: Optional[pathlib.Path] = None
+        nav_p: Optional[pathlib.Path] = None
+        for f in rtcms:
+            low = f.name.lower()
+            if "eph" in low or "taun" in low or "nav" in low:
+                nav_p = f
+            elif "oma" in low or "rover" in low:
+                rover_p = f
+            elif "kaup" in low or "base" in low or "ref" in low:
+                base_p = f
+        if rover_p:
+            self._set_rover_file(str(rover_p))
+        if base_p:
+            self.txt_base_paths.setPlainText(str(base_p))
+            self.chk_delta_h.setChecked(False)
+            self._run_bg(
+                lambda bp=base_p: inspect_gnss_file(bp, self.ed_tr.text().strip()),
+                lambda hdr: (setattr(self, "base_hdr", hdr), self._update_base_summary(), self._refresh_overlap_status()),
+                lambda _e: None,
+            )
+        if nav_p:
+            self.txt_nav_paths.setPlainText(str(nav_p))
+        self._save_ui_to_config()
+        if rover_p and base_p and nav_p:
+            self._switch_page(2)
+
     def _ingest_base_files(self, paths: List[str]) -> None:
         obs_list: List[str] = []
         nav_list: List[str] = []
+        has_rtcm_base = False
         for raw_p in paths:
             p = pathlib.Path(raw_p)
-            if p.suffix.lower() in (".zip", ".gz", ".crx"):
+            if p.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+                low = p.name.lower()
+                if "eph" in low or "taun" in low or "nav" in low:
+                    nav_list.append(str(p))
+                else:
+                    obs_list.append(str(p))
+                    has_rtcm_base = True
+            elif p.suffix.lower() in (".zip", ".gz", ".crx"):
                 dest = WORK_DIR / "mml_unpacked" / p.stem
                 prepared = prepare_rinex_file(p, dest)
                 for item in prepared:
@@ -2109,8 +2195,18 @@ class PpkStudioWindow(QMainWindow):
 
         if obs_list:
             self.txt_base_paths.setPlainText("\n".join(obs_list))
-            self.base_hdr = parse_rinex_header(pathlib.Path(obs_list[0]))
-            self._update_base_summary()
+            first_p = pathlib.Path(obs_list[0])
+            if first_p.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+                self.chk_delta_h.setChecked(False)
+                self._run_bg(
+                    lambda bp=first_p: inspect_gnss_file(bp, self.ed_tr.text().strip()),
+                    lambda hdr: (setattr(self, "base_hdr", hdr), self._update_base_summary(), self._refresh_overlap_status()),
+                    lambda _e: None,
+                )
+            else:
+                self.chk_delta_h.setChecked(True)
+                self.base_hdr = parse_rinex_header(first_p)
+                self._update_base_summary()
         if nav_list:
             self.txt_nav_paths.setPlainText("\n".join(nav_list))
         self._save_ui_to_config()
@@ -2121,7 +2217,7 @@ class PpkStudioWindow(QMainWindow):
             self,
             "Valitse navigointitiedosto(t)",
             str(pathlib.Path.home() / "Downloads"),
-            "Navigointi (*.nav *.rxn *.rxg *.rxl *.rxf *.rxp *.rnx *.gz);;Kaikki (*)",
+            "Navigointi (*.nav *.rxn *.rxg *.rxl *.rxf *.rxp *.rnx *.gz *.rtcm3 *.rtcm);;Kaikki (*)",
         )
         if paths:
             self.txt_nav_paths.setPlainText("\n".join(paths))
@@ -2309,16 +2405,37 @@ class PpkStudioWindow(QMainWindow):
                 f"{enu['e_mm']} / {enu['n_mm']} / {enu['u_mm']} mm" if enu else "-"
             )
 
+            def _to_dms(deg_val: float, pos_ch: str, neg_ch: str) -> str:
+                hemi = pos_ch if deg_val >= 0 else neg_ch
+                v = abs(deg_val)
+                d = int(v)
+                m_f = (v - d) * 60.0
+                m = int(m_f)
+                sec = (m_f - m) * 60.0
+                return f"{d}° {m:02d}' {sec:08.5f}\" {hemi}"
+
+            def _to_ddm(deg_val: float, pos_ch: str, neg_ch: str) -> str:
+                hemi = pos_ch if deg_val >= 0 else neg_ch
+                v = abs(deg_val)
+                d = int(v)
+                m_f = (v - d) * 60.0
+                return f"{d}° {m_f:010.7f}' {hemi}"
+
+            dms_str = f"{_to_dms(s['lat'], 'N', 'S')}, {_to_dms(s['lon'], 'E', 'W')}, {s['height']:.4f} m"
+            ddm_str = f"{_to_ddm(s['lat'], 'N', 'S')}, {_to_ddm(s['lon'], 'E', 'W')}, {s['height']:.4f} m"
+
             self.ed_copy_xyz.setText(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
-            self.ed_copy_llh.setText(f"{s['lat']:.9f} {s['lon']:.9f} {s['height']:.4f}")
+            self.ed_copy_llh.setText(f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f}")
+            self.ed_copy_dms.setText(dms_str)
 
             lines = [
-                f"Lat / Lon        : {s['lat']:.9f}°, {s['lon']:.9f}°",
-                f"Korkeus (ellips.): {s['height']:.4f} m",
-                f"ECEF XYZ         : {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f} m",
-                f"Tukiasema ARP    : {res['ref_xyz_used']} ({'DELTA H lisätty' if res['delta_h_applied'] else 'ilman DELTA H'})",
-                f"LLH-tiedosto     : {res['pos_llh_file']}",
-                f"XYZ-tiedosto     : {res['pos_xyz_file']}",
+                f"GPS Dec (Lat, Lon, H): {s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f} m",
+                f"GPS DDM (Deg Min)    : {ddm_str}",
+                f"GPS DMS (Deg Min Sec): {dms_str}",
+                f"ECEF XYZ             : {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f} m",
+                f"Tukiasema ARP        : {res['ref_xyz_used']} ({'DELTA H lisätty' if res['delta_h_applied'] else 'ilman DELTA H'})",
+                f"LLH-tiedosto         : {res['pos_llh_file']}",
+                f"XYZ-tiedosto         : {res['pos_xyz_file']}",
             ]
             self.txt_ppk_log.setPlainText("\n".join(lines))
 
