@@ -25,6 +25,9 @@ jobs:
           - os_label: macos-arm64
             runner: macos-latest
             zip_name: ppk_studio-macos-arm64.zip
+          - os_label: macos-x64
+            runner: macos-15-intel
+            zip_name: ppk_studio-macos-x64.zip
           - os_label: windows-x64
             runner: windows-latest
             zip_name: ppk_studio-windows-x64.zip
@@ -86,29 +89,26 @@ jobs:
         shell: msys2 {0}
         run: |
           mkdir -p rtklib_bin
-          OPTS="-DWIN32 -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=4 -DNEXOBS=3"
+          WIN_CFLAGS="-std=c99 -O3 -DWIN32 -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=6 -DNEXOBS=3 -DSVR_REUSEADDR -I../../../../src"
           for app in rnx2rtkp convbin str2str; do
-            make -C "rtklib_src/app/consapp/${app}/gcc" -j4 CC=gcc OPTS="$OPTS" LDLIBS="-lm -lws2_32 -lwinmm -lpthread"
+            make -C "rtklib_src/app/consapp/${app}/gcc" -j4 CC=gcc CFLAGS="$WIN_CFLAGS" LDFLAGS="-static" LDLIBS="-lm -lws2_32 -lwinmm -lpthread"
             cp "rtklib_src/app/consapp/${app}/gcc/${app}.exe" "rtklib_bin/"
           done
-          ldd rtklib_bin/rnx2rtkp.exe | awk '/mingw64/ {print $3}' | xargs -r -I{} cp -u "{}" rtklib_bin/ || true
 
-      - name: Build Desktop App with PyInstaller (Linux/macOS)
+      - name: Build Single-File Desktop App with PyInstaller (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
-          pyinstaller --noconfirm --onedir --windowed --name PPKStudio \
+          pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
             --add-data "rtklib_bin:bin" \
             ppk_studio.py
-          cp README.md dist/
 
-      - name: Build Desktop App with PyInstaller (Windows)
+      - name: Build Single-File Desktop App with PyInstaller (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          pyinstaller --noconfirm --onedir --windowed --name PPKStudio \
+          pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
             --add-data "rtklib_bin;bin" \
             ppk_studio.py
-          cp README.md dist/
 
       - name: Package release zip
         shell: bash
@@ -117,10 +117,12 @@ jobs:
             cd dist
             ditto -c -k --sequesterRsrc --keepParent PPKStudio.app "../${{ matrix.zip_name }}"
           elif [ "${{ runner.os }}" = "Linux" ]; then
+            cp README.md dist/
             cd dist
             zip -r "../${{ matrix.zip_name }}" PPKStudio README.md
           else
-            powershell -Command "Compress-Archive -Path dist/PPKStudio,dist/README.md -DestinationPath '${{ matrix.zip_name }}' -Force"
+            cp README.md dist/
+            powershell -Command "Compress-Archive -Path dist/PPKStudio.exe,dist/README.md -DestinationPath '${{ matrix.zip_name }}' -Force"
           fi
 
       - name: Upload artifact
@@ -131,6 +133,7 @@ jobs:
 
   release:
     needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
