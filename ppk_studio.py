@@ -595,42 +595,43 @@ def fetch_ntrip_sourcetable(
             tok = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
             auth_hdr = f"Authorization: Basic {tok}\r\n"
         req = (
-            f"GET / HTTP/1.1\r\n"
+            f"GET / HTTP/1.0\r\n"
             f"Host: {host.strip()}:{port}\r\n"
-            f"Ntrip-Version: Ntrip/2.0\r\n"
             f"User-Agent: NTRIP PPKStudio/1.0\r\n"
             f"{auth_hdr}"
+            f"Accept: */*\r\n"
             f"Connection: close\r\n\r\n"
         )
         sock.sendall(req.encode("ascii"))
-        chunks: List[bytes] = []
-        while True:
+        buf = bytearray()
+        while len(buf) < 2 * 1024 * 1024:
             try:
                 data = sock.recv(4096)
             except socket.timeout:
                 break
             if not data:
                 break
-            chunks.append(data)
-            if b"ENDSOURCETABLE" in data:
+            buf.extend(data)
+            if b"endsourcetable" in buf[-8192:].lower():
                 break
-    raw = b"".join(chunks).decode("latin-1", errors="replace")
+    raw = buf.decode("latin-1", errors="replace")
     entries: List[Dict[str, str]] = []
     for line in raw.splitlines():
+        line = line.strip()
         if not line.startswith("STR;"):
             continue
         cols = line.split(";")
-        if len(cols) < 12:
+        if len(cols) < 4:
             continue
         entries.append(
             {
-                "mount": cols[1].strip(),
-                "identifier": cols[2].strip(),
-                "format": cols[3].strip(),
-                "nav_system": cols[6].strip(),
-                "country": cols[8].strip(),
-                "lat": cols[9].strip(),
-                "lon": cols[10].strip(),
+                "mount": cols[1].strip() if len(cols) > 1 else "",
+                "identifier": cols[2].strip() if len(cols) > 2 else "",
+                "format": cols[3].strip() if len(cols) > 3 else "",
+                "nav_system": cols[6].strip() if len(cols) > 6 else "",
+                "country": cols[8].strip() if len(cols) > 8 else "",
+                "lat": cols[9].strip() if len(cols) > 9 else "",
+                "lon": cols[10].strip() if len(cols) > 10 else "",
             }
         )
     return entries
@@ -1112,10 +1113,10 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Background Qt worker
+# Background Qt worker & custom widgets
 # ---------------------------------------------------------------------------
-class _BgWorker(QObject):
-    finished = pyqtSignal(object)
+class _FnThread(QThread):
+    succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
 
     def __init__(self, fn: Callable[[], Any]) -> None:
@@ -1125,9 +1126,35 @@ class _BgWorker(QObject):
     def run(self) -> None:
         try:
             res = self._fn()
-            self.finished.emit(res)
+            self.succeeded.emit(res)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class MountComboBox(QComboBox):
+    clickedEmpty = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self.lineEdit():
+            self.lineEdit().setPlaceholderText("klikkaa valitaksesi tai kirjoita")
+            self.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if obj is self.lineEdit() and event.type() == event.Type.MouseButtonPress:
+            if self.count() == 0:
+                self.clickedEmpty.emit()
+            else:
+                self.showPopup()
+        return super().eventFilter(obj, event)
+
+    def showPopup(self) -> None:
+        if self.count() == 0:
+            self.clickedEmpty.emit()
+            return
+        super().showPopup()
 
 
 class FileDropZone(QFrame):
@@ -1534,8 +1561,9 @@ class PpkStudioWindow(QMainWindow):
         self.ed_rec_host = QLineEdit()
         self.ed_rec_host.setPlaceholderText("esim. caster.centipede.fr")
         self.ed_rec_port = QLineEdit()
-        self.ed_rec_mount = QLineEdit()
-        self.ed_rec_mount.setPlaceholderText("valitse taulukosta tai kirjoita")
+        self.ed_rec_mount = MountComboBox()
+        self.ed_rec_mount.clickedEmpty.connect(lambda: self._on_browse_mounts(open_popup=True))
+        self.ed_rec_mount.activated.connect(self._on_mount_combo_activated)
         self.ed_rec_user = QLineEdit()
         self.ed_rec_pass = QLineEdit()
 
@@ -1850,7 +1878,7 @@ class PpkStudioWindow(QMainWindow):
         c = self.cfg
         self.ed_rec_host.setText(c.get("ntrip_host", ""))
         self.ed_rec_port.setText(str(c.get("ntrip_port", "2101")))
-        self.ed_rec_mount.setText(c.get("ntrip_mount", ""))
+        self.ed_rec_mount.setEditText(c.get("ntrip_mount", ""))
         self.ed_rec_user.setText(c.get("ntrip_user", ""))
         self.ed_rec_pass.setText(c.get("ntrip_pass", ""))
         self.ed_rec_dir.setText(c.get("ntrip_dir", str(WORK_DIR / "recordings")))
@@ -1891,7 +1919,7 @@ class PpkStudioWindow(QMainWindow):
             {
                 "ntrip_host": self.ed_rec_host.text().strip(),
                 "ntrip_port": self.ed_rec_port.text().strip(),
-                "ntrip_mount": self.ed_rec_mount.text().strip(),
+                "ntrip_mount": self.ed_rec_mount.currentText().strip(),
                 "ntrip_user": self.ed_rec_user.text().strip(),
                 "ntrip_pass": self.ed_rec_pass.text(),
                 "ntrip_dir": self.ed_rec_dir.text().strip(),
@@ -1920,19 +1948,15 @@ class PpkStudioWindow(QMainWindow):
 
     # ---------------- Background Thread Runner ----------------
     def _run_bg(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_err: Callable[[str], None]) -> None:
-        thread = QThread()
-        worker = _BgWorker(fn)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
+        thread = _FnThread(fn)
 
         def cleanup() -> None:
-            thread.quit()
-            thread.wait(1000)
             if thread in self._threads:
                 self._threads.remove(thread)
+            thread.deleteLater()
 
-        worker.finished.connect(lambda res: (cleanup(), on_ok(res)))
-        worker.failed.connect(lambda err: (cleanup(), on_err(err)))
+        thread.succeeded.connect(lambda res: (cleanup(), on_ok(res)))
+        thread.failed.connect(lambda err: (cleanup(), on_err(err)))
         self._threads.append(thread)
         thread.start()
 
@@ -1943,24 +1967,51 @@ class PpkStudioWindow(QMainWindow):
             self.ed_rec_dir.setText(d)
             self._save_ui_to_config()
 
-    def _on_browse_mounts(self) -> None:
+    def _on_browse_mounts(self, open_popup: bool = False) -> None:
         self._save_ui_to_config()
         host = self.ed_rec_host.text().strip()
         port = int(self.ed_rec_port.text().strip() or 2101)
         user = self.ed_rec_user.text().strip()
         passwd = self.ed_rec_pass.text()
-        self.lbl_rec_status.setText(f"Haetaan sourcetablea ({host}:{port})...")
+        if not host:
+            self.lbl_rec_status.setText("Syötä ensin casterin osoite.")
+            return
+        self.lbl_rec_status.setText(f"Haetaan mountpointeja ({host}:{port})...")
 
         def ok(entries: List[Dict[str, str]]) -> None:
             self.mount_entries = entries
             self._render_mount_table()
+            cur_mp = self.ed_rec_mount.currentText().strip()
+            self.ed_rec_mount.blockSignals(True)
+            self.ed_rec_mount.clear()
+            for e in entries:
+                desc = " · ".join(p for p in (e["format"], e["nav_system"], e["country"]) if p)
+                label = f"{e['mount']}  ({desc})" if desc else e["mount"]
+                self.ed_rec_mount.addItem(label, e["mount"])
+            self.ed_rec_mount.setEditText(cur_mp)
+            self.ed_rec_mount.blockSignals(False)
             self.lbl_rec_status.setText(f"Löytyi {len(entries)} mountpointia.")
+            if open_popup and entries:
+                self.ed_rec_mount.showPopup()
 
         self._run_bg(
             lambda: fetch_ntrip_sourcetable(host, port, user, passwd),
             ok,
             lambda err: self.lbl_rec_status.setText(f"Sourcetable-virhe: {err}"),
         )
+
+    def _on_mount_combo_activated(self, idx: int) -> None:
+        mp = self.ed_rec_mount.itemData(idx)
+        if not mp:
+            mp = self.ed_rec_mount.currentText().split("  (", 1)[0].strip()
+        self._apply_selected_mount(str(mp))
+
+    def _apply_selected_mount(self, mp: str) -> None:
+        self.ed_rec_mount.setEditText(mp)
+        cur_fn = self.ed_rec_file.text().strip()
+        if not cur_fn or cur_fn == "stream.rtcm3" or cur_fn.endswith(".rtcm3"):
+            self.ed_rec_file.setText(f"{mp.lower()}.rtcm3")
+        self._save_ui_to_config()
 
     def _render_mount_table(self) -> None:
         q = self.ed_mount_filter.text().strip().lower()
@@ -1986,12 +2037,7 @@ class PpkStudioWindow(QMainWindow):
         item = self.tbl_mounts.item(row, 0)
         if not item:
             return
-        mp = item.text().strip()
-        self.ed_rec_mount.setText(mp)
-        cur_fn = self.ed_rec_file.text().strip()
-        if not cur_fn or cur_fn == "stream.rtcm3" or cur_fn.endswith(".rtcm3"):
-            self.ed_rec_file.setText(f"{mp.lower()}.rtcm3")
-        self._save_ui_to_config()
+        self._apply_selected_mount(item.text().strip())
 
     def _on_start_rec(self) -> None:
         self._save_ui_to_config()
@@ -2000,7 +2046,7 @@ class PpkStudioWindow(QMainWindow):
                 {
                     "host": self.ed_rec_host.text(),
                     "port": int(self.ed_rec_port.text() or 2101),
-                    "mount": self.ed_rec_mount.text(),
+                    "mount": self.ed_rec_mount.currentText().split("  (", 1)[0].strip(),
                     "user": self.ed_rec_user.text(),
                     "password": self.ed_rec_pass.text(),
                     "out_dir": self.ed_rec_dir.text(),
@@ -2024,10 +2070,11 @@ class PpkStudioWindow(QMainWindow):
 
     def _poll_recorder(self) -> None:
         st = self.recorder.get_status()
-        mb = st["bytes"] / 1048576.0
-        self.lbl_rec_status.setText(
-            f"{st['status']} · {mb:.2f} MB · {st['elapsed_s']} s"
-        )
+        if st["running"]:
+            mb = st["bytes"] / 1048576.0
+            self.lbl_rec_status.setText(
+                f"{st['status']} · {mb:.2f} MB · {st['elapsed_s']} s"
+            )
 
     # ---------------- Page 2 Actions ----------------
     def _pick_base_files(self) -> None:
