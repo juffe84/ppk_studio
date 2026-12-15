@@ -364,6 +364,17 @@ def decompress_crx_text(crx_text: str) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def is_nav_file(path: pathlib.Path) -> bool:
+    name = path.name.lower()
+    if re.search(r"(\.nav$|\.rx[nglfp]$|_[gercjm]n\.rnx$|\.\d{2}[nglp]$)", name):
+        return True
+    return False
+
+
+def is_ignored_file(path: pathlib.Path) -> bool:
+    return path.suffix.lower() in (".lrx", ".txt", ".log", ".md", ".pdf", ".xml", ".json", ".tag")
+
+
 def prepare_rinex_file(src_path: pathlib.Path, out_dir: pathlib.Path) -> List[pathlib.Path]:
     """Unpack .gz / .zip / .crx / .crx.gz into plain RINEX files inside out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -374,12 +385,15 @@ def prepare_rinex_file(src_path: pathlib.Path, out_dir: pathlib.Path) -> List[pa
         extracted: List[pathlib.Path] = []
         with zipfile.ZipFile(src_path, "r") as zf:
             for member in zf.namelist():
-                if member.endswith("/"):
+                norm = member.replace("\\", "/")
+                if norm.endswith("/") or not norm.strip("/"):
                     continue
-                target = out_dir / pathlib.Path(member).name
+                fname = norm.split("/")[-1]
+                target = out_dir / fname
                 with zf.open(member) as fin, open(target, "wb") as fout:
                     shutil.copyfileobj(fin, fout)
-                extracted.extend(prepare_rinex_file(target, out_dir))
+                if not is_ignored_file(target):
+                    extracted.extend(prepare_rinex_file(target, out_dir))
         return extracted
 
     if lower.endswith(".gz"):
@@ -857,12 +871,14 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
     base_obs_list: List[pathlib.Path] = []
     extra_nav_list: List[pathlib.Path] = []
     for p in base_prepared:
-        if re.search(r"(\.nav$|_?[GERCJ]N\.rnx$|\.\d{2}[nglpc]$)", p.name, re.I):
+        if is_ignored_file(p):
+            continue
+        if is_nav_file(p):
             extra_nav_list.append(p)
         else:
             base_obs_list.append(p)
     if not base_obs_list:
-        base_obs_list = base_prepared
+        raise ValueError("Tukiaseman havaintotiedostoa (.obs/.rnx/.rxo) ei löytynyt.")
 
     base_obs = base_obs_list[0]
     base_hdr = parse_rinex_header(base_obs)
@@ -948,7 +964,14 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             last_xyz = cols
 
     if not last_llh or not last_xyz:
-        raise RuntimeError("PPK-laskenta ei tuottanut yhtään kelvollista epookkia.")
+        r_span = f"{rover_hdr.get('first_obs') or '?'} – {rover_hdr.get('last_obs') or '?'}"
+        b_span = f"{base_hdr.get('first_obs') or '?'} – {base_hdr.get('last_obs') or '?'}"
+        raise RuntimeError(
+            "PPK-laskenta ei tuottanut yhtään kelvollista epookkia.\n"
+            f"Tarkista, että havaintoajat menevät päällekkäin:\n"
+            f"• Rover ({rover_obs.name}): {r_span}\n"
+            f"• Tukiasema ({base_obs.name}): {b_span}"
+        )
 
     total_ep = sum(q_counts.values())
     fix_ep = q_counts.get(1, 0)
@@ -1007,13 +1030,46 @@ class PpkStudioApp:
         self.recorder = NtripRecorder()
         self.last_job_dir: Optional[str] = None
 
+        self._apply_modern_theme()
+        self._build_ui()
+        self._poll_recorder()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _apply_modern_theme(self) -> None:
+        bg = "#0f172a"
+        card = "#1e293b"
+        inp = "#0b1324"
+        fg = "#e2e8f0"
+        muted = "#94a3b8"
+        accent = "#0284c7"
+        accent_hover = "#0369a1"
+        border = "#334155"
+
+        self.root.configure(bg=bg)
         style = ttk.Style()
         if "clam" in style.theme_names():
             style.theme_use("clam")
 
-        self._build_ui()
-        self._poll_recorder()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        style.configure(".", background=bg, foreground=fg, fieldbackground=inp, bordercolor=border)
+        style.configure("TFrame", background=bg)
+        style.configure("TLabelframe", background=card, bordercolor=border, relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", background=card, foreground="#38bdf8", font=("TkDefaultFont", 10, "bold"))
+        style.configure("TLabel", background=bg, foreground=fg)
+        style.configure("Card.TLabel", background=card, foreground=fg)
+        style.configure("Muted.TLabel", background=bg, foreground=muted)
+        style.configure("TCheckbutton", background=card, foreground=fg)
+        style.map("TCheckbutton", background=[("active", card)])
+
+        style.configure("TEntry", fieldbackground=inp, foreground=fg, insertcolor=fg, padding=5)
+        style.configure("TCombobox", fieldbackground=inp, foreground=fg, background=card, padding=4)
+        style.map("TCombobox", fieldbackground=[("readonly", inp)], selectbackground=[("readonly", accent)])
+
+        style.configure("TButton", background=accent, foreground="#ffffff", padding=(10, 6), font=("TkDefaultFont", 9, "bold"), borderwidth=0)
+        style.map("TButton", background=[("active", accent_hover), ("disabled", "#334155")], foreground=[("disabled", muted)])
+
+        style.configure("TNotebook", background=bg, borderwidth=0)
+        style.configure("TNotebook.Tab", background="#1e293b", foreground=muted, padding=(14, 8), font=("TkDefaultFont", 10, "bold"), borderwidth=0)
+        style.map("TNotebook.Tab", background=[("selected", accent)], foreground=[("selected", "#ffffff")])
 
     def _build_ui(self) -> None:
         top = ttk.Frame(self.root, padding=(12, 8))
@@ -1090,11 +1146,11 @@ class PpkStudioApp:
         ttk.Button(btn_row, text="Valitse navigointitiedosto(t) (.nav/_GN.rnx)...", command=self._pick_nav_files).pack(side="left")
 
         ttk.Label(lf_files, text="Tukiaseman havaintotiedosto(t):").pack(anchor="w")
-        self.base_paths_txt = tk.Text(lf_files, height=3)
+        self.base_paths_txt = tk.Text(lf_files, height=3, bg="#0b1324", fg="#e2e8f0", insertbackground="#e2e8f0", relief="flat", bd=4)
         self.base_paths_txt.pack(fill="x", pady=(2, 8))
 
         ttk.Label(lf_files, text="Navigointi- / efemeriditiedosto(t):").pack(anchor="w")
-        self.nav_paths_txt = tk.Text(lf_files, height=4)
+        self.nav_paths_txt = tk.Text(lf_files, height=4, bg="#0b1324", fg="#e2e8f0", insertbackground="#e2e8f0", relief="flat", bd=4)
         self.nav_paths_txt.pack(fill="x", pady=(2, 6))
 
         self.base_hdr_var = tk.StringVar(value="")
@@ -1156,7 +1212,7 @@ class PpkStudioApp:
         ttk.Entry(c2, textvariable=self.copy_llh_var, font=("TkFixedFont", 10)).pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(c2, text="Kopioi LLH", command=lambda: self._copy_text(self.copy_llh_var.get())).pack(side="left")
 
-        self.ppk_out = scrolledtext.ScrolledText(lf_out, height=13, font=("TkFixedFont", 10))
+        self.ppk_out = scrolledtext.ScrolledText(lf_out, height=13, font=("TkFixedFont", 10), bg="#0b1324", fg="#e2e8f0", insertbackground="#e2e8f0", relief="flat", bd=4)
         self.ppk_out.pack(fill="both", expand=True)
 
     # --- Tab 3: NTRIP Recorder ---
@@ -1211,7 +1267,7 @@ class PpkStudioApp:
         lf_mounts = ttk.LabelFrame(self.tab_rec, text="Casterin mountpointit (klikkaa valitaksesi)", padding=8)
         lf_mounts.pack(fill="both", expand=True, pady=(10, 0))
         self.mount_entries: List[Dict[str, str]] = []
-        self.mount_list = tk.Listbox(lf_mounts, height=10, font=("TkFixedFont", 9))
+        self.mount_list = tk.Listbox(lf_mounts, height=10, font=("TkFixedFont", 9), bg="#0b1324", fg="#e2e8f0", selectbackground="#0284c7", selectforeground="#ffffff", relief="flat", bd=4)
         self.mount_list.pack(fill="both", expand=True)
         self.mount_list.bind("<<ListboxSelect>>", self._on_select_mount)
 
@@ -1305,10 +1361,42 @@ class PpkStudioApp:
         )
 
     def _pick_base_files(self) -> None:
-        paths = filedialog.askopenfilenames(title="Valitse tukiaseman havaintotiedosto(t)")
-        if paths:
+        paths = filedialog.askopenfilenames(
+            title="Valitse tukiaseman RINEX- tai MML .zip -tiedosto(t)",
+            filetypes=[("GNSS / MML tiedostot", "*.zip *.obs *.rnx *.rxo *.crx *.gz"), ("Kaikki tiedostot", "*.*")],
+        )
+        if not paths:
+            return
+        obs_list: List[str] = []
+        nav_list: List[str] = []
+        for raw_p in paths:
+            p = pathlib.Path(raw_p)
+            if p.suffix.lower() in (".zip", ".gz", ".crx"):
+                dest = WORK_DIR / "mml_unpacked" / p.stem
+                prepared = prepare_rinex_file(p, dest)
+                for item in prepared:
+                    if is_ignored_file(item):
+                        continue
+                    if is_nav_file(item):
+                        nav_list.append(str(item))
+                    else:
+                        obs_list.append(str(item))
+            elif is_nav_file(p):
+                nav_list.append(str(p))
+            elif not is_ignored_file(p):
+                obs_list.append(str(p))
+
+        if obs_list:
             self.base_paths_txt.delete("1.0", "end")
-            self.base_paths_txt.insert("1.0", "\n".join(paths))
+            self.base_paths_txt.insert("1.0", "\n".join(obs_list))
+            h = parse_rinex_header(pathlib.Path(obs_list[0]))
+            self.base_hdr_var.set(
+                f"Tukiasema: {h.get('marker_name') or '-'} | Alku: {h.get('first_obs') or '-'} | "
+                f"Antenni: {h.get('antenna') or '-'} | DELTA H: {(h.get('delta_hen') or [0.0])[0]} m"
+            )
+        if nav_list:
+            self.nav_paths_txt.delete("1.0", "end")
+            self.nav_paths_txt.insert("1.0", "\n".join(nav_list))
 
     def _pick_nav_files(self) -> None:
         paths = filedialog.askopenfilenames(title="Valitse navigointitiedosto(t)")
