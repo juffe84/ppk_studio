@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import csv
 import datetime as dt
 import ftplib
 import gzip
@@ -27,8 +28,8 @@ import time
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont
+from PyQt6.QtCore import QObject, QPointF, QRectF, QThread, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -49,6 +50,7 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -92,6 +94,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_atmo": "Auto",
     "ppk_atx_path": "",
     "ppk_cores": "Auto (moniydin)",
+    "ppk_cycle_min": "30 min",
 }
 
 
@@ -1158,27 +1161,14 @@ def _write_llh_pos_from_xyz(
     pos_llh.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
 
-def run_ppk_job(
+def _prepare_ppk_inputs(
     params: Dict[str, Any],
-    log_cb: Optional[Callable[[str], None]] = None,
+    emit: Callable[[str], None],
+    job_prefix: str = "",
 ) -> Dict[str, Any]:
-    t_job0 = time.monotonic()
-    cb = log_cb or params.get("log_cb")
-    log_lock = threading.Lock()
-    collected_logs: List[str] = []
-
-    def emit(msg: str) -> None:
-        stamp = dt.datetime.now().strftime("%H:%M:%S")
-        line = f"[{stamp}] {msg}"
-        with log_lock:
-            collected_logs.append(line)
-            if cb:
-                try:
-                    cb(line)
-                except Exception:
-                    pass
-
-    job_dir = WORK_DIR / "jobs" / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp_dir = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    dir_name = f"{job_prefix}_{stamp_dir}" if job_prefix else stamp_dir
+    job_dir = WORK_DIR / "jobs" / dir_name
     job_dir.mkdir(parents=True, exist_ok=True)
     emit(f"Työkansio: {job_dir}")
     rtklib_dir = params.get("rtklib_dir") or None
@@ -1192,85 +1182,108 @@ def run_ppk_job(
     tr_hint = str(params.get("rtcm_time") or "").strip()
     convbin = find_rtklib_binary("convbin", rtklib_dir)
 
-    rover_raw = pathlib.Path(str(params["rover_path"]).strip()).expanduser()
-    if not rover_raw.is_file():
-        raise FileNotFoundError(f"Rover-tiedostoa ei löydy: {rover_raw}")
-
-    if rover_raw.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
-        if not convbin:
-            raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
-        rover_obs = _convert_rtcm3(
-            rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
-        )
-    else:
-        emit(f"Valmistellaan rover-RINEX: {rover_raw.name}")
-        prepared = prepare_rinex_file(rover_raw, job_dir / "rover")
-        obs_cands = [p for p in prepared if not is_nav_file(p) and not is_ignored_file(p)]
-        rover_obs = obs_cands[0] if obs_cands else prepared[0]
-
-    rover_hdr = parse_rinex_header(rover_obs)
-    emit(
-        f"Rover valmis: {rover_obs.name} | Väli: {rover_hdr.get('first_obs') or '?'} -> {rover_hdr.get('last_obs') or '?'}"
+    reuse = params.get("reuse_converted") or {}
+    cached_rover = pathlib.Path(reuse["rover_obs"]) if reuse.get("rover_obs") else None
+    cached_base = [pathlib.Path(p) for p in reuse.get("base_obs_list", [])]
+    cached_nav = [pathlib.Path(p) for p in reuse.get("nav_list", [])]
+    use_cached = (
+        cached_rover is not None
+        and cached_rover.is_file()
+        and cached_base
+        and all(p.is_file() for p in cached_base)
+        and cached_nav
+        and all(p.is_file() for p in cached_nav)
     )
 
-    base_paths_raw = [pathlib.Path(p.strip()).expanduser() for p in params["base_paths"] if p.strip()]
-    if not base_paths_raw:
-        raise ValueError("Tukiaseman havaintotiedosto puuttuu.")
-    base_prepared: List[pathlib.Path] = []
-    for bp in base_paths_raw:
-        if not bp.is_file():
-            raise FileNotFoundError(f"Tukiasematiedostoa ei löydy: {bp}")
-        if bp.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+    if use_cached:
+        assert cached_rover is not None
+        rover_obs = cached_rover
+        base_obs_list = cached_base
+        nav_list = cached_nav
+        emit(f"Käytetään valmiiksi purettuja RINEX-tiedostoja ({rover_obs.name}).")
+        rover_hdr = parse_rinex_header(rover_obs)
+        base_obs = base_obs_list[0]
+        base_hdr = parse_rinex_header(base_obs)
+    else:
+        rover_raw = pathlib.Path(str(params["rover_path"]).strip()).expanduser()
+        if not rover_raw.is_file():
+            raise FileNotFoundError(f"Rover-tiedostoa ei löydy: {rover_raw}")
+
+        if rover_raw.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
             if not convbin:
                 raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
-            base_prepared.append(
-                _convert_rtcm3(
-                    bp, job_dir / "base" / (bp.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
-                )
+            rover_obs = _convert_rtcm3(
+                rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
             )
         else:
-            emit(f"Puretaan tukiasematiedosto: {bp.name}")
-            base_prepared.extend(prepare_rinex_file(bp, job_dir / "base"))
+            emit(f"Valmistellaan rover-RINEX: {rover_raw.name}")
+            prepared = prepare_rinex_file(rover_raw, job_dir / "rover")
+            obs_cands = [p for p in prepared if not is_nav_file(p) and not is_ignored_file(p)]
+            rover_obs = obs_cands[0] if obs_cands else prepared[0]
 
-    base_obs_list: List[pathlib.Path] = []
-    extra_nav_list: List[pathlib.Path] = []
-    for p in base_prepared:
-        if is_ignored_file(p):
-            continue
-        if is_nav_file(p):
-            extra_nav_list.append(p)
-        else:
-            base_obs_list.append(p)
-    if not base_obs_list:
-        raise ValueError("Tukiaseman havaintotiedostoa (.obs/.rnx/.rxo/.rtcm3) ei löytynyt.")
+        rover_hdr = parse_rinex_header(rover_obs)
+        emit(
+            f"Rover valmis: {rover_obs.name} | Väli: {rover_hdr.get('first_obs') or '?'} -> {rover_hdr.get('last_obs') or '?'}"
+        )
 
-    base_obs = base_obs_list[0]
-    base_hdr = parse_rinex_header(base_obs)
-    emit(
-        f"Tukiasema: {base_obs.name} ({base_hdr.get('marker_name') or base_hdr.get('antenna') or '-'}) | "
-        f"Väli: {base_hdr.get('first_obs') or '?'} -> {base_hdr.get('last_obs') or '?'}"
-    )
-
-    nav_list: List[pathlib.Path] = list(extra_nav_list)
-    for np_str in params.get("nav_paths", []):
-        if not np_str.strip():
-            continue
-        np_p = pathlib.Path(np_str.strip()).expanduser()
-        if not np_p.is_file():
-            continue
-        if np_p.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
-            if not convbin:
-                raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> .nav -muunnokseen.")
-            nav_list.append(
-                _convert_rtcm3(
-                    np_p, job_dir / "nav" / (np_p.stem + ".nav"), True, convbin, tr_hint, log_cb=emit
+        base_paths_raw = [pathlib.Path(p.strip()).expanduser() for p in params["base_paths"] if p.strip()]
+        if not base_paths_raw:
+            raise ValueError("Tukiaseman havaintotiedosto puuttuu.")
+        base_prepared: List[pathlib.Path] = []
+        for bp in base_paths_raw:
+            if not bp.is_file():
+                raise FileNotFoundError(f"Tukiasematiedostoa ei löydy: {bp}")
+            if bp.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+                if not convbin:
+                    raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
+                base_prepared.append(
+                    _convert_rtcm3(
+                        bp, job_dir / "base" / (bp.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
+                    )
                 )
-            )
-        else:
-            nav_list.extend(prepare_rinex_file(np_p, job_dir / "nav"))
-    if not nav_list:
-        raise ValueError("Navigointi-/efemeriditiedosto (.nav / _GN.rnx / .rxn / .rtcm3) puuttuu.")
-    emit(f"Navigointitiedostot ({len(nav_list)} kpl): {', '.join(n.name for n in nav_list[:6])}")
+            else:
+                emit(f"Puretaan tukiasematiedosto: {bp.name}")
+                base_prepared.extend(prepare_rinex_file(bp, job_dir / "base"))
+
+        base_obs_list = []
+        extra_nav_list: List[pathlib.Path] = []
+        for p in base_prepared:
+            if is_ignored_file(p):
+                continue
+            if is_nav_file(p):
+                extra_nav_list.append(p)
+            else:
+                base_obs_list.append(p)
+        if not base_obs_list:
+            raise ValueError("Tukiaseman havaintotiedostoa (.obs/.rnx/.rxo/.rtcm3) ei löytynyt.")
+
+        base_obs = base_obs_list[0]
+        base_hdr = parse_rinex_header(base_obs)
+        emit(
+            f"Tukiasema: {base_obs.name} ({base_hdr.get('marker_name') or base_hdr.get('antenna') or '-'}) | "
+            f"Väli: {base_hdr.get('first_obs') or '?'} -> {base_hdr.get('last_obs') or '?'}"
+        )
+
+        nav_list = list(extra_nav_list)
+        for np_str in params.get("nav_paths", []):
+            if not np_str.strip():
+                continue
+            np_p = pathlib.Path(np_str.strip()).expanduser()
+            if not np_p.is_file():
+                continue
+            if np_p.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+                if not convbin:
+                    raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> .nav -muunnokseen.")
+                nav_list.append(
+                    _convert_rtcm3(
+                        np_p, job_dir / "nav" / (np_p.stem + ".nav"), True, convbin, tr_hint, log_cb=emit
+                    )
+                )
+            else:
+                nav_list.extend(prepare_rinex_file(np_p, job_dir / "nav"))
+        if not nav_list:
+            raise ValueError("Navigointi-/efemeriditiedosto (.nav / _GN.rnx / .rxn / .rtcm3) puuttuu.")
+        emit(f"Navigointitiedostot ({len(nav_list)} kpl): {', '.join(n.name for n in nav_list[:6])}")
 
     base_xyz = base_hdr.get("approx_xyz")
     if not base_xyz or not any(abs(v) > 1.0 for v in base_xyz):
@@ -1324,7 +1337,6 @@ def run_ppk_job(
     elif atmo_choice.startswith("Lyhyt"):
         ionoopt, tropopt = "brdc", "saas"
     else:
-        # Use est-stec + est-ztd only for long baselines (>= 15 km) with enough convergence time (>= 15 min)
         if baseline_km >= 15.0 and dur_s >= 900.0:
             ionoopt, tropopt = "est-stec", "est-ztd"
         else:
@@ -1333,8 +1345,6 @@ def run_ppk_job(
     atx_path = find_antenna_atx(params.get("atx_path") or None)
     systems = str(params.get("systems") or "G,E")
     elev_mask = str(params.get("elev_mask") or "15")
-    pos_llh = job_dir / "solution_llh.pos"
-    pos_xyz = job_dir / "solution_xyz.pos"
 
     emit(
         f"Asetukset: kantaväli={baseline_km:.2f} km · kesto={dur_s/60.0:.1f} min · "
@@ -1428,6 +1438,150 @@ def run_ppk_job(
         systems,
     ]
     input_files = [str(rover_obs), str(base_obs)] + [str(n) for n in nav_list[:12]]
+    return {
+        "job_dir": job_dir,
+        "rnx2rtkp": rnx2rtkp,
+        "rover_obs": rover_obs,
+        "base_obs": base_obs,
+        "base_obs_list": base_obs_list,
+        "nav_list": nav_list,
+        "rover_hdr": rover_hdr,
+        "base_hdr": base_hdr,
+        "ref_xyz": ref_xyz,
+        "use_delta_h": use_delta_h,
+        "total_dh": total_dh,
+        "baseline_km": baseline_km,
+        "ov_t1": ov_t1,
+        "ov_t2": ov_t2,
+        "has_valid_overlap": has_valid_overlap,
+        "dur_s": dur_s,
+        "ionoopt": ionoopt,
+        "tropopt": tropopt,
+        "atx_path": atx_path,
+        "common_args": common_args,
+        "input_files": input_files,
+    }
+
+
+def _run_parallel_windows(
+    rnx2rtkp: str,
+    common_args: List[str],
+    input_files: List[str],
+    job_dir: pathlib.Path,
+    windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str]],
+    solver_timeout: int,
+    max_workers: int,
+    emit: Callable[[str], None],
+    tag: str = "Osa",
+    stream_first: bool = True,
+) -> List[Tuple[int, str, List[str], List[Dict[str, Any]], float]]:
+    total_w = len(windows)
+
+    def _run_win(
+        win: Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str],
+    ) -> Tuple[int, str, List[str], List[Dict[str, Any]], float]:
+        w_id, ts_dt, te_dt, label = win
+        w_pos = job_dir / f"{tag.lower()}_{w_id:03d}_xyz.pos"
+        w_cmd = [rnx2rtkp]
+        if ts_dt is not None:
+            w_cmd.extend(["-ts", ts_dt.strftime("%Y/%m/%d"), ts_dt.strftime("%H:%M:%S")])
+        if te_dt is not None:
+            w_cmd.extend(["-te", te_dt.strftime("%Y/%m/%d"), te_dt.strftime("%H:%M:%S")])
+        w_cmd.extend([*common_args, "-e", "-o", str(w_pos), *input_files])
+        tc0 = time.monotonic()
+        rc, tail = _run_stream_proc(
+            w_cmd,
+            timeout=solver_timeout,
+            on_line=emit if (stream_first and w_id == 1) else None,
+            prefix=f"[{tag} {w_id}/{total_w}] ",
+        )
+        elapsed_w = time.monotonic() - tc0
+        if rc != 0 and ("no obs data" in tail.lower() or "no rover obs data" in tail.lower()):
+            emit(f"[{tag} {w_id}/{total_w} {label} · {elapsed_w:.1f} s] Ei yhteisiä havaintoja (ohitetaan).")
+            return w_id, label, [], [], elapsed_w
+        if rc != 0 or not w_pos.is_file():
+            raise RuntimeError(f"rnx2rtkp {tag} {w_id}/{total_w} ({label}) epäonnistui:\n{tail}")
+        ch_hdrs, ch_rows = _parse_xyz_pos_file(w_pos)
+        c_fix = [r for r in ch_rows if r["q"] == 1]
+        c_rep = c_fix[-1] if c_fix else (ch_rows[-1] if ch_rows else None)
+        fix_p = 100.0 * len(c_fix) / max(len(ch_rows), 1) if ch_rows else 0.0
+        if c_rep:
+            emit(
+                f"[{tag} {w_id}/{total_w} {label} · {elapsed_w:.1f} s] "
+                f"FIX {fix_p:.1f}% ({len(c_fix)}/{len(ch_rows)}) · "
+                f"σ={c_rep['sdx']*1000:.1f}/{c_rep['sdy']*1000:.1f}/{c_rep['sdz']*1000:.1f} mm · "
+                f"ratio={c_rep['ratio']:.1f}"
+            )
+        else:
+            emit(f"[{tag} {w_id}/{total_w} {label} · {elapsed_w:.1f} s] Ei epookkeja.")
+        return w_id, label, ch_hdrs, ch_rows, elapsed_w
+
+    results: List[Tuple[int, str, List[str], List[Dict[str, Any]], float]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        futs = [pool.submit(_run_win, w) for w in windows]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+    results.sort(key=lambda item: item[0])
+    return results
+
+
+def _weighted_xyz_from_items(items: List[Dict[str, Any]]) -> Tuple[List[float], Tuple[float, float, float]]:
+    def _wavg(axis: str, sd_axis: str) -> Tuple[float, float]:
+        weights = [1.0 / max(float(it[sd_axis]), 1e-4) ** 2 for it in items]
+        w_sum = sum(weights)
+        val = sum(w * float(it[axis]) for w, it in zip(weights, items)) / w_sum
+        sd = math.sqrt(1.0 / w_sum)
+        return val, sd
+
+    wx, wsdx = _wavg("x", "sdx")
+    wy, wsdy = _wavg("y", "sdy")
+    wz, wsdz = _wavg("z", "sdz")
+    return [wx, wy, wz], (wsdx, wsdy, wsdz)
+
+
+def run_ppk_job(
+    params: Dict[str, Any],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    t_job0 = time.monotonic()
+    cb = log_cb or params.get("log_cb")
+    log_lock = threading.Lock()
+    collected_logs: List[str] = []
+
+    def emit(msg: str) -> None:
+        stamp = dt.datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {msg}"
+        with log_lock:
+            collected_logs.append(line)
+            if cb:
+                try:
+                    cb(line)
+                except Exception:
+                    pass
+
+    prep = _prepare_ppk_inputs(params, emit)
+    job_dir = prep["job_dir"]
+    rnx2rtkp = prep["rnx2rtkp"]
+    rover_obs = prep["rover_obs"]
+    base_obs = prep["base_obs"]
+    rover_hdr = prep["rover_hdr"]
+    base_hdr = prep["base_hdr"]
+    ref_xyz = prep["ref_xyz"]
+    use_delta_h = prep["use_delta_h"]
+    total_dh = prep["total_dh"]
+    baseline_km = prep["baseline_km"]
+    ov_t1 = prep["ov_t1"]
+    ov_t2 = prep["ov_t2"]
+    has_valid_overlap = prep["has_valid_overlap"]
+    dur_s = prep["dur_s"]
+    ionoopt = prep["ionoopt"]
+    tropopt = prep["tropopt"]
+    atx_path = prep["atx_path"]
+    common_args = prep["common_args"]
+    input_files = prep["input_files"]
+
+    pos_llh = job_dir / "solution_llh.pos"
+    pos_xyz = job_dir / "solution_xyz.pos"
 
     res_headers: List[str] = []
     xyz_rows: List[Dict[str, Any]] = []
@@ -1471,7 +1625,7 @@ def run_ppk_job(
     else:
         assert ov_t1 is not None and ov_t2 is not None
         step_s = dur_s / n_workers
-        windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime]]] = []
+        windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str]] = []
         for idx in range(n_workers):
             ts_dt = (
                 ov_t1 - dt.timedelta(seconds=30)
@@ -1483,64 +1637,18 @@ def run_ppk_job(
                 if idx == n_workers - 1
                 else (ov_t1 + dt.timedelta(seconds=max(0, int(round((idx + 1) * step_s)) - 1)))
             )
-            windows.append((idx + 1, ts_dt, te_dt))
+            windows.append((idx + 1, ts_dt, te_dt, f"{ts_dt.strftime('%H:%M')}–{te_dt.strftime('%H:%M')}"))
 
         emit(
             f"Moniydinlaskenta: {n_workers} ydintä (CPU={cpu_n}), "
             f"yhteensä {dur_s/3600.0:.2f} h (~{step_s/60.0:.1f} min / osa)..."
         )
-        for c_id, ts_dt, te_dt in windows:
-            s_lbl = ts_dt.strftime("%m/%d %H:%M:%S") if ts_dt else "alku"
-            e_lbl = te_dt.strftime("%m/%d %H:%M:%S") if te_dt else "loppu"
-            emit(f"  • [Osa {c_id}/{n_workers}] Aikaväli: {s_lbl} -> {e_lbl}")
-
-        def _run_chunk(win: Tuple[int, Optional[dt.datetime], Optional[dt.datetime]]) -> Tuple[int, List[str], List[Dict[str, Any]], float]:
-            c_id, ts_dt, te_dt = win
-            c_pos = job_dir / f"chunk_{c_id:02d}_xyz.pos"
-            c_cmd = [rnx2rtkp]
-            if ts_dt is not None:
-                c_cmd.extend(["-ts", ts_dt.strftime("%Y/%m/%d"), ts_dt.strftime("%H:%M:%S")])
-            if te_dt is not None:
-                c_cmd.extend(["-te", te_dt.strftime("%Y/%m/%d"), te_dt.strftime("%H:%M:%S")])
-            c_cmd.extend([*common_args, "-e", "-o", str(c_pos), *input_files])
-            tc0 = time.monotonic()
-            rc, tail = _run_stream_proc(
-                c_cmd,
-                timeout=solver_timeout,
-                on_line=emit if c_id == 1 else None,
-                prefix=f"[Osa {c_id}/{n_workers}] ",
-            )
-            elapsed_c = time.monotonic() - tc0
-            if rc != 0 and ("no obs data" in tail.lower() or "no rover obs data" in tail.lower()):
-                emit(f"[Osa {c_id}/{n_workers} valmis {elapsed_c:.1f} s] Ei yhteisiä havaintoja tällä välillä (ohitetaan).")
-                return c_id, [], [], elapsed_c
-            if rc != 0 or not c_pos.is_file():
-                raise RuntimeError(f"rnx2rtkp osa {c_id}/{n_workers} epäonnistui:\n{tail}")
-            ch_hdrs, ch_rows = _parse_xyz_pos_file(c_pos)
-            c_fix = [r for r in ch_rows if r["q"] == 1]
-            c_rep = c_fix[-1] if c_fix else (ch_rows[-1] if ch_rows else None)
-            fix_p = 100.0 * len(c_fix) / max(len(ch_rows), 1) if ch_rows else 0.0
-            if c_rep:
-                emit(
-                    f"[Osa {c_id}/{n_workers} valmis {elapsed_c:.1f} s] "
-                    f"FIX {fix_p:.1f}% ({len(c_fix)}/{len(ch_rows)}) · "
-                    f"σ={c_rep['sdx']*1000:.1f}/{c_rep['sdy']*1000:.1f}/{c_rep['sdz']*1000:.1f} mm · "
-                    f"ratio={c_rep['ratio']:.1f}"
-                )
-            else:
-                emit(f"[Osa {c_id}/{n_workers} valmis {elapsed_c:.1f} s] Ei epookkeja tällä välillä.")
-            return c_id, ch_hdrs, ch_rows, elapsed_c
-
         t_par0 = time.monotonic()
-        chunk_results: List[Tuple[int, List[str], List[Dict[str, Any]], float]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-            futs = [pool.submit(_run_chunk, w) for w in windows]
-            for fut in concurrent.futures.as_completed(futs):
-                chunk_results.append(fut.result())
-
-        chunk_results.sort(key=lambda item: item[0])
+        chunk_results = _run_parallel_windows(
+            rnx2rtkp, common_args, input_files, job_dir, windows, solver_timeout, n_workers, emit, tag="Osa"
+        )
         merged_raw_lines: List[str] = []
-        for c_id, ch_hdrs, ch_rows, elapsed_c in chunk_results:
+        for c_id, _lbl, ch_hdrs, ch_rows, elapsed_c in chunk_results:
             if ch_hdrs and not res_headers:
                 res_headers = list(ch_hdrs)
             if not ch_rows:
@@ -1620,19 +1728,7 @@ def run_ppk_job(
     if len(chunk_summaries) > 1:
         fix_chunks = [c for c in chunk_summaries if c["q"] == 1]
         use_chunks = fix_chunks if fix_chunks else chunk_summaries
-
-        def _wavg(axis: str, sd_axis: str) -> Tuple[float, float]:
-            weights = [1.0 / max(c[sd_axis], 1e-4) ** 2 for c in use_chunks]
-            w_sum = sum(weights)
-            val = sum(w * c[axis] for w, c in zip(weights, use_chunks)) / w_sum
-            sd = math.sqrt(1.0 / w_sum)
-            return val, sd
-
-        wx, wsdx = _wavg("x", "sdx")
-        wy, wsdy = _wavg("y", "sdy")
-        wz, wsdz = _wavg("z", "sdz")
-        sol_xyz = [wx, wy, wz]
-        sol_sdxyz = (wsdx, wsdy, wsdz)
+        sol_xyz, sol_sdxyz = _weighted_xyz_from_items(use_chunks)
         sol_q = 1 if fix_chunks else use_chunks[-1]["q"]
         sol_ns = round(sum(c["ns"] for c in use_chunks) / len(use_chunks))
         sol_ratio = round(sum(c["ratio"] for c in use_chunks) / len(use_chunks), 1)
@@ -1704,6 +1800,11 @@ def run_ppk_job(
         "job_dir": str(job_dir),
         "pos_llh_file": str(pos_llh),
         "pos_xyz_file": str(pos_xyz),
+        "prepared_cache": {
+            "rover_obs": str(rover_obs),
+            "base_obs_list": [str(p) for p in prep["base_obs_list"]],
+            "nav_list": [str(p) for p in prep["nav_list"]],
+        },
         "rover_header": rover_hdr,
         "base_header": base_hdr,
         "ref_xyz_used": [round(v, 4) for v in ref_xyz],
@@ -1743,6 +1844,198 @@ def run_ppk_job(
         },
         "enu_diff_vs_rover_header_mm": enu_diff_mm,
         "logs": collected_logs,
+    }
+
+
+def run_cycle_analysis(
+    params: Dict[str, Any],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    cb = log_cb or params.get("log_cb")
+    log_lock = threading.Lock()
+    logs: List[str] = []
+
+    def emit(msg: str) -> None:
+        stamp = dt.datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {msg}"
+        with log_lock:
+            logs.append(line)
+            if cb:
+                try:
+                    cb(line)
+                except Exception:
+                    pass
+
+    cycle_min = int(params.get("cycle_minutes") or 30)
+    prep = _prepare_ppk_inputs(params, emit, job_prefix=f"cycles_{cycle_min}m")
+    if not prep["has_valid_overlap"] or not prep["ov_t1"] or not prep["ov_t2"] or prep["dur_s"] <= 0:
+        raise RuntimeError("Syklianalyysi vaatii yhteisen päällekkäisen havaintoikkunan.")
+
+    ov_t1: dt.datetime = prep["ov_t1"]
+    ov_t2: dt.datetime = prep["ov_t2"]
+    dur_s: float = prep["dur_s"]
+    step_s = max(60, cycle_min * 60)
+
+    # Build contiguous non-overlapping cycle windows, merging any <120s trailing sliver
+    raw_bounds: List[Tuple[dt.datetime, dt.datetime]] = []
+    cur = ov_t1
+    while cur < ov_t2:
+        nxt = min(ov_t2, cur + dt.timedelta(seconds=step_s - 1))
+        if raw_bounds and (nxt - cur).total_seconds() < 120:
+            prev_s, _ = raw_bounds[-1]
+            raw_bounds[-1] = (prev_s, nxt)
+        else:
+            raw_bounds.append((cur, nxt))
+        cur = nxt + dt.timedelta(seconds=1)
+
+    if not raw_bounds:
+        raw_bounds = [(ov_t1, ov_t2)]
+
+    multi_day = ov_t1.date() != ov_t2.date()
+    fmt_lbl = "%m/%d %H:%M" if multi_day else "%H:%M"
+    windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str]] = []
+    for idx, (s_dt, e_dt) in enumerate(raw_bounds):
+        ts_cmd = s_dt - dt.timedelta(seconds=30) if idx == 0 else s_dt
+        te_cmd = e_dt + dt.timedelta(seconds=30) if idx == len(raw_bounds) - 1 else e_dt
+        lbl = f"{s_dt.strftime(fmt_lbl)}–{e_dt.strftime('%H:%M')}"
+        windows.append((idx + 1, ts_cmd, te_cmd, lbl))
+
+    cpu_n = max(1, os.cpu_count() or 2)
+    n_workers = max(1, min(cpu_n, 8, len(windows)))
+    solver_timeout = max(300, int(step_s * 0.5) + 180)
+    emit(f"Syklianalyysi ({cycle_min} min): {len(windows)} jaksoa ({n_workers} ydintä)...")
+
+    raw_cycles = _run_parallel_windows(
+        prep["rnx2rtkp"],
+        prep["common_args"],
+        prep["input_files"],
+        prep["job_dir"],
+        windows,
+        solver_timeout,
+        n_workers,
+        emit,
+        tag="Sykli",
+        stream_first=False,
+    )
+
+    cycles: List[Dict[str, Any]] = []
+    for w_id, label, _hdrs, ch_rows, elapsed_w in raw_cycles:
+        if not ch_rows:
+            continue
+        fix_rows = [r for r in ch_rows if r["q"] == 1]
+        rep = fix_rows[-1] if fix_rows else ch_rows[-1]
+        lat, lon, h = ecef_to_llh(rep["x"], rep["y"], rep["z"])
+        sdn, sde, sdu = ecef_cov_to_enu_sd(
+            lat, lon, rep["sdx"], rep["sdy"], rep["sdz"], rep["sdxy"], rep["sdyz"], rep["sdzx"]
+        )
+        cycles.append(
+            {
+                "index": w_id,
+                "label": label,
+                "epochs": len(ch_rows),
+                "fix_epochs": len(fix_rows),
+                "fix_pct": round(100.0 * len(fix_rows) / len(ch_rows), 2),
+                "ns_avg": round(sum(r["ns"] for r in ch_rows) / len(ch_rows), 1),
+                "ratio_min": round(min((r["ratio"] for r in fix_rows), default=0.0), 1),
+                "ratio_avg": round(sum((r["ratio"] for r in fix_rows)) / max(len(fix_rows), 1), 1),
+                "x": rep["x"],
+                "y": rep["y"],
+                "z": rep["z"],
+                "sdx": rep["sdx"],
+                "sdy": rep["sdy"],
+                "sdz": rep["sdz"],
+                "lat": lat,
+                "lon": lon,
+                "height": h,
+                "sdn_m": sdn,
+                "sde_m": sde,
+                "sdu_m": sdu,
+                "q": rep["q"],
+                "elapsed_s": round(elapsed_w, 2),
+            }
+        )
+
+    if not cycles:
+        raise RuntimeError("Syklianalyysi ei tuottanut yhtään kelvollista jaksoa.")
+
+    # Full-dataset reference: use provided full_solution or run full PPK reusing converted RINEX files
+    full_sol = params.get("full_solution")
+    if not full_sol:
+        emit("Lasketaan koko datan vertailuratkaisu...")
+        full_params = dict(params)
+        full_params["reuse_converted"] = {
+            "rover_obs": str(prep["rover_obs"]),
+            "base_obs_list": [str(p) for p in prep["base_obs_list"]],
+            "nav_list": [str(p) for p in prep["nav_list"]],
+        }
+        full_res = run_ppk_job(full_params, log_cb=emit)
+        full_sol = full_res["solution"]
+
+    fix_cycles = [c for c in cycles if c["q"] == 1]
+    use_cycles = fix_cycles if fix_cycles else cycles
+    mean_xyz, _ = _weighted_xyz_from_items(use_cycles)
+    _mlat, _mlon, mean_h = ecef_to_llh(*mean_xyz)
+
+    fx, fy, fz = float(full_sol["x"]), float(full_sol["y"]), float(full_sol["z"])
+    full_h = float(full_sol["height"])
+
+    es_mm: List[float] = []
+    ns_mm: List[float] = []
+    us_mm: List[float] = []
+    for c in cycles:
+        de_f, dn_f, du_f = ecef_diff_to_enu(fx, fy, fz, c["x"], c["y"], c["z"])
+        de_m, dn_m, du_m = ecef_diff_to_enu(mean_xyz[0], mean_xyz[1], mean_xyz[2], c["x"], c["y"], c["z"])
+        c["de_full_mm"] = round(de_f * 1000.0, 2)
+        c["dn_full_mm"] = round(dn_f * 1000.0, 2)
+        c["du_full_mm"] = round(du_f * 1000.0, 2)
+        c["de_mean_mm"] = round(de_m * 1000.0, 2)
+        c["dn_mean_mm"] = round(dn_m * 1000.0, 2)
+        c["du_mean_mm"] = round(du_m * 1000.0, 2)
+        if c in use_cycles:
+            es_mm.append(c["de_full_mm"])
+            ns_mm.append(c["dn_full_mm"])
+            us_mm.append(c["du_full_mm"])
+
+    def _std(vals: List[float]) -> float:
+        if len(vals) < 2:
+            return 0.0
+        avg = sum(vals) / len(vals)
+        return math.sqrt(sum((v - avg) ** 2 for v in vals) / len(vals))
+
+    stats = {
+        "total_cycles": len(cycles),
+        "fix_cycles": len(fix_cycles),
+        "std_e_mm": round(_std(es_mm), 2),
+        "std_n_mm": round(_std(ns_mm), 2),
+        "std_u_mm": round(_std(us_mm), 2),
+        "span_e_mm": round(max(es_mm) - min(es_mm), 2) if es_mm else 0.0,
+        "span_n_mm": round(max(ns_mm) - min(ns_mm), 2) if ns_mm else 0.0,
+        "span_u_mm": round(max(us_mm) - min(us_mm), 2) if us_mm else 0.0,
+        "mean_height_m": round(mean_h, 4),
+        "full_height_m": round(full_h, 4),
+    }
+    elapsed_total = round(time.monotonic() - t0, 2)
+    emit(
+        f"Syklianalyysi valmis ({elapsed_total:.1f} s): {len(cycles)} jaksoa · "
+        f"std E/N/U = {stats['std_e_mm']}/{stats['std_n_mm']}/{stats['std_u_mm']} mm"
+    )
+    return {
+        "job_dir": str(prep["job_dir"]),
+        "cycle_minutes": cycle_min,
+        "dur_s": dur_s,
+        "workers_used": n_workers,
+        "elapsed_s": elapsed_total,
+        "prepared_cache": {
+            "rover_obs": str(prep["rover_obs"]),
+            "base_obs_list": [str(p) for p in prep["base_obs_list"]],
+            "nav_list": [str(p) for p in prep["nav_list"]],
+        },
+        "full_solution": full_sol,
+        "mean_height_m": mean_h,
+        "stats": stats,
+        "cycles": cycles,
+        "logs": logs,
     }
 
 
@@ -1837,6 +2130,223 @@ class FileDropZone(QFrame):
         paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
         if paths:
             self.filesDropped.emit(paths)
+
+
+class CycleChartWidget(QFrame):
+    """Lightweight interactive QPainter chart for cycle height and E/N/U diffs."""
+
+    def __init__(self, mode: str, title: str) -> None:
+        super().__init__()
+        self._mode = mode
+        self._title = title
+        self._cycles: List[Dict[str, Any]] = []
+        self._full_h: Optional[float] = None
+        self._mean_h: Optional[float] = None
+        self._hover_idx: int = -1
+        self._pts_x: List[float] = []
+        self.setMinimumHeight(230)
+        self.setMouseTracking(True)
+        self.setStyleSheet("background-color: #0b1222; border: 1px solid #1f2937; border-radius: 10px;")
+
+    def set_data(self, analysis: Optional[Dict[str, Any]]) -> None:
+        if not analysis:
+            self._cycles = []
+            self._full_h = None
+            self._mean_h = None
+        else:
+            self._cycles = list(analysis.get("cycles") or [])
+            full_s = analysis.get("full_solution") or {}
+            self._full_h = float(full_s["height"]) if "height" in full_s else None
+            self._mean_h = float(analysis["mean_height_m"]) if "mean_height_m" in analysis else None
+        self._hover_idx = -1
+        self.update()
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hover_idx = -1
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self._cycles or not self._pts_x:
+            super().mouseMoveEvent(event)
+            return
+        mx = event.position().x()
+        best_i = min(range(len(self._pts_x)), key=lambda i: abs(self._pts_x[i] - mx))
+        if abs(self._pts_x[best_i] - mx) <= 36.0:
+            if self._hover_idx != best_i:
+                self._hover_idx = best_i
+                self.update()
+            c = self._cycles[best_i]
+            tip = (
+                f"{c['label']}\n"
+                f"Korkeus H: {c['height']:.4f} m (σU={c['sdu_m']*1000:.1f} mm)\n"
+                f"Vs koko data: dE={c.get('de_full_mm', 0):+.2f}, "
+                f"dN={c.get('dn_full_mm', 0):+.2f}, dU={c.get('du_full_mm', 0):+.2f} mm\n"
+                f"FIX: {c['fix_pct']}% ({c['fix_epochs']}/{c['epochs']}) · Ratio ka={c['ratio_avg']} · Sat ka={c['ns_avg']}"
+            )
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        else:
+            if self._hover_idx != -1:
+                self._hover_idx = -1
+                self.update()
+            QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        ml, mr, mt, mb = 74, 22, 34, 34
+        cw = max(40, w - ml - mr)
+        ch = max(40, h - mt - mb)
+
+        # Title
+        p.setPen(QColor("#e2e8f0"))
+        f_title = QFont(self.font())
+        f_title.setBold(True)
+        f_title.setPointSize(10)
+        p.setFont(f_title)
+        p.drawText(ml, 22, self._title)
+
+        if not self._cycles:
+            p.setPen(QColor("#64748b"))
+            f_empty = QFont(self.font())
+            f_empty.setBold(False)
+            p.setFont(f_empty)
+            p.drawText(QRectF(ml, mt, cw, ch), Qt.AlignmentFlag.AlignCenter, "Aja syklianalyysi nähdäksesi graafin")
+            return
+
+        n = len(self._cycles)
+        xs = [ml + cw * (0.5 if n == 1 else i / (n - 1)) for i in range(n)]
+        self._pts_x = xs
+
+        if self._mode == "height":
+            vals = [c["height"] for c in self._cycles]
+            if self._full_h is not None:
+                vals.append(self._full_h)
+            if self._mean_h is not None:
+                vals.append(self._mean_h)
+            vmin, vmax = min(vals), max(vals)
+            pad = max(0.004, (vmax - vmin) * 0.22)
+            y0, y1 = vmin - pad, vmax + pad
+        else:
+            vals = [0.0]
+            for c in self._cycles:
+                vals.extend([c.get("de_full_mm", 0.0), c.get("dn_full_mm", 0.0), c.get("du_full_mm", 0.0)])
+            abs_m = max(10.0, max(abs(v) for v in vals) * 1.18)
+            y0, y1 = -abs_m, abs_m
+
+        def _y_px(val: float) -> float:
+            if abs(y1 - y0) < 1e-9:
+                return mt + ch * 0.5
+            return mt + ch * (1.0 - (val - y0) / (y1 - y0))
+
+        # Horizontal grid & Y labels
+        f_axis = QFont(self.font())
+        f_axis.setBold(False)
+        f_axis.setPointSize(9)
+        p.setFont(f_axis)
+        ticks = 5
+        for ti in range(ticks):
+            frac = ti / (ticks - 1)
+            yv = y0 + (y1 - y0) * frac
+            yp = _y_px(yv)
+            p.setPen(QPen(QColor("#1e293b"), 1))
+            p.drawLine(QPointF(ml, yp), QPointF(ml + cw, yp))
+            p.setPen(QColor("#94a3b8"))
+            lbl = f"{yv:.4f}" if self._mode == "height" else f"{yv:+.1f}"
+            p.drawText(QRectF(4, yp - 9, ml - 10, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
+
+        # Reference lines & bands
+        if self._mode == "height":
+            if self._full_h is not None:
+                yf = _y_px(self._full_h)
+                p.setPen(QPen(QColor("#22c55e"), 1.6, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(ml, yf), QPointF(ml + cw, yf))
+            if self._mean_h is not None:
+                ym = _y_px(self._mean_h)
+                p.setPen(QPen(QColor("#f59e0b"), 1.4, Qt.PenStyle.DotLine))
+                p.drawLine(QPointF(ml, ym), QPointF(ml + cw, ym))
+            # Legend
+            lx = ml + cw - 300
+            p.setPen(QColor("#22c55e"))
+            p.drawText(lx, 22, f"-- Koko data ({self._full_h:.4f} m)" if self._full_h is not None else "")
+            p.setPen(QColor("#f59e0b"))
+            p.drawText(lx + 165, 22, f"·· Ka ({self._mean_h:.4f} m)" if self._mean_h is not None else "")
+        else:
+            # +-5 mm band + 0 mm zero line
+            y_p5, y_m5 = _y_px(5.0), _y_px(-5.0)
+            p.fillRect(QRectF(ml, y_p5, cw, y_m5 - y_p5), QColor(34, 197, 94, 20))
+            yz = _y_px(0.0)
+            p.setPen(QPen(QColor("#64748b"), 1.4, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(ml, yz), QPointF(ml + cw, yz))
+            lx = ml + cw - 255
+            p.setPen(QColor("#38bdf8"))
+            p.drawText(lx, 22, "— dE (mm)")
+            p.setPen(QColor("#22c55e"))
+            p.drawText(lx + 80, 22, "— dN (mm)")
+            p.setPen(QColor("#f43f5e"))
+            p.drawText(lx + 160, 22, "— dU (mm)")
+
+        # Hover vertical crosshair
+        if 0 <= self._hover_idx < n:
+            hx = xs[self._hover_idx]
+            p.setPen(QPen(QColor("#475569"), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(hx, mt), QPointF(hx, mt + ch))
+
+        # Plot series
+        if self._mode == "height":
+            if n > 1:
+                path = QPainterPath()
+                path.moveTo(xs[0], _y_px(self._cycles[0]["height"]))
+                for i in range(1, n):
+                    path.lineTo(xs[i], _y_px(self._cycles[i]["height"]))
+                p.setPen(QPen(QColor("#38bdf8"), 2.0))
+                p.drawPath(path)
+            for i, c in enumerate(self._cycles):
+                xp, yp = xs[i], _y_px(c["height"])
+                sd = max(0.0005, c["sdu_m"])
+                yp_hi, yp_lo = _y_px(c["height"] + sd), _y_px(c["height"] - sd)
+                p.setPen(QPen(QColor("#64748b"), 1.2))
+                p.drawLine(QPointF(xp, yp_hi), QPointF(xp, yp_lo))
+                col = QColor("#38bdf8" if c["fix_pct"] >= 99.0 else "#f59e0b" if c["fix_pct"] >= 90.0 else "#f43f5e")
+                r = 5.5 if i == self._hover_idx else 4.0
+                p.setPen(QPen(QColor("#0b1120"), 1.2))
+                p.setBrush(col)
+                p.drawEllipse(QPointF(xp, yp), r, r)
+        else:
+            series = [
+                ("de_full_mm", "#38bdf8", 1.8),
+                ("dn_full_mm", "#22c55e", 1.8),
+                ("du_full_mm", "#f43f5e", 2.3),
+            ]
+            for key, color, width in series:
+                qcol = QColor(color)
+                if n > 1:
+                    path = QPainterPath()
+                    path.moveTo(xs[0], _y_px(self._cycles[0].get(key, 0.0)))
+                    for i in range(1, n):
+                        path.lineTo(xs[i], _y_px(self._cycles[i].get(key, 0.0)))
+                    p.setPen(QPen(qcol, width))
+                    p.drawPath(path)
+                for i, c in enumerate(self._cycles):
+                    yp = _y_px(c.get(key, 0.0))
+                    r = 4.8 if i == self._hover_idx else 3.2
+                    p.setPen(QPen(QColor("#0b1120"), 1.0))
+                    p.setBrush(qcol)
+                    p.drawEllipse(QPointF(xs[i], yp), r, r)
+
+        # X-axis labels (thinned cleanly)
+        p.setPen(QColor("#94a3b8"))
+        max_lbls = max(2, cw // 82)
+        step = max(1, math.ceil(n / max_lbls))
+        for i in range(0, n, step):
+            lbl = self._cycles[i]["label"].split("–")[0]
+            p.drawText(QRectF(xs[i] - 42, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, lbl)
+        if n > 1 and (n - 1) % step != 0:
+            lbl = self._cycles[-1]["label"].split("–")[0]
+            p.drawText(QRectF(xs[-1] - 42, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, lbl)
 
 
 # ---------------------------------------------------------------------------
@@ -2043,6 +2553,9 @@ class PpkStudioWindow(QMainWindow):
         self.mount_entries: List[Dict[str, str]] = []
         self._threads: List[QThread] = []
         self.last_job_dir: Optional[str] = None
+        self._last_ppk_result: Optional[Dict[str, Any]] = None
+        self._last_ppk_sig: Optional[Tuple[Any, ...]] = None
+        self._last_cycle_result: Optional[Dict[str, Any]] = None
         self.rover_hdr: Dict[str, Any] = {}
         self.base_hdr: Dict[str, Any] = {}
 
@@ -2122,6 +2635,7 @@ class PpkStudioWindow(QMainWindow):
                 "1 · NTRIP-tallennin",
                 "2 · Tukiasema (MML / SWEPOS)",
                 "3 · Jälkilaskenta (PPK)",
+                "4 · Syklianalyysi & graafit",
             ]
         ):
             b = QPushButton(text)
@@ -2167,6 +2681,7 @@ class PpkStudioWindow(QMainWindow):
         self.stack.addWidget(self._build_page_ntrip())
         self.stack.addWidget(self._build_page_base())
         self.stack.addWidget(self._build_page_ppk())
+        self.stack.addWidget(self._build_page_cycles())
 
         self._switch_page(0)
 
@@ -2178,6 +2693,8 @@ class PpkStudioWindow(QMainWindow):
             btn.style().polish(btn)
         if idx == 2:
             self._refresh_overlap_status()
+        elif idx == 3:
+            self._refresh_cycle_summary_info()
 
     # ---------------- Page 1: NTRIP Recorder ----------------
     def _build_page_ntrip(self) -> QWidget:
@@ -2461,7 +2978,10 @@ class PpkStudioWindow(QMainWindow):
         self.btn_solve.clicked.connect(self._on_solve_ppk)
         self.btn_open_job = QPushButton("Avaa tuloskansio")
         self.btn_open_job.clicked.connect(lambda: self._open_folder(self.last_job_dir or str(WORK_DIR / "jobs")))
+        self.btn_go_cycles = QPushButton("📊 Syklianalyysi (15/30/60 min)")
+        self.btn_go_cycles.clicked.connect(lambda: self._switch_page(3))
         act_row.addWidget(self.btn_solve)
+        act_row.addWidget(self.btn_go_cycles)
         act_row.addWidget(self.btn_open_job)
         act_row.addStretch(1)
         il.addLayout(act_row)
@@ -2523,6 +3043,85 @@ class PpkStudioWindow(QMainWindow):
 
         return page
 
+    # ---------------- Page 4: Cycle Analysis & Charts ----------------
+    def _build_page_cycles(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 22, 24, 24)
+        lay.setSpacing(14)
+
+        title = QLabel("4. Aikajaksoanalyysi (15 min / 30 min / 1 h) & vertailugraafit")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+
+        card_ctrl, cl = self._make_card("Analyysin asetukset (käyttää sivujen 2–3 tiedostoja ja antennikorkoa)")
+        self.lbl_cycle_info = QLabel("Valitse rover- ja tukiasematiedosto sivuilla 2–3.")
+        self.lbl_cycle_info.setObjectName("Muted")
+        self.lbl_cycle_info.setWordWrap(True)
+        cl.addWidget(self.lbl_cycle_info)
+
+        crow = QHBoxLayout()
+        crow.setSpacing(10)
+        self.cmb_cycle_min = QComboBox()
+        self.cmb_cycle_min.addItems(["15 min", "30 min", "60 min (1 h)"])
+        self.btn_run_cycles = QPushButton("▶ Aja syklianalyysi")
+        self.btn_run_cycles.setObjectName("PrimaryBtn")
+        self.btn_run_cycles.setMinimumHeight(38)
+        self.btn_run_cycles.clicked.connect(self._on_run_cycles)
+        self.btn_export_cycles = QPushButton("Vie CSV...")
+        self.btn_export_cycles.clicked.connect(self._on_export_cycles_csv)
+        self.btn_export_cycles.setEnabled(False)
+        crow.addLayout(self._field("Syklin pituus", self.cmb_cycle_min))
+        crow.addWidget(self.btn_run_cycles)
+        crow.addWidget(self.btn_export_cycles)
+        crow.addStretch(1)
+        cl.addLayout(crow)
+
+        self.pbar_cycles = QProgressBar()
+        self.pbar_cycles.setRange(0, 0)
+        self.pbar_cycles.setVisible(False)
+        cl.addWidget(self.pbar_cycles)
+        self.lbl_cycle_log = QLabel("")
+        self.lbl_cycle_log.setObjectName("Muted")
+        cl.addWidget(self.lbl_cycle_log)
+        lay.addWidget(card_ctrl)
+
+        # KPI summary row
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_cyc_cnt = self._make_kpi("Syklien määrä (FIX)", "-")
+        self.kpi_cyc_fullh = self._make_kpi("Koko datan korkeus H", "-")
+        self.kpi_cyc_hstd = self._make_kpi("Korkeuden hajonta (std / väli)", "-")
+        self.kpi_cyc_en = self._make_kpi("Vaakahajonta E / N (std)", "-")
+        for k in (self.kpi_cyc_cnt[0], self.kpi_cyc_fullh[0], self.kpi_cyc_hstd[0], self.kpi_cyc_en[0]):
+            kpi_row.addWidget(k)
+        lay.addLayout(kpi_row)
+
+        # Charts
+        card_g1, gl1 = self._make_card("Korkeusgraafi H (m) sykleittäin")
+        self.chart_height = CycleChartWidget("height", "Ellipsoidikorkeus H (m) ±1σ · vihreä katkoviiva = koko datan ratkaisu")
+        gl1.addWidget(self.chart_height)
+        lay.addWidget(card_g1)
+
+        card_g2, gl2 = self._make_card("Vertailugraafi koko dataan nähden (mm)")
+        self.chart_enu = CycleChartWidget("enu_diff", "Poikkeama koko datan ratkaisusta (0 mm = koko data)")
+        gl2.addWidget(self.chart_enu)
+        lay.addWidget(card_g2)
+
+        # Table
+        card_tbl, tl = self._make_card("Syklikohtaiset arvot (hover graafissa näyttää lisätiedot)")
+        self.tbl_cycles = QTableWidget(0, 9)
+        self.tbl_cycles.setHorizontalHeaderLabels(
+            ["Jakso (GPST)", "Epookit", "FIX-%", "Sat (ka)", "Ratio (ka)", "Korkeus H (m)", "dE (mm)", "dN (mm)", "dU (mm)"]
+        )
+        self.tbl_cycles.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_cycles.setAlternatingRowColors(True)
+        self.tbl_cycles.setMinimumHeight(185)
+        tl.addWidget(self.tbl_cycles)
+        lay.addWidget(card_tbl, 1)
+
+        return page
+
     def _wrap_widget(self, lay: QHBoxLayout) -> QWidget:
         w = QWidget()
         w.setLayout(lay)
@@ -2577,6 +3176,9 @@ class PpkStudioWindow(QMainWindow):
         idx_cores = self.cmb_cores.findText(c.get("ppk_cores", "Auto (moniydin)"))
         if idx_cores >= 0:
             self.cmb_cores.setCurrentIndex(idx_cores)
+        idx_cyc = self.cmb_cycle_min.findText(c.get("ppk_cycle_min", "30 min"))
+        if idx_cyc >= 0:
+            self.cmb_cycle_min.setCurrentIndex(idx_cyc)
         self.ed_mask.setText(str(c.get("ppk_mask", "15")))
         self.ed_extra_dh.setText(str(c.get("ppk_extra_dh", "0.0")))
         self.ed_tr.setText(c.get("ppk_tr", ""))
@@ -2617,6 +3219,7 @@ class PpkStudioWindow(QMainWindow):
                 "ppk_systems": self.cmb_sys.currentText(),
                 "ppk_atmo": self.cmb_atmo.currentText(),
                 "ppk_cores": self.cmb_cores.currentText(),
+                "ppk_cycle_min": self.cmb_cycle_min.currentText(),
                 "ppk_mask": self.ed_mask.text().strip(),
                 "ppk_extra_dh": self.ed_extra_dh.text().strip(),
                 "ppk_tr": self.ed_tr.text().strip(),
@@ -3022,9 +3625,8 @@ class PpkStudioWindow(QMainWindow):
         except Exception:
             pass
 
-    def _on_solve_ppk(self) -> None:
-        self._save_ui_to_config()
-        params = {
+    def _collect_ppk_params(self) -> Dict[str, Any]:
+        return {
             "rover_path": self.ed_rover_path.text().strip(),
             "base_paths": self.txt_base_paths.toPlainText().splitlines(),
             "nav_paths": self.txt_nav_paths.toPlainText().splitlines(),
@@ -3037,6 +3639,25 @@ class PpkStudioWindow(QMainWindow):
             "apply_delta_h": self.chk_delta_h.isChecked(),
             "atx_path": self.cfg.get("ppk_atx_path") or "",
         }
+
+    def _params_sig(self, p: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (
+            p["rover_path"],
+            tuple(x.strip() for x in p["base_paths"] if x.strip()),
+            tuple(x.strip() for x in p["nav_paths"] if x.strip()),
+            p["systems"],
+            p["atmo_mode"],
+            p["elev_mask"],
+            p["extra_delta_h"],
+            p["rtcm_time"],
+            p["apply_delta_h"],
+            p["atx_path"],
+        )
+
+    def _on_solve_ppk(self) -> None:
+        self._save_ui_to_config()
+        params = self._collect_ppk_params()
+        sig = self._params_sig(params)
         self.btn_solve.setEnabled(False)
         self.pbar.setVisible(True)
         self.txt_ppk_log.setPlainText("Käynnistetään staattinen PPK-laskenta (RTKLIB)...")
@@ -3051,6 +3672,8 @@ class PpkStudioWindow(QMainWindow):
             self.btn_solve.setEnabled(True)
             self.pbar.setVisible(False)
             self.last_job_dir = res["job_dir"]
+            self._last_ppk_result = res
+            self._last_ppk_sig = sig
             s = res["solution"]
             enu = res["enu_diff_vs_rover_header_mm"]
 
@@ -3125,6 +3748,116 @@ class PpkStudioWindow(QMainWindow):
             QMessageBox.warning(self, APP_TITLE, msg)
 
         self._run_bg(lambda log_fn: run_ppk_job(params, log_cb=log_fn), ok, err, on_log=on_log)
+
+    def _refresh_cycle_summary_info(self) -> None:
+        rp = self.ed_rover_path.text().strip()
+        bp = [l.strip() for l in self.txt_base_paths.toPlainText().splitlines() if l.strip()]
+        r_name = pathlib.Path(rp).name if rp else "-"
+        b_name = pathlib.Path(bp[0]).name if bp else "-"
+        r_span = f"{self.rover_hdr.get('first_obs') or '?'} -> {self.rover_hdr.get('last_obs') or '?'}" if self.rover_hdr else "-"
+        self.lbl_cycle_info.setText(
+            f"Rover: {r_name} ({r_span})  ·  Tukiasema: {b_name}  ·  "
+            f"{self.cmb_sys.currentText()} · {self.cmb_atmo.currentText()} · DELTA H={'päällä' if self.chk_delta_h.isChecked() else 'pois'}"
+        )
+
+    def _on_run_cycles(self) -> None:
+        self._save_ui_to_config()
+        params = self._collect_ppk_params()
+        sig = self._params_sig(params)
+        cyc_txt = self.cmb_cycle_min.currentText()
+        cycle_min = 15 if cyc_txt.startswith("15") else 60 if cyc_txt.startswith("60") else 30
+        params["cycle_minutes"] = cycle_min
+
+        if self._last_ppk_result and self._last_ppk_sig == sig:
+            params["full_solution"] = self._last_ppk_result["solution"]
+            params["reuse_converted"] = self._last_ppk_result.get("prepared_cache")
+        elif self._last_cycle_result and self._params_sig(self._last_cycle_result.get("_params", params)) == sig:
+            params["full_solution"] = self._last_cycle_result.get("full_solution")
+            params["reuse_converted"] = self._last_cycle_result.get("prepared_cache")
+
+        self.btn_run_cycles.setEnabled(False)
+        self.btn_export_cycles.setEnabled(False)
+        self.pbar_cycles.setVisible(True)
+        self.lbl_cycle_log.setText(f"Käynnistetään {cycle_min} min syklianalyysi...")
+
+        def ok(res: Dict[str, Any]) -> None:
+            self.btn_run_cycles.setEnabled(True)
+            self.pbar_cycles.setVisible(False)
+            res["_params"] = params
+            self._last_cycle_result = res
+            self._last_ppk_sig = sig
+            if not self._last_ppk_result:
+                self._last_ppk_result = {
+                    "solution": res["full_solution"],
+                    "prepared_cache": res.get("prepared_cache"),
+                }
+
+            st = res["stats"]
+            self.kpi_cyc_cnt[1].setText(f"{st['total_cycles']} kpl ({st['fix_cycles']} FIX)")
+            self.kpi_cyc_fullh[1].setText(f"{st['full_height_m']:.4f} m")
+            self.kpi_cyc_hstd[1].setText(f"{st['std_u_mm']:.1f} / {st['span_u_mm']:.1f} mm")
+            self.kpi_cyc_en[1].setText(f"{st['std_e_mm']:.1f} / {st['std_n_mm']:.1f} mm")
+            self.lbl_cycle_log.setText(
+                f"Valmis ({res['elapsed_s']} s, {res['workers_used']} ydintä): "
+                f"{st['total_cycles']} × {res['cycle_minutes']} min jaksoa · Koko datan korkeus {st['full_height_m']:.4f} m"
+            )
+
+            self.chart_height.set_data(res)
+            self.chart_enu.set_data(res)
+
+            cycles = res["cycles"]
+            self.tbl_cycles.setRowCount(len(cycles))
+            for r_i, c in enumerate(cycles):
+                vals = [
+                    c["label"],
+                    f"{c['fix_epochs']}/{c['epochs']}",
+                    f"{c['fix_pct']:.2f}%",
+                    f"{c['ns_avg']:.1f}",
+                    f"{c['ratio_avg']:.1f}",
+                    f"{c['height']:.4f}",
+                    f"{c['de_full_mm']:+.2f}",
+                    f"{c['dn_full_mm']:+.2f}",
+                    f"{c['du_full_mm']:+.2f}",
+                ]
+                for col_i, txt in enumerate(vals):
+                    item = QTableWidgetItem(txt)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter if col_i > 0 else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    self.tbl_cycles.setItem(r_i, col_i, item)
+            self.btn_export_cycles.setEnabled(True)
+
+        def err(msg: str) -> None:
+            self.btn_run_cycles.setEnabled(True)
+            self.pbar_cycles.setVisible(False)
+            self.lbl_cycle_log.setText(f"VIRHE: {msg.splitlines()[0]}")
+            QMessageBox.warning(self, APP_TITLE, msg)
+
+        self._run_bg(
+            lambda log_fn: run_cycle_analysis(params, log_cb=log_fn),
+            ok,
+            err,
+            on_log=self.lbl_cycle_log.setText,
+        )
+
+    def _on_export_cycles_csv(self) -> None:
+        if not self._last_cycle_result or not self._last_cycle_result.get("cycles"):
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Tallenna syklianalyysi CSV",
+            str(WORK_DIR / f"syklianalyysi_{self._last_cycle_result['cycle_minutes']}min.csv"),
+            "CSV-tiedostot (*.csv)",
+        )
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["Jakso", "Epookit", "FIX", "FIX_pct", "Sat_ka", "Ratio_ka", "Lat", "Lon", "Height_m", "dE_full_mm", "dN_full_mm", "dU_full_mm"])
+            for c in self._last_cycle_result["cycles"]:
+                w.writerow([
+                    c["label"], c["epochs"], c["fix_epochs"], c["fix_pct"], c["ns_avg"], c["ratio_avg"],
+                    f"{c['lat']:.9f}", f"{c['lon']:.9f}", f"{c['height']:.4f}",
+                    c["de_full_mm"], c["dn_full_mm"], c["du_full_mm"],
+                ])
 
     def _copy_with_feedback(self, text: str, btn: QPushButton, orig_label: str) -> None:
         if not text:
