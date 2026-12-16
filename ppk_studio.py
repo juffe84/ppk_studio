@@ -1509,7 +1509,9 @@ def _run_parallel_windows(
             prefix=f"[{tag} {w_id}/{total_w}] ",
         )
         elapsed_w = time.monotonic() - tc0
-        if rc != 0 and ("no obs data" in tail.lower() or "no rover obs data" in tail.lower()):
+        if (rc != 0 or not w_pos.is_file()) and (
+            "no obs data" in tail.lower() or "no rover obs data" in tail.lower()
+        ):
             emit(f"[{tag} {w_id}/{total_w} {label} · {elapsed_w:.1f} s] Ei yhteisiä havaintoja (ohitetaan).")
             return w_id, label, [], [], elapsed_w
         if rc != 0 or not w_pos.is_file():
@@ -1628,7 +1630,9 @@ def run_ppk_job(
             on_line=emit,
             prefix="[rnx2rtkp] ",
         )
-        if rc != 0 and ("no obs data" in tail.lower() or "no rover obs data" in tail.lower()):
+        if (rc != 0 or not pos_xyz.is_file()) and (
+            "no obs data" in tail.lower() or "no rover obs data" in tail.lower()
+        ):
             res_headers, xyz_rows = [], []
         elif rc != 0 or not pos_xyz.is_file():
             raise RuntimeError(f"rnx2rtkp (XYZ) epäonnistui:\n{tail}")
