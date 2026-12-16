@@ -2060,6 +2060,7 @@ def run_cycle_analysis(
         "ov_start_iso": ov_t1.strftime("%Y-%m-%d %H:%M:%S"),
         "ov_end_iso": ov_t2.strftime("%Y-%m-%d %H:%M:%S"),
         "dur_s": dur_s,
+        "baseline_km": round(prep["baseline_km"], 2),
         "workers_used": n_workers,
         "elapsed_s": elapsed_total,
         "prepared_cache": {
@@ -3455,7 +3456,8 @@ class PpkStudioWindow(QMainWindow):
         self.kpi_std = self._make_kpi("Keskihajonta N/E/U", "-")
         self.kpi_ratio = self._make_kpi("Ratio / Satelliitit", "-")
         self.kpi_enu = self._make_kpi("Ero nykyiseen (E/N/U)", "-")
-        for k in (self.kpi_fix[0], self.kpi_std[0], self.kpi_ratio[0], self.kpi_enu[0]):
+        self.kpi_baseline = self._make_kpi("Kantaväli", "-")
+        for k in (self.kpi_fix[0], self.kpi_std[0], self.kpi_ratio[0], self.kpi_enu[0], self.kpi_baseline[0]):
             kpi_row.addWidget(k)
         rl.addLayout(kpi_row)
 
@@ -4145,15 +4147,40 @@ class PpkStudioWindow(QMainWindow):
             lambda _err: self._refresh_overlap_status(),
         )
 
+    def _header_baseline_km(self) -> Optional[float]:
+        rx_y_z = self.rover_hdr.get("approx_xyz")
+        bx_y_z = self.base_hdr.get("approx_xyz")
+        if (
+            rx_y_z
+            and bx_y_z
+            and any(abs(v) > 1.0 for v in rx_y_z)
+            and any(abs(v) > 1.0 for v in bx_y_z)
+        ):
+            d_m = math.sqrt(sum((rx_y_z[i] - bx_y_z[i]) ** 2 for i in range(3)))
+            return d_m / 1000.0
+        return None
+
+    @staticmethod
+    def _fmt_baseline(km: Optional[float]) -> str:
+        if km is None:
+            return "-"
+        return f"{km * 1000.0:.0f} m" if km < 1.0 else f"{km:.2f} km"
+
     def _refresh_overlap_status(self) -> None:
         r_first, r_last = self.rover_hdr.get("first_obs"), self.rover_hdr.get("last_obs")
         b_first, b_last = self.base_hdr.get("first_obs"), self.base_hdr.get("last_obs")
+        bl_km = self._header_baseline_km()
+        bl_str = f"   |   Kantaväli: {self._fmt_baseline(bl_km)}" if bl_km is not None else ""
+        if bl_km is not None and self.btn_solve.isEnabled():
+            self.kpi_baseline[1].setText(self._fmt_baseline(bl_km))
         if not r_first or not b_first:
             parts = []
             if r_first:
                 parts.append(f"Rover: {r_first} – {r_last or '?'}")
             if b_first:
                 parts.append(f"Tukiasema: {b_first} – {b_last or '?'}")
+            if bl_km is not None:
+                parts.append(f"Kantaväli: {self._fmt_baseline(bl_km)}")
             self.lbl_overlap.setText("  |  ".join(parts) if parts else "Valitse rover- ja tukiasematiedosto.")
             self.lbl_overlap.setStyleSheet("color: #475569;")
             return
@@ -4163,7 +4190,7 @@ class PpkStudioWindow(QMainWindow):
             bf = dt.datetime.strptime(b_first, "%Y-%m-%d %H:%M:%S")
             bl = dt.datetime.strptime(b_last or b_first, "%Y-%m-%d %H:%M:%S")
             overlap = min(rl, bl) >= max(rf, bf)
-            msg = f"Rover: {r_first} – {r_last or '?'}   |   Tukiasema: {b_first} – {b_last or '?'}"
+            msg = f"Rover: {r_first} – {r_last or '?'}   |   Tukiasema: {b_first} – {b_last or '?'}{bl_str}"
             if overlap:
                 self.lbl_overlap.setText(f"✓ Ajat osuvat päällekkäin!   {msg}")
                 self.lbl_overlap.setStyleSheet("color: #15803d; font-weight: 600;")
@@ -4237,6 +4264,7 @@ class PpkStudioWindow(QMainWindow):
             self.kpi_enu[1].setText(
                 f"{enu['e_mm']} / {enu['n_mm']} / {enu['u_mm']} mm" if enu else "-"
             )
+            self.kpi_baseline[1].setText(self._fmt_baseline(res.get("baseline_km")))
 
             def _to_dms(deg_val: float, pos_ch: str, neg_ch: str) -> str:
                 hemi = pos_ch if deg_val >= 0 else neg_ch
@@ -4311,8 +4339,9 @@ class PpkStudioWindow(QMainWindow):
         r_name = pathlib.Path(rp).name if rp else "-"
         b_name = pathlib.Path(bp[0]).name if bp else "-"
         r_span = f"{self.rover_hdr.get('first_obs') or '?'} -> {self.rover_hdr.get('last_obs') or '?'}" if self.rover_hdr else "-"
+        bl_str = self._fmt_baseline(self._header_baseline_km())
         self.lbl_cycle_info.setText(
-            f"Rover: {r_name} ({r_span})  ·  Tukiasema: {b_name}  ·  "
+            f"Rover: {r_name} ({r_span})  ·  Tukiasema: {b_name}  ·  Kantaväli: {bl_str}  ·  "
             f"{self.cmb_sys.currentText()} · {self.cmb_atmo.currentText()} · DELTA H={'päällä' if self.chk_delta_h.isChecked() else 'pois'}"
         )
 
@@ -4354,7 +4383,7 @@ class PpkStudioWindow(QMainWindow):
             self.kpi_cyc_hstd[1].setText(f"{st['std_u_mm']:.1f} / {st['span_u_mm']:.1f} mm")
             self.kpi_cyc_en[1].setText(f"{st['std_e_mm']:.1f} / {st['std_n_mm']:.1f} mm")
             self.lbl_cycle_log.setText(
-                f"Valmis ({res['elapsed_s']} s, {res['workers_used']} ydintä): "
+                f"Valmis ({res['elapsed_s']} s, {res['workers_used']} ydintä, kantaväli {self._fmt_baseline(res.get('baseline_km'))}): "
                 f"{st['total_cycles']} × {res['cycle_minutes']} min jaksoa · Koko datan korkeus {st['full_height_m']:.4f} m"
             )
 
