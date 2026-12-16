@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime as dt
 import ftplib
 import gzip
@@ -90,6 +91,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_extra_dh": "0.0",
     "ppk_atmo": "Auto",
     "ppk_atx_path": "",
+    "ppk_cores": "Auto (moniydin)",
 }
 
 
@@ -165,6 +167,42 @@ def ecef_diff_to_enu(
     n = -sl * co * dx - sl * so * dy + cl * dz
     u = cl * co * dx + cl * so * dy + sl * dz
     return e, n, u
+
+
+def ecef_cov_to_enu_sd(
+    lat_deg: float,
+    lon_deg: float,
+    sdx: float,
+    sdy: float,
+    sdz: float,
+    sdxy: float = 0.0,
+    sdyz: float = 0.0,
+    sdzx: float = 0.0,
+) -> Tuple[float, float, float]:
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    sl, cl = math.sin(lat), math.cos(lat)
+    so, co = math.sin(lon), math.cos(lon)
+    cxx = sdx * sdx
+    cyy = sdy * sdy
+    czz = sdz * sdz
+    cxy = math.copysign(sdxy * sdxy, sdxy)
+    cyz = math.copysign(sdyz * sdyz, sdyz)
+    czx = math.copysign(sdzx * sdzx, sdzx)
+
+    def _proj(vx: float, vy: float, vz: float) -> float:
+        var = (
+            vx * vx * cxx
+            + vy * vy * cyy
+            + vz * vz * czz
+            + 2.0 * (vx * vy * cxy + vy * vz * cyz + vx * vz * czx)
+        )
+        return math.sqrt(max(0.0, var))
+
+    sde = _proj(-so, co, 0.0)
+    sdn = _proj(-sl * co, -sl * so, cl)
+    sdu = _proj(cl * co, cl * so, sl)
+    return sdn, sde, sdu
 
 
 # ---------------------------------------------------------------------------
@@ -949,12 +987,93 @@ def swepos_download_day(
 # ---------------------------------------------------------------------------
 # PPK Solver (convbin + rnx2rtkp)
 # ---------------------------------------------------------------------------
+def _run_stream_proc(
+    cmd: List[str],
+    timeout: int,
+    on_line: Optional[Callable[[str], None]] = None,
+    prefix: str = "",
+) -> Tuple[int, str]:
+    kwargs: Dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "bufsize": 0,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(cmd, **kwargs)
+    buf = b""
+    tail_lines: List[str] = []
+    last_prog_emit = 0.0
+    last_prog_txt = ""
+
+    def _handle_segment(raw_seg: str, is_cr: bool) -> None:
+        nonlocal last_prog_emit, last_prog_txt
+        txt = raw_seg.strip()
+        if not txt:
+            return
+        is_progress = (
+            txt.startswith("processing :")
+            or bool(re.match(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s*:", txt))
+        )
+        if not is_progress:
+            tail_lines.append(txt)
+            if len(tail_lines) > 30:
+                del tail_lines[0]
+        if on_line is None:
+            return
+        if is_progress or is_cr:
+            now = time.monotonic()
+            if txt != last_prog_txt and (now - last_prog_emit >= 0.9):
+                last_prog_emit = now
+                last_prog_txt = txt
+                on_line(f"{prefix}{txt}")
+        else:
+            on_line(f"{prefix}{txt}")
+
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            if time.monotonic() - t_start > timeout:
+                proc.kill()
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                idx_n = buf.find(b"\n")
+                idx_r = buf.find(b"\r")
+                if idx_n < 0 and idx_r < 0:
+                    break
+                if idx_n >= 0 and (idx_r < 0 or idx_n < idx_r):
+                    seg = buf[:idx_n]
+                    buf = buf[idx_n + 1 :]
+                    _handle_segment(seg.decode("utf-8", errors="replace"), is_cr=False)
+                else:
+                    seg = buf[:idx_r]
+                    buf = buf[idx_r + 1 :]
+                    _handle_segment(seg.decode("utf-8", errors="replace"), is_cr=True)
+        if buf:
+            _handle_segment(buf.decode("utf-8", errors="replace"), is_cr=False)
+        rc = proc.wait(timeout=max(5, int(timeout - (time.monotonic() - t_start))))
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    return rc, "\n".join(tail_lines)
+
+
 def _convert_rtcm3(
     src: pathlib.Path,
     out_path: pathlib.Path,
     is_nav: bool,
     convbin: str,
     tr_hint: str = "",
+    log_cb: Optional[Callable[[str], None]] = None,
 ) -> pathlib.Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     flag = "-n" if is_nav else "-o"
@@ -963,15 +1082,105 @@ def _convert_rtcm3(
     if tr_hint.strip() and not tag_file.is_file():
         cmd.extend(["-tr", *tr_hint.strip().split()])
     cmd.append(str(src))
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    if res.returncode != 0 or not out_path.is_file():
-        raise RuntimeError(f"convbin epäonnistui ({src.name}):\n{res.stderr or res.stdout}")
+    sz_mb = src.stat().st_size / (1024.0 * 1024.0) if src.is_file() else 0.0
+    if log_cb:
+        kind = "NAV" if is_nav else "OBS"
+        log_cb(f"[convbin] Muunnetaan {src.name} ({sz_mb:.1f} MB) -> {out_path.name} ({kind})...")
+    t0 = time.monotonic()
+    rc, tail = _run_stream_proc(cmd, timeout=1800, on_line=log_cb, prefix="[convbin] ")
+    if rc != 0 or not out_path.is_file():
+        raise RuntimeError(f"convbin epäonnistui ({src.name}):\n{tail}")
+    if log_cb:
+        out_mb = out_path.stat().st_size / (1024.0 * 1024.0)
+        log_cb(f"[convbin] Valmis ({time.monotonic() - t0:.1f} s): {out_path.name} ({out_mb:.1f} MB)")
     return out_path
 
 
-def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_xyz_pos_file(pos_path: pathlib.Path) -> Tuple[List[str], List[Dict[str, Any]]]:
+    headers: List[str] = []
+    rows: List[Dict[str, Any]] = []
+    for line in pos_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line:
+            continue
+        if line.startswith("%"):
+            headers.append(line)
+            continue
+        cols = line.split()
+        if len(cols) >= 14:
+            rows.append(
+                {
+                    "raw": line,
+                    "ts": f"{cols[0]} {cols[1][:8]}",
+                    "ts_full": f"{cols[0]} {cols[1]}",
+                    "x": float(cols[2]),
+                    "y": float(cols[3]),
+                    "z": float(cols[4]),
+                    "q": int(cols[5]),
+                    "ns": int(cols[6]),
+                    "sdx": float(cols[7]),
+                    "sdy": float(cols[8]),
+                    "sdz": float(cols[9]),
+                    "sdxy": float(cols[10]),
+                    "sdyz": float(cols[11]),
+                    "sdzx": float(cols[12]),
+                    "age": float(cols[13]),
+                    "ratio": float(cols[14]) if len(cols) > 14 else 0.0,
+                }
+            )
+    return headers, rows
+
+
+def _write_llh_pos_from_xyz(
+    pos_llh: pathlib.Path,
+    rows: List[Dict[str, Any]],
+    headers: List[str],
+) -> None:
+    out_lines: List[str] = []
+    for h in headers:
+        if "x-ecef(m)" in h:
+            out_lines.append("% (lat/lon/height=WGS84/ellipsoidal,Q=1:fix,2:float,3:sbas,4:dgps,5:single,6:ppp,ns=# of satellites)")
+            out_lines.append("%  GPST                  latitude(deg) longitude(deg)  height(m)   Q  ns   sdn(m)   sde(m)   sdu(m)  sdne(m)  sdeu(m)  sdun(m) age(s)  ratio")
+        elif "x/y/z-ecef" in h:
+            continue
+        else:
+            out_lines.append(h)
+    if not out_lines:
+        out_lines.append("%  GPST                  latitude(deg) longitude(deg)  height(m)   Q  ns   sdn(m)   sde(m)   sdu(m)  sdne(m)  sdeu(m)  sdun(m) age(s)  ratio")
+    for r in rows:
+        lat, lon, h = ecef_to_llh(r["x"], r["y"], r["z"])
+        sdn, sde, sdu = ecef_cov_to_enu_sd(
+            lat, lon, r["sdx"], r["sdy"], r["sdz"], r["sdxy"], r["sdyz"], r["sdzx"]
+        )
+        out_lines.append(
+            f"{r['ts_full']:23s}  {lat:14.9f} {lon:14.9f} {h:10.4f} {r['q']:3d} {r['ns']:3d} "
+            f"{sdn:8.4f} {sde:8.4f} {sdu:8.4f}   0.0000   0.0000   0.0000 {r['age']:6.2f} {r['ratio']:6.1f}"
+        )
+    pos_llh.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+
+def run_ppk_job(
+    params: Dict[str, Any],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    t_job0 = time.monotonic()
+    cb = log_cb or params.get("log_cb")
+    log_lock = threading.Lock()
+    collected_logs: List[str] = []
+
+    def emit(msg: str) -> None:
+        stamp = dt.datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {msg}"
+        with log_lock:
+            collected_logs.append(line)
+            if cb:
+                try:
+                    cb(line)
+                except Exception:
+                    pass
+
     job_dir = WORK_DIR / "jobs" / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     job_dir.mkdir(parents=True, exist_ok=True)
+    emit(f"Työkansio: {job_dir}")
     rtklib_dir = params.get("rtklib_dir") or None
 
     rnx2rtkp = find_rtklib_binary("rnx2rtkp", rtklib_dir)
@@ -990,13 +1199,19 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
     if rover_raw.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
         if not convbin:
             raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
-        rover_obs = _convert_rtcm3(rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint)
+        rover_obs = _convert_rtcm3(
+            rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
+        )
     else:
+        emit(f"Valmistellaan rover-RINEX: {rover_raw.name}")
         prepared = prepare_rinex_file(rover_raw, job_dir / "rover")
         obs_cands = [p for p in prepared if not is_nav_file(p) and not is_ignored_file(p)]
         rover_obs = obs_cands[0] if obs_cands else prepared[0]
 
     rover_hdr = parse_rinex_header(rover_obs)
+    emit(
+        f"Rover valmis: {rover_obs.name} | Väli: {rover_hdr.get('first_obs') or '?'} -> {rover_hdr.get('last_obs') or '?'}"
+    )
 
     base_paths_raw = [pathlib.Path(p.strip()).expanduser() for p in params["base_paths"] if p.strip()]
     if not base_paths_raw:
@@ -1009,9 +1224,12 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             if not convbin:
                 raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
             base_prepared.append(
-                _convert_rtcm3(bp, job_dir / "base" / (bp.stem + ".obs"), False, convbin, tr_hint)
+                _convert_rtcm3(
+                    bp, job_dir / "base" / (bp.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
+                )
             )
         else:
+            emit(f"Puretaan tukiasematiedosto: {bp.name}")
             base_prepared.extend(prepare_rinex_file(bp, job_dir / "base"))
 
     base_obs_list: List[pathlib.Path] = []
@@ -1028,6 +1246,10 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
 
     base_obs = base_obs_list[0]
     base_hdr = parse_rinex_header(base_obs)
+    emit(
+        f"Tukiasema: {base_obs.name} ({base_hdr.get('marker_name') or base_hdr.get('antenna') or '-'}) | "
+        f"Väli: {base_hdr.get('first_obs') or '?'} -> {base_hdr.get('last_obs') or '?'}"
+    )
 
     nav_list: List[pathlib.Path] = list(extra_nav_list)
     for np_str in params.get("nav_paths", []):
@@ -1040,12 +1262,15 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             if not convbin:
                 raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> .nav -muunnokseen.")
             nav_list.append(
-                _convert_rtcm3(np_p, job_dir / "nav" / (np_p.stem + ".nav"), True, convbin, tr_hint)
+                _convert_rtcm3(
+                    np_p, job_dir / "nav" / (np_p.stem + ".nav"), True, convbin, tr_hint, log_cb=emit
+                )
             )
         else:
             nav_list.extend(prepare_rinex_file(np_p, job_dir / "nav"))
     if not nav_list:
         raise ValueError("Navigointi-/efemeriditiedosto (.nav / _GN.rnx / .rxn / .rtcm3) puuttuu.")
+    emit(f"Navigointitiedostot ({len(nav_list)} kpl): {', '.join(n.name for n in nav_list[:6])}")
 
     base_xyz = base_hdr.get("approx_xyz")
     if not base_xyz or not any(abs(v) > 1.0 for v in base_xyz):
@@ -1067,14 +1292,31 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
         rx, ry, rz = rover_hdr["approx_xyz"]
         baseline_km = math.sqrt((rx - ref_xyz[0]) ** 2 + (ry - ref_xyz[1]) ** 2 + (rz - ref_xyz[2]) ** 2) / 1000.0
 
-    dur_s = 0.0
-    if rover_hdr.get("first_obs") and rover_hdr.get("last_obs"):
+    def _parse_ts(val: Optional[str]) -> Optional[dt.datetime]:
+        if not val:
+            return None
         try:
-            t1 = dt.datetime.strptime(rover_hdr["first_obs"], "%Y-%m-%d %H:%M:%S")
-            t2 = dt.datetime.strptime(rover_hdr["last_obs"], "%Y-%m-%d %H:%M:%S")
-            dur_s = (t2 - t1).total_seconds()
+            return dt.datetime.strptime(val, "%Y-%m-%d %H:%M:%S")
         except Exception:
-            pass
+            return None
+
+    r_t1 = _parse_ts(rover_hdr.get("first_obs"))
+    r_t2 = _parse_ts(rover_hdr.get("last_obs"))
+    b_t1 = _parse_ts(base_hdr.get("first_obs"))
+    b_t2 = _parse_ts(base_hdr.get("last_obs"))
+
+    ov_t1 = max(t for t in (r_t1, b_t1) if t is not None) if (r_t1 or b_t1) else None
+    ov_t2 = min(t for t in (r_t2, b_t2) if t is not None) if (r_t2 or b_t2) else None
+    has_valid_overlap = bool(ov_t1 and ov_t2 and ov_t2 > ov_t1)
+    if r_t1 and r_t2 and b_t1 and b_t2 and not has_valid_overlap:
+        raise RuntimeError(
+            "PPK-laskentaa ei voi ajaa: rover- ja tukiasemahavainnot eivät mene aikaväliltään päällekkäin.\n"
+            f"• Rover ({rover_obs.name}): {rover_hdr.get('first_obs')} – {rover_hdr.get('last_obs')}\n"
+            f"• Tukiasema ({base_obs.name}): {base_hdr.get('first_obs')} – {base_hdr.get('last_obs')}"
+        )
+    dur_s = (ov_t2 - ov_t1).total_seconds() if has_valid_overlap and ov_t1 and ov_t2 else 0.0
+    if dur_s <= 0 and r_t1 and r_t2:
+        dur_s = max(0.0, (r_t2 - r_t1).total_seconds())
 
     atmo_choice = str(params.get("atmo_mode") or "Auto")
     if atmo_choice.startswith("Pitkä"):
@@ -1093,6 +1335,11 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
     elev_mask = str(params.get("elev_mask") or "15")
     pos_llh = job_dir / "solution_llh.pos"
     pos_xyz = job_dir / "solution_xyz.pos"
+
+    emit(
+        f"Asetukset: kantaväli={baseline_km:.2f} km · kesto={dur_s/60.0:.1f} min · "
+        f"sys={systems} · mask={elev_mask}° · {ionoopt}+{tropopt} · ATX={pathlib.Path(atx_path).name if atx_path else 'ei'}"
+    )
 
     conf_path = job_dir / "ppk.conf"
     conf_lines = [
@@ -1175,67 +1422,152 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
     ]
     input_files = [str(rover_obs), str(base_obs)] + [str(n) for n in nav_list[:12]]
 
-    res_llh = subprocess.run(
-        [rnx2rtkp, *common_args, "-o", str(pos_llh), *input_files],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if res_llh.returncode != 0 or not pos_llh.is_file():
-        raise RuntimeError(f"rnx2rtkp (LLH) epäonnistui:\n{res_llh.stderr or res_llh.stdout}")
+    res_headers: List[str] = []
+    xyz_rows: List[Dict[str, Any]] = []
+    chunk_summaries: List[Dict[str, Any]] = []
 
-    res_xyz = subprocess.run(
-        [rnx2rtkp, *common_args, "-e", "-o", str(pos_xyz), *input_files],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if res_xyz.returncode != 0 or not pos_xyz.is_file():
-        raise RuntimeError(f"rnx2rtkp (XYZ) epäonnistui:\n{res_xyz.stderr or res_xyz.stdout}")
+    cores_mode = str(params.get("cores_mode") or "Auto (moniydin)")
+    cpu_n = max(1, os.cpu_count() or 2)
+    n_workers = 1
+    if not cores_mode.startswith("1") and has_valid_overlap and ov_t1 and ov_t2 and dur_s > 0:
+        min_chunk_s = 180.0 if cores_mode.startswith("Moniydin") else 600.0
+        min_total_s = 600.0 if cores_mode.startswith("Moniydin") else 1800.0
+        if dur_s >= min_total_s:
+            max_by_len = max(1, int(dur_s // min_chunk_s))
+            n_workers = max(1, min(cpu_n, 8, max_by_len))
 
-    q_counts: Dict[int, int] = {}
-    ratios: List[float] = []
-    bad_spans: List[Tuple[str, str, int]] = []
-    cur_bad_start: Optional[str] = None
-    cur_bad_end: Optional[str] = None
-    cur_bad_q = 0
-    last_llh: Optional[List[str]] = None
+    solver_timeout = max(600, int(dur_s * 0.25) + 300)
 
-    for line in pos_llh.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line or line.startswith("%"):
-            continue
-        cols = line.split()
-        if len(cols) >= 14:
-            ts = f"{cols[0]} {cols[1][:8]}"
-            q = int(cols[5])
-            rat = float(cols[14]) if len(cols) > 14 else 0.0
-            q_counts[q] = q_counts.get(q, 0) + 1
-            if q == 1:
-                ratios.append(rat)
-            if q != 1:
-                if cur_bad_start is None:
-                    cur_bad_start = ts
-                    cur_bad_q = q
-                cur_bad_end = ts
+    if n_workers <= 1:
+        emit("Ajetaan rnx2rtkp (1 ydin, ECEF XYZ -> tarkka LLH)...")
+        t_sol0 = time.monotonic()
+        cmd_1c = [rnx2rtkp]
+        if has_valid_overlap and ov_t1 and ov_t2:
+            ts_1c = ov_t1 - dt.timedelta(seconds=30)
+            te_1c = ov_t2 + dt.timedelta(seconds=30)
+            cmd_1c.extend(["-ts", ts_1c.strftime("%Y/%m/%d"), ts_1c.strftime("%H:%M:%S")])
+            cmd_1c.extend(["-te", te_1c.strftime("%Y/%m/%d"), te_1c.strftime("%H:%M:%S")])
+        cmd_1c.extend([*common_args, "-e", "-o", str(pos_xyz), *input_files])
+        rc, tail = _run_stream_proc(
+            cmd_1c,
+            timeout=solver_timeout,
+            on_line=emit,
+            prefix="[rnx2rtkp] ",
+        )
+        if rc != 0 and ("no obs data" in tail.lower() or "no rover obs data" in tail.lower()):
+            res_headers, xyz_rows = [], []
+        elif rc != 0 or not pos_xyz.is_file():
+            raise RuntimeError(f"rnx2rtkp (XYZ) epäonnistui:\n{tail}")
+        else:
+            emit(f"rnx2rtkp valmis ({time.monotonic() - t_sol0:.1f} s).")
+            res_headers, xyz_rows = _parse_xyz_pos_file(pos_xyz)
+    else:
+        assert ov_t1 is not None and ov_t2 is not None
+        step_s = dur_s / n_workers
+        windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime]]] = []
+        for idx in range(n_workers):
+            ts_dt = (
+                ov_t1 - dt.timedelta(seconds=30)
+                if idx == 0
+                else (ov_t1 + dt.timedelta(seconds=int(round(idx * step_s))))
+            )
+            te_dt = (
+                ov_t2 + dt.timedelta(seconds=30)
+                if idx == n_workers - 1
+                else (ov_t1 + dt.timedelta(seconds=max(0, int(round((idx + 1) * step_s)) - 1)))
+            )
+            windows.append((idx + 1, ts_dt, te_dt))
+
+        emit(
+            f"Moniydinlaskenta: {n_workers} ydintä (CPU={cpu_n}), "
+            f"yhteensä {dur_s/3600.0:.2f} h (~{step_s/60.0:.1f} min / osa)..."
+        )
+        for c_id, ts_dt, te_dt in windows:
+            s_lbl = ts_dt.strftime("%m/%d %H:%M:%S") if ts_dt else "alku"
+            e_lbl = te_dt.strftime("%m/%d %H:%M:%S") if te_dt else "loppu"
+            emit(f"  • [Osa {c_id}/{n_workers}] Aikaväli: {s_lbl} -> {e_lbl}")
+
+        def _run_chunk(win: Tuple[int, Optional[dt.datetime], Optional[dt.datetime]]) -> Tuple[int, List[str], List[Dict[str, Any]], float]:
+            c_id, ts_dt, te_dt = win
+            c_pos = job_dir / f"chunk_{c_id:02d}_xyz.pos"
+            c_cmd = [rnx2rtkp]
+            if ts_dt is not None:
+                c_cmd.extend(["-ts", ts_dt.strftime("%Y/%m/%d"), ts_dt.strftime("%H:%M:%S")])
+            if te_dt is not None:
+                c_cmd.extend(["-te", te_dt.strftime("%Y/%m/%d"), te_dt.strftime("%H:%M:%S")])
+            c_cmd.extend([*common_args, "-e", "-o", str(c_pos), *input_files])
+            tc0 = time.monotonic()
+            rc, tail = _run_stream_proc(
+                c_cmd,
+                timeout=solver_timeout,
+                on_line=emit if c_id == 1 else None,
+                prefix=f"[Osa {c_id}/{n_workers}] ",
+            )
+            elapsed_c = time.monotonic() - tc0
+            if rc != 0 and ("no obs data" in tail.lower() or "no rover obs data" in tail.lower()):
+                emit(f"[Osa {c_id}/{n_workers} valmis {elapsed_c:.1f} s] Ei yhteisiä havaintoja tällä välillä (ohitetaan).")
+                return c_id, [], [], elapsed_c
+            if rc != 0 or not c_pos.is_file():
+                raise RuntimeError(f"rnx2rtkp osa {c_id}/{n_workers} epäonnistui:\n{tail}")
+            ch_hdrs, ch_rows = _parse_xyz_pos_file(c_pos)
+            c_fix = [r for r in ch_rows if r["q"] == 1]
+            c_rep = c_fix[-1] if c_fix else (ch_rows[-1] if ch_rows else None)
+            fix_p = 100.0 * len(c_fix) / max(len(ch_rows), 1) if ch_rows else 0.0
+            if c_rep:
+                emit(
+                    f"[Osa {c_id}/{n_workers} valmis {elapsed_c:.1f} s] "
+                    f"FIX {fix_p:.1f}% ({len(c_fix)}/{len(ch_rows)}) · "
+                    f"σ={c_rep['sdx']*1000:.1f}/{c_rep['sdy']*1000:.1f}/{c_rep['sdz']*1000:.1f} mm · "
+                    f"ratio={c_rep['ratio']:.1f}"
+                )
             else:
-                if cur_bad_start is not None:
-                    bad_spans.append((cur_bad_start, cur_bad_end or cur_bad_start, cur_bad_q))
-                    cur_bad_start = None
-            last_llh = cols
-    if cur_bad_start is not None:
-        bad_spans.append((cur_bad_start, cur_bad_end or cur_bad_start, cur_bad_q))
+                emit(f"[Osa {c_id}/{n_workers} valmis {elapsed_c:.1f} s] Ei epookkeja tällä välillä.")
+            return c_id, ch_hdrs, ch_rows, elapsed_c
 
-    xyz_rows: List[Tuple[float, float, float, int]] = []
-    last_xyz: Optional[List[str]] = None
-    for line in pos_xyz.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line or line.startswith("%"):
-            continue
-        cols = line.split()
-        if len(cols) >= 14:
-            xyz_rows.append((float(cols[2]), float(cols[3]), float(cols[4]), int(cols[5])))
-            last_xyz = cols
+        t_par0 = time.monotonic()
+        chunk_results: List[Tuple[int, List[str], List[Dict[str, Any]], float]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [pool.submit(_run_chunk, w) for w in windows]
+            for fut in concurrent.futures.as_completed(futs):
+                chunk_results.append(fut.result())
 
-    if not last_llh or not last_xyz:
+        chunk_results.sort(key=lambda item: item[0])
+        merged_raw_lines: List[str] = []
+        for c_id, ch_hdrs, ch_rows, elapsed_c in chunk_results:
+            if ch_hdrs and not res_headers:
+                res_headers = list(ch_hdrs)
+            if not ch_rows:
+                continue
+            xyz_rows.extend(ch_rows)
+            merged_raw_lines.extend(r["raw"] for r in ch_rows)
+            c_fix = [r for r in ch_rows if r["q"] == 1]
+            c_rep = c_fix[-1] if c_fix else ch_rows[-1]
+            chunk_summaries.append(
+                {
+                    "chunk": c_id,
+                    "epochs": len(ch_rows),
+                    "fix_epochs": len(c_fix),
+                    "fix_pct": round(100.0 * len(c_fix) / len(ch_rows), 2),
+                    "x": c_rep["x"],
+                    "y": c_rep["y"],
+                    "z": c_rep["z"],
+                    "sdx": c_rep["sdx"],
+                    "sdy": c_rep["sdy"],
+                    "sdz": c_rep["sdz"],
+                    "sdxy": c_rep["sdxy"],
+                    "sdyz": c_rep["sdyz"],
+                    "sdzx": c_rep["sdzx"],
+                    "q": c_rep["q"],
+                    "ns": c_rep["ns"],
+                    "ratio": c_rep["ratio"],
+                    "elapsed_s": round(elapsed_c, 2),
+                }
+            )
+        if res_headers or merged_raw_lines:
+            pos_xyz.write_text("\n".join([*res_headers, *merged_raw_lines]) + "\n", encoding="utf-8")
+        emit(f"Kaikki {n_workers} osaa valmiita ajassa {time.monotonic() - t_par0:.1f} s.")
+
+    if not xyz_rows:
         r_span = f"{rover_hdr.get('first_obs') or '?'} – {rover_hdr.get('last_obs') or '?'}"
         b_span = f"{base_hdr.get('first_obs') or '?'} – {base_hdr.get('last_obs') or '?'}"
         raise RuntimeError(
@@ -1245,15 +1577,103 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             f"• Tukiasema ({base_obs.name}): {b_span}"
         )
 
+    _write_llh_pos_from_xyz(pos_llh, xyz_rows, res_headers)
+
+    q_counts: Dict[int, int] = {}
+    ratios: List[float] = []
+    bad_spans: List[Tuple[str, str, int]] = []
+    cur_bad_start: Optional[str] = None
+    cur_bad_end: Optional[str] = None
+    cur_bad_q = 0
+
+    for row in xyz_rows:
+        ts = row["ts"]
+        q = row["q"]
+        q_counts[q] = q_counts.get(q, 0) + 1
+        if q == 1:
+            ratios.append(row["ratio"])
+        if q != 1:
+            if cur_bad_start is None:
+                cur_bad_start = ts
+                cur_bad_q = q
+            cur_bad_end = ts
+        else:
+            if cur_bad_start is not None:
+                bad_spans.append((cur_bad_start, cur_bad_end or cur_bad_start, cur_bad_q))
+                cur_bad_start = None
+    if cur_bad_start is not None:
+        bad_spans.append((cur_bad_start, cur_bad_end or cur_bad_start, cur_bad_q))
+
     total_ep = sum(q_counts.values())
     fix_ep = q_counts.get(1, 0)
-    sol_xyz = [float(last_xyz[2]), float(last_xyz[3]), float(last_xyz[4])]
+    fix_rows = [r for r in xyz_rows if r["q"] == 1]
+    rep_row = fix_rows[-1] if fix_rows else xyz_rows[-1]
 
-    fix_xyz = [(x, y, z) for x, y, z, q in xyz_rows if q == 1]
+    chunk_spread_mm = None
+    if len(chunk_summaries) > 1:
+        fix_chunks = [c for c in chunk_summaries if c["q"] == 1]
+        use_chunks = fix_chunks if fix_chunks else chunk_summaries
+
+        def _wavg(axis: str, sd_axis: str) -> Tuple[float, float]:
+            weights = [1.0 / max(c[sd_axis], 1e-4) ** 2 for c in use_chunks]
+            w_sum = sum(weights)
+            val = sum(w * c[axis] for w, c in zip(weights, use_chunks)) / w_sum
+            sd = math.sqrt(1.0 / w_sum)
+            return val, sd
+
+        wx, wsdx = _wavg("x", "sdx")
+        wy, wsdy = _wavg("y", "sdy")
+        wz, wsdz = _wavg("z", "sdz")
+        sol_xyz = [wx, wy, wz]
+        sol_sdxyz = (wsdx, wsdy, wsdz)
+        sol_q = 1 if fix_chunks else use_chunks[-1]["q"]
+        sol_ns = round(sum(c["ns"] for c in use_chunks) / len(use_chunks))
+        sol_ratio = round(sum(c["ratio"] for c in use_chunks) / len(use_chunks), 1)
+        ces, cns, cus = [], [], []
+        for c in use_chunks:
+            de_m, dn_m, du_m = ecef_diff_to_enu(sol_xyz[0], sol_xyz[1], sol_xyz[2], c["x"], c["y"], c["z"])
+            ces.append(abs(de_m) * 1000.0)
+            cns.append(abs(dn_m) * 1000.0)
+            cus.append(abs(du_m) * 1000.0)
+        chunk_spread_mm = {
+            "e_mm": round(max(ces), 2),
+            "n_mm": round(max(cns), 2),
+            "u_mm": round(max(cus), 2),
+        }
+        emit(
+            f"Osien yhdistetty staattinen tulos ({len(use_chunks)} osaa): "
+            f"osien max poikkeama E/N/U = {chunk_spread_mm['e_mm']}/{chunk_spread_mm['n_mm']}/{chunk_spread_mm['u_mm']} mm"
+        )
+    else:
+        sol_xyz = [rep_row["x"], rep_row["y"], rep_row["z"]]
+        sol_sdxyz = (rep_row["sdx"], rep_row["sdy"], rep_row["sdz"])
+        sol_q = rep_row["q"]
+        sol_ns = rep_row["ns"]
+        sol_ratio = rep_row["ratio"]
+
+    sol_lat, sol_lon, sol_h = ecef_to_llh(sol_xyz[0], sol_xyz[1], sol_xyz[2])
+    if len(chunk_summaries) > 1:
+        sol_sdn, sol_sde, sol_sdu = ecef_cov_to_enu_sd(
+            sol_lat, sol_lon, sol_sdxyz[0], sol_sdxyz[1], sol_sdxyz[2]
+        )
+    else:
+        sol_sdn, sol_sde, sol_sdu = ecef_cov_to_enu_sd(
+            sol_lat,
+            sol_lon,
+            rep_row["sdx"],
+            rep_row["sdy"],
+            rep_row["sdz"],
+            rep_row["sdxy"],
+            rep_row["sdyz"],
+            rep_row["sdzx"],
+        )
+
+    fix_xyz = [(r["x"], r["y"], r["z"]) for r in xyz_rows if r["q"] == 1]
     spread_mm = {"e_mm": 0.0, "n_mm": 0.0, "u_mm": 0.0}
     if len(fix_xyz) > 1:
         es, ns, us = [], [], []
-        for x, y, z in fix_xyz:
+        step_dec = max(1, len(fix_xyz) // 2000)
+        for x, y, z in fix_xyz[::step_dec]:
             de_m, dn_m, du_m = ecef_diff_to_enu(sol_xyz[0], sol_xyz[1], sol_xyz[2], x, y, z)
             es.append(abs(de_m) * 1000.0)
             ns.append(abs(dn_m) * 1000.0)
@@ -1270,6 +1690,9 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             "u_mm": round(du_m * 1000.0, 2),
         }
 
+    total_elapsed = round(time.monotonic() - t_job0, 2)
+    emit(f"Laskenta valmis ({total_elapsed:.1f} s): FIX {100.0 * fix_ep / max(total_ep, 1):.2f}% ({fix_ep}/{total_ep})")
+
     return {
         "job_dir": str(job_dir),
         "pos_llh_file": str(pos_llh),
@@ -1283,6 +1706,10 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
         "ionoopt": ionoopt,
         "tropopt": tropopt,
         "baseline_km": round(baseline_km, 2),
+        "workers_used": n_workers,
+        "elapsed_s": total_elapsed,
+        "chunk_summaries": chunk_summaries,
+        "chunk_spread_mm": chunk_spread_mm,
         "total_epochs": total_ep,
         "fix_epochs": fix_ep,
         "fix_pct": round(100.0 * fix_ep / max(total_ep, 1), 2),
@@ -1294,20 +1721,21 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
             "bad_spans": bad_spans[:10],
         },
         "solution": {
-            "lat": float(last_llh[2]),
-            "lon": float(last_llh[3]),
-            "height": float(last_llh[4]),
+            "lat": sol_lat,
+            "lon": sol_lon,
+            "height": sol_h,
             "x": sol_xyz[0],
             "y": sol_xyz[1],
             "z": sol_xyz[2],
-            "q": int(last_llh[5]),
-            "ns": int(last_llh[6]),
-            "sdn_m": float(last_llh[7]),
-            "sde_m": float(last_llh[8]),
-            "sdu_m": float(last_llh[9]),
-            "ratio": float(last_llh[14]) if len(last_llh) > 14 else 0.0,
+            "q": sol_q,
+            "ns": sol_ns,
+            "sdn_m": sol_sdn,
+            "sde_m": sol_sde,
+            "sdu_m": sol_sdu,
+            "ratio": sol_ratio,
         },
         "enu_diff_vs_rover_header_mm": enu_diff_mm,
+        "logs": collected_logs,
     }
 
 
@@ -1317,14 +1745,16 @@ def run_ppk_job(params: Dict[str, Any]) -> Dict[str, Any]:
 class _FnThread(QThread):
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
+    logged = pyqtSignal(str)
 
-    def __init__(self, fn: Callable[[], Any]) -> None:
+    def __init__(self, fn: Callable[..., Any], pass_log: bool = False) -> None:
         super().__init__()
         self._fn = fn
+        self._pass_log = pass_log
 
     def run(self) -> None:
         try:
-            res = self._fn()
+            res = self._fn(self.logged.emit) if self._pass_log else self._fn()
             self.succeeded.emit(res)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -1988,6 +2418,8 @@ class PpkStudioWindow(QMainWindow):
         self.cmb_sys.addItems(["G,E", "G,E,C", "G,R,E,C"])
         self.cmb_atmo = QComboBox()
         self.cmb_atmo.addItems(["Auto", "Lyhyt (brdc + saas)", "Pitkä (est-stec + est-ztd)"])
+        self.cmb_cores = QComboBox()
+        self.cmb_cores.addItems(["Auto (moniydin)", "Moniydin", "1 ydin"])
         self.ed_mask = QLineEdit()
         self.ed_extra_dh = QLineEdit()
         self.ed_extra_dh.setPlaceholderText("0.000")
@@ -1996,6 +2428,7 @@ class PpkStudioWindow(QMainWindow):
         self.chk_delta_h = QCheckBox("Lisää tukiaseman RINEX ANTENNA: DELTA H (SWEPOS / MML)")
         opt_row.addLayout(self._field("Konstellaatiot", self.cmb_sys))
         opt_row.addLayout(self._field("Atmosfäärimalli", self.cmb_atmo))
+        opt_row.addLayout(self._field("Laskenta (ytimet)", self.cmb_cores))
         opt_row.addLayout(self._field("Elevaatiomaski (°)", self.ed_mask))
         opt_row.addLayout(self._field("Lisä-antennikorkeus (m)", self.ed_extra_dh))
         opt_row.addLayout(self._field("RTCM3-aika", self.ed_tr))
@@ -2134,6 +2567,9 @@ class PpkStudioWindow(QMainWindow):
         idx_atmo = self.cmb_atmo.findText(c.get("ppk_atmo", "Auto"))
         if idx_atmo >= 0:
             self.cmb_atmo.setCurrentIndex(idx_atmo)
+        idx_cores = self.cmb_cores.findText(c.get("ppk_cores", "Auto (moniydin)"))
+        if idx_cores >= 0:
+            self.cmb_cores.setCurrentIndex(idx_cores)
         self.ed_mask.setText(str(c.get("ppk_mask", "15")))
         self.ed_extra_dh.setText(str(c.get("ppk_extra_dh", "0.0")))
         self.ed_tr.setText(c.get("ppk_tr", ""))
@@ -2173,6 +2609,7 @@ class PpkStudioWindow(QMainWindow):
                 "nav_paths": [l.strip() for l in self.txt_nav_paths.toPlainText().splitlines() if l.strip()],
                 "ppk_systems": self.cmb_sys.currentText(),
                 "ppk_atmo": self.cmb_atmo.currentText(),
+                "ppk_cores": self.cmb_cores.currentText(),
                 "ppk_mask": self.ed_mask.text().strip(),
                 "ppk_extra_dh": self.ed_extra_dh.text().strip(),
                 "ppk_tr": self.ed_tr.text().strip(),
@@ -2182,14 +2619,22 @@ class PpkStudioWindow(QMainWindow):
         save_config(self.cfg)
 
     # ---------------- Background Thread Runner ----------------
-    def _run_bg(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_err: Callable[[str], None]) -> None:
-        thread = _FnThread(fn)
+    def _run_bg(
+        self,
+        fn: Callable[..., Any],
+        on_ok: Callable[[Any], None],
+        on_err: Callable[[str], None],
+        on_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        thread = _FnThread(fn, pass_log=on_log is not None)
 
         def cleanup() -> None:
             if thread in self._threads:
                 self._threads.remove(thread)
             thread.deleteLater()
 
+        if on_log is not None:
+            thread.logged.connect(on_log)
         thread.succeeded.connect(lambda res: (cleanup(), on_ok(res)))
         thread.failed.connect(lambda err: (cleanup(), on_err(err)))
         self._threads.append(thread)
@@ -2578,6 +3023,7 @@ class PpkStudioWindow(QMainWindow):
             "nav_paths": self.txt_nav_paths.toPlainText().splitlines(),
             "systems": self.cmb_sys.currentText(),
             "atmo_mode": self.cmb_atmo.currentText(),
+            "cores_mode": self.cmb_cores.currentText(),
             "elev_mask": self.ed_mask.text().strip(),
             "extra_delta_h": float(self.ed_extra_dh.text().strip() or 0.0),
             "rtcm_time": self.ed_tr.text().strip(),
@@ -2586,7 +3032,13 @@ class PpkStudioWindow(QMainWindow):
         }
         self.btn_solve.setEnabled(False)
         self.pbar.setVisible(True)
-        self.txt_ppk_log.setPlainText("Lasketaan staattista PPK-ratkaisua RTKLIB:llä...")
+        self.txt_ppk_log.setPlainText("Käynnistetään staattinen PPK-laskenta (RTKLIB)...")
+
+        def on_log(line: str) -> None:
+            self.txt_ppk_log.appendPlainText(line)
+            sb = self.txt_ppk_log.verticalScrollBar()
+            if sb:
+                sb.setValue(sb.maximum())
 
         def ok(res: Dict[str, Any]) -> None:
             self.btn_solve.setEnabled(True)
@@ -2634,10 +3086,15 @@ class PpkStudioWindow(QMainWindow):
                 f"GPS DDM (Deg Min)    : {ddm_str}",
                 f"GPS DMS (Deg Min Sec): {dms_str}",
                 f"ECEF XYZ             : {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f} m",
-                f"Kantaväli / Malli    : {res.get('baseline_km', 0.0)} km · {res.get('ionoopt')} + {res.get('tropopt')} · solid tide · ATX: {atx_name}",
+                f"Suorituskyky / Malli : {res.get('workers_used', 1)} ydintä · {res.get('elapsed_s', 0.0)} s · {res.get('baseline_km', 0.0)} km · {res.get('ionoopt')} + {res.get('tropopt')} · solid tide · ATX: {atx_name}",
                 f"Tukiasema ARP        : {res['ref_xyz_used']} (DELTA H + lisä = {res.get('total_dh_m', 0.0)} m)",
                 f"Laaturaportti        : Q1(FIX)={q_map.get(1,0)}, Q2(Float)={q_map.get(2,0)}, Q5(Single)={q_map.get(5,0)} | Min/Ka ratio={qual.get('min_ratio')}/{qual.get('mean_ratio')} | Max heilahdus E/N/U={sp.get('e_mm',0)}/{sp.get('n_mm',0)}/{sp.get('u_mm',0)} mm",
             ]
+            if res.get("chunk_spread_mm"):
+                csp = res["chunk_spread_mm"]
+                lines.append(
+                    f"Osien välinen hajonta : E={csp.get('e_mm', 0)} mm, N={csp.get('n_mm', 0)} mm, U={csp.get('u_mm', 0)} mm ({len(res.get('chunk_summaries', []))} osaa)"
+                )
             if qual.get("bad_spans"):
                 spans_txt = "; ".join(f"Q={q} ({a} – {b})" for a, b, q in qual["bad_spans"])
                 lines.append(f"Heikommat välit      : {spans_txt}")
@@ -2647,6 +3104,9 @@ class PpkStudioWindow(QMainWindow):
                 [
                     f"LLH-tiedosto         : {res['pos_llh_file']}",
                     f"XYZ-tiedosto         : {res['pos_xyz_file']}",
+                    "",
+                    "--- Laskentaloki (RTKLIB) ---",
+                    *(res.get("logs") or []),
                 ]
             )
             self.txt_ppk_log.setPlainText("\n".join(lines))
@@ -2654,10 +3114,10 @@ class PpkStudioWindow(QMainWindow):
         def err(msg: str) -> None:
             self.btn_solve.setEnabled(True)
             self.pbar.setVisible(False)
-            self.txt_ppk_log.setPlainText(f"VIRHE:\n{msg}")
+            self.txt_ppk_log.appendPlainText(f"\nVIRHE:\n{msg}")
             QMessageBox.warning(self, APP_TITLE, msg)
 
-        self._run_bg(lambda: run_ppk_job(params), ok, err)
+        self._run_bg(lambda log_fn: run_ppk_job(params, log_cb=log_fn), ok, err, on_log=on_log)
 
     def _copy_with_feedback(self, text: str, btn: QPushButton, orig_label: str) -> None:
         if not text:
