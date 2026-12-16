@@ -1341,6 +1341,13 @@ def run_ppk_job(
         f"sys={systems} · mask={elev_mask}° · {ionoopt}+{tropopt} · ATX={pathlib.Path(atx_path).name if atx_path else 'ei'}"
     )
 
+    rover_ant_type = re.sub(r"[\s\"]+", " ", str(rover_hdr.get("antenna") or "")).strip()
+    base_ant_type = re.sub(r"[\s\"]+", " ", str(base_hdr.get("antenna") or "")).strip()
+    if rover_ant_type == "*":
+        rover_ant_type = ""
+    if base_ant_type == "*":
+        base_ant_type = ""
+
     conf_path = job_dir / "ppk.conf"
     conf_lines = [
         "pos1-posmode       =static",
@@ -1394,7 +1401,7 @@ def run_ppk_job(
         "ant1-pos1          =0",
         "ant1-pos2          =0",
         "ant1-pos3          =0",
-        f"ant1-anttype       ={'*' if atx_path else ''}",
+        f"ant1-anttype       ={rover_ant_type if atx_path else ''}",
         "ant1-antdele       =0",
         "ant1-antdeln       =0",
         "ant1-antdelu       =0",
@@ -1402,7 +1409,7 @@ def run_ppk_job(
         f"ant2-pos1          ={ref_xyz[0]:.4f}",
         f"ant2-pos2          ={ref_xyz[1]:.4f}",
         f"ant2-pos3          ={ref_xyz[2]:.4f}",
-        f"ant2-anttype       ={'*' if atx_path else ''}",
+        f"ant2-anttype       ={base_ant_type if atx_path else ''}",
         "ant2-antdele       =0",
         "ant2-antdeln       =0",
         "ant2-antdelu       =0",
