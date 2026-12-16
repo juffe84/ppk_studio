@@ -4210,11 +4210,17 @@ class PpkStudioWindow(QMainWindow):
         self.pbar.setVisible(True)
         self.txt_ppk_log.setPlainText("Käynnistetään staattinen PPK-laskenta (RTKLIB)...")
 
-        def on_log(line: str) -> None:
-            self.txt_ppk_log.appendPlainText(line)
+        def _append_log(txt: str) -> None:
+            tc = self.txt_ppk_log.textCursor()
+            tc.movePosition(tc.MoveOperation.End)
+            tc.insertText(txt + "\n")
+            self.txt_ppk_log.setTextCursor(tc)
             sb = self.txt_ppk_log.verticalScrollBar()
             if sb:
                 sb.setValue(sb.maximum())
+
+        def on_log(line: str) -> None:
+            _append_log(line)
 
         def ok(res: Dict[str, Any]) -> None:
             self.btn_solve.setEnabled(True)
@@ -4294,7 +4300,7 @@ class PpkStudioWindow(QMainWindow):
         def err(msg: str) -> None:
             self.btn_solve.setEnabled(True)
             self.pbar.setVisible(False)
-            self.txt_ppk_log.appendPlainText(f"\nVIRHE:\n{msg}")
+            _append_log(f"\nVIRHE:\n{msg}")
             QMessageBox.warning(self, APP_TITLE, msg)
 
         self._run_bg(lambda log_fn: run_ppk_job(params, log_cb=log_fn), ok, err, on_log=on_log)
