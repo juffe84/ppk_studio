@@ -25,11 +25,23 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QPointF, QRectF, QThread, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
+from PyQt6.QtGui import (
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -47,6 +59,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -1895,11 +1908,13 @@ def run_cycle_analysis(
     multi_day = ov_t1.date() != ov_t2.date()
     fmt_lbl = "%m/%d %H:%M" if multi_day else "%H:%M"
     windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str]] = []
+    cycle_bounds: List[Tuple[dt.datetime, dt.datetime]] = []
     for idx, (s_dt, e_dt) in enumerate(raw_bounds):
         ts_cmd = s_dt - dt.timedelta(seconds=30) if idx == 0 else s_dt
         te_cmd = e_dt + dt.timedelta(seconds=30) if idx == len(raw_bounds) - 1 else e_dt
         lbl = f"{s_dt.strftime(fmt_lbl)}–{e_dt.strftime('%H:%M')}"
         windows.append((idx + 1, ts_cmd, te_cmd, lbl))
+        cycle_bounds.append((s_dt, e_dt))
 
     cpu_n = max(1, os.cpu_count() or 2)
     n_workers = max(1, min(cpu_n, 8, len(windows)))
@@ -1923,6 +1938,7 @@ def run_cycle_analysis(
     for w_id, label, _hdrs, ch_rows, elapsed_w in raw_cycles:
         if not ch_rows:
             continue
+        s_dt, e_dt = cycle_bounds[w_id - 1]
         fix_rows = [r for r in ch_rows if r["q"] == 1]
         rep = fix_rows[-1] if fix_rows else ch_rows[-1]
         lat, lon, h = ecef_to_llh(rep["x"], rep["y"], rep["z"])
@@ -1933,6 +1949,8 @@ def run_cycle_analysis(
             {
                 "index": w_id,
                 "label": label,
+                "start_iso": s_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "end_iso": e_dt.strftime("%Y-%m-%d %H:%M:%S"),
                 "epochs": len(ch_rows),
                 "fix_epochs": len(fix_rows),
                 "fix_pct": round(100.0 * len(fix_rows) / len(ch_rows), 2),
@@ -1953,6 +1971,8 @@ def run_cycle_analysis(
                 "sdu_m": sdu,
                 "q": rep["q"],
                 "elapsed_s": round(elapsed_w, 2),
+                "iono_avg": None,
+                "iono_max": None,
             }
         )
 
@@ -2015,6 +2035,20 @@ def run_cycle_analysis(
         "mean_height_m": round(mean_h, 4),
         "full_height_m": round(full_h, 4),
     }
+    # Fetch official SWEPOS numeric ionosphere series & Finland/Sweden daily images
+    rover_llh = prep["rover_hdr"].get("approx_llh")
+    base_llh = prep["base_hdr"].get("approx_llh")
+    iono_bundle = fetch_iono_bundle(rover_llh, base_llh, ov_t1, ov_t2, emit)
+    iono_pts = iono_bundle.get("series") or []
+    if iono_pts:
+        for c in cycles:
+            cs_dt = dt.datetime.strptime(c["start_iso"], "%Y-%m-%d %H:%M:%S")
+            ce_dt = dt.datetime.strptime(c["end_iso"], "%Y-%m-%d %H:%M:%S")
+            vals = [v for t, v in iono_pts if cs_dt <= t <= ce_dt]
+            if vals:
+                c["iono_avg"] = round(sum(vals) / len(vals), 1)
+                c["iono_max"] = round(max(vals), 1)
+
     elapsed_total = round(time.monotonic() - t0, 2)
     emit(
         f"Syklianalyysi valmis ({elapsed_total:.1f} s): {len(cycles)} jaksoa · "
@@ -2023,6 +2057,8 @@ def run_cycle_analysis(
     return {
         "job_dir": str(prep["job_dir"]),
         "cycle_minutes": cycle_min,
+        "ov_start_iso": ov_t1.strftime("%Y-%m-%d %H:%M:%S"),
+        "ov_end_iso": ov_t2.strftime("%Y-%m-%d %H:%M:%S"),
         "dur_s": dur_s,
         "workers_used": n_workers,
         "elapsed_s": elapsed_total,
@@ -2035,7 +2071,245 @@ def run_cycle_analysis(
         "mean_height_m": mean_h,
         "stats": stats,
         "cycles": cycles,
+        "iono": iono_bundle,
         "logs": logs,
+    }
+
+
+def _http_get_bytes(url: str, timeout: int = 10) -> Tuple[bytes, Dict[str, str]]:
+    req = urllib.request.Request(url, headers={"User-Agent": "GNSS-PPK-Studio/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.read(), hdrs
+
+
+def fetch_iono_bundle(
+    rover_llh: Optional[List[float]],
+    base_llh: Optional[List[float]],
+    ov_t1: dt.datetime,
+    ov_t2: dt.datetime,
+    emit: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    dates: List[dt.date] = []
+    d = ov_t1.date()
+    while d <= ov_t2.date():
+        dates.append(d)
+        d += dt.timedelta(days=1)
+
+    series: List[Tuple[dt.datetime, float]] = []
+    series_source = ""
+    cand_coords: List[Tuple[str, float, float]] = []
+    if rover_llh and len(rover_llh) >= 2:
+        cand_coords.append(("Rover", float(rover_llh[0]), float(rover_llh[1])))
+    if base_llh and len(base_llh) >= 2:
+        cand_coords.append(("Tukiasema", float(base_llh[0]), float(base_llh[1])))
+    cand_coords.append(("Pohjois-Ruotsi (SWEPOS)", 65.55, 22.15))
+
+    for label, lat, lon in cand_coords:
+        tmp_series: List[Tuple[dt.datetime, float]] = []
+        ok_any = False
+        for day in dates:
+            try:
+                payload = json.dumps({"lat": lat, "lon": lon, "date": day.strftime("%Y-%m-%d")}).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://swepos.lantmateriet.se/services/ionomonitorservice.asmx/GetIonoDataForPosition",
+                    data=payload,
+                    headers={"Content-Type": "application/json", "User-Agent": "GNSS-PPK-Studio/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    arr = json.loads(r.read().decode("utf-8")).get("d") or []
+                for item in arr:
+                    raw_t = str(item.get("GpsTime") or "")
+                    m = re.search(r"(\d+)", raw_t)
+                    if not m:
+                        continue
+                    t_utc = dt.datetime.fromtimestamp(int(m.group(1)) / 1000.0, tz=dt.timezone.utc).replace(tzinfo=None)
+                    if ov_t1 <= t_utc <= ov_t2:
+                        tmp_series.append((t_utc, float(item.get("Variability") or 0.0)))
+                if arr:
+                    ok_any = True
+            except Exception:
+                continue
+        if ok_any and tmp_series:
+            tmp_series.sort(key=lambda x: x[0])
+            series = tmp_series
+            series_source = f"SWEPOS ({label}: {lat:.2f}°, {lon:.2f}°)"
+            if emit:
+                emit(f"Ionosfääri (SWEPOS 30 s): {len(series)} pistettä ({series_source})")
+            break
+
+    # Fetch SWEPOS regional PNG (Norra Norrland) + FINPOS Finland PNG for primary day
+    primary_day = ov_t1.date()
+    today_utc = dt.datetime.now(dt.timezone.utc).date()
+    swepos_img_bytes: Optional[bytes] = None
+    swepos_img_note = f"SWEPOS Norra Norrland ({primary_day.strftime('%Y-%m-%d')} UTC)"
+    try:
+        ymd = primary_day.strftime("%Y%m%d")
+        swepos_img_bytes, _ = _http_get_bytes(
+            f"https://swepos.lantmateriet.se/services/images/iono_var_1_{ymd}.png", timeout=8
+        )
+    except Exception:
+        swepos_img_note = "SWEPOS-aluekuvaa ei voitu ladata."
+
+    finpos_img_bytes: Optional[bytes] = None
+    finpos_img_note = ""
+    doy = primary_day.timetuple().tm_yday
+    try:
+        if primary_day == today_utc:
+            finpos_img_bytes, _ = _http_get_bytes(
+                "https://finpos.nls.fi/iono/ir_ipi_ip0/PROD_seven2three_IPI.png", timeout=8
+            )
+            finpos_img_note = f"FINPOS Suomi IPI ({primary_day.strftime('%Y-%m-%d')}, live UTC)"
+        else:
+            hist_url = f"https://finpos.nls.fi/iono_hist/vanhoja_kuvia/PROD_seven2three_IPI_{doy:03d}.png"
+            data, hdrs = _http_get_bytes(hist_url, timeout=8)
+            lm = hdrs.get("last-modified", "")
+            if str(primary_day.year) in lm:
+                finpos_img_bytes = data
+                finpos_img_note = f"FINPOS Suomi IPI ({primary_day.strftime('%Y-%m-%d')}, DOY {doy:03d} UTC)"
+            else:
+                finpos_img_bytes, _ = _http_get_bytes(
+                    "https://finpos.nls.fi/iono/ir_ipi_ip0/PROD_seven2three_IPI.png", timeout=8
+                )
+                yr_m = re.search(r"\b(20\d{2})\b", lm)
+                yr_txt = yr_m.group(1) if yr_m else "vanha"
+                finpos_img_note = (
+                    f"Huom: FINPOS-arkisto DOY {doy:03d} on vuodelta {yr_txt} – "
+                    "näytetään tuorein live-kuva"
+                )
+    except Exception:
+        finpos_img_note = "FINPOS Suomi -kuvaa ei voitu ladata."
+
+    return {
+        "series": series,
+        "series_source": series_source,
+        "swepos_png": swepos_img_bytes,
+        "swepos_note": swepos_img_note,
+        "finpos_png": finpos_img_bytes,
+        "finpos_note": finpos_img_note,
+        "ov_t1_iso": ov_t1.strftime("%Y-%m-%d %H:%M:%S"),
+        "ov_t2_iso": ov_t2.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def solve_selected_spans(
+    params: Dict[str, Any],
+    spans: List[Tuple[dt.datetime, dt.datetime]],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    cb = log_cb or params.get("log_cb")
+    log_lock = threading.Lock()
+    logs: List[str] = []
+
+    def emit(msg: str) -> None:
+        stamp = dt.datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {msg}"
+        with log_lock:
+            logs.append(line)
+            if cb:
+                try:
+                    cb(line)
+                except Exception:
+                    pass
+
+    if not spans:
+        raise ValueError("Valitse vähintään yksi aikajakso lopulliseen laskentaan.")
+
+    # Merge contiguous/touching spans cleanly (< 5s gap)
+    spans_sorted = sorted(spans, key=lambda x: x[0])
+    merged: List[Tuple[dt.datetime, dt.datetime]] = [spans_sorted[0]]
+    for s_dt, e_dt in spans_sorted[1:]:
+        ps, pe = merged[-1]
+        if (s_dt - pe).total_seconds() <= 5.0:
+            merged[-1] = (ps, max(pe, e_dt))
+        else:
+            merged.append((s_dt, e_dt))
+
+    prep = _prepare_ppk_inputs(params, emit, job_prefix="selected")
+    windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str]] = []
+    for idx, (s_dt, e_dt) in enumerate(merged, 1):
+        windows.append((idx, s_dt, e_dt, f"{s_dt.strftime('%H:%M')}–{e_dt.strftime('%H:%M')}"))
+
+    dur_sum = sum((e - s).total_seconds() for s, e in merged)
+    cpu_n = max(1, os.cpu_count() or 2)
+    n_workers = max(1, min(cpu_n, 8, len(windows)))
+    solver_timeout = max(300, int(dur_sum * 0.25) + 240)
+
+    emit(f"Lasketaan lopullinen tulos {len(windows)} puhtaasta aikavälistä ({dur_sum/60.0:.1f} min)...")
+    res_wins = _run_parallel_windows(
+        prep["rnx2rtkp"],
+        prep["common_args"],
+        prep["input_files"],
+        prep["job_dir"],
+        windows,
+        solver_timeout,
+        n_workers,
+        emit,
+        tag="Puhdas",
+        stream_first=(len(windows) == 1),
+    )
+
+    xyz_rows: List[Dict[str, Any]] = []
+    res_headers: List[str] = []
+    win_items: List[Dict[str, Any]] = []
+    for _wid, _lbl, ch_hdrs, ch_rows, _el in res_wins:
+        if ch_hdrs and not res_headers:
+            res_headers = list(ch_hdrs)
+        if not ch_rows:
+            continue
+        xyz_rows.extend(ch_rows)
+        fix_r = [r for r in ch_rows if r["q"] == 1]
+        rep = fix_r[-1] if fix_r else ch_rows[-1]
+        win_items.append(rep)
+
+    if not xyz_rows or not win_items:
+        raise RuntimeError("Valituilta aikajaksoilta ei saatu yhtään kelvollista ratkaisua.")
+
+    pos_xyz = prep["job_dir"] / "solution_selected_xyz.pos"
+    pos_llh = prep["job_dir"] / "solution_selected_llh.pos"
+    pos_xyz.write_text("\n".join([*res_headers, *(r["raw"] for r in xyz_rows)]) + "\n", encoding="utf-8")
+    _write_llh_pos_from_xyz(pos_llh, xyz_rows, res_headers)
+
+    fix_items = [it for it in win_items if it["q"] == 1]
+    use_items = fix_items if fix_items else win_items
+    sol_xyz, sol_sdxyz = _weighted_xyz_from_items(use_items)
+    lat, lon, h = ecef_to_llh(*sol_xyz)
+    sdn, sde, sdu = ecef_cov_to_enu_sd(lat, lon, *sol_sdxyz)
+    fix_ep = sum(1 for r in xyz_rows if r["q"] == 1)
+    tot_ep = len(xyz_rows)
+
+    enu_hdr = None
+    rh = prep["rover_hdr"]
+    if rh.get("approx_xyz") and any(abs(v) > 1.0 for v in rh["approx_xyz"]):
+        de, dn, du = ecef_diff_to_enu(*rh["approx_xyz"], *sol_xyz)
+        enu_hdr = {"e_mm": round(de * 1000.0, 2), "n_mm": round(dn * 1000.0, 2), "u_mm": round(du * 1000.0, 2)}
+
+    return {
+        "job_dir": str(prep["job_dir"]),
+        "pos_llh_file": str(pos_llh),
+        "pos_xyz_file": str(pos_xyz),
+        "spans_count": len(windows),
+        "duration_min": round(dur_sum / 60.0, 1),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "total_epochs": tot_ep,
+        "fix_epochs": fix_ep,
+        "fix_pct": round(100.0 * fix_ep / max(tot_ep, 1), 2),
+        "solution": {
+            "lat": lat,
+            "lon": lon,
+            "height": h,
+            "x": sol_xyz[0],
+            "y": sol_xyz[1],
+            "z": sol_xyz[2],
+            "q": 1 if fix_items else use_items[-1]["q"],
+            "ns": round(sum(it["ns"] for it in use_items) / len(use_items)),
+            "sdn_m": sdn,
+            "sde_m": sde,
+            "sdu_m": sdu,
+            "ratio": round(sum(it["ratio"] for it in use_items) / len(use_items), 1),
+        },
+        "enu_diff_vs_rover_header_mm": enu_hdr,
     }
 
 
@@ -2133,33 +2407,52 @@ class FileDropZone(QFrame):
 
 
 class CycleChartWidget(QFrame):
-    """Lightweight interactive QPainter chart for cycle height and E/N/U diffs."""
+    """Lightweight interactive QPainter chart (light theme) for height, E/N/U diffs, and iono."""
 
     def __init__(self, mode: str, title: str) -> None:
         super().__init__()
         self._mode = mode
         self._title = title
         self._cycles: List[Dict[str, Any]] = []
+        self._excluded: List[bool] = []
+        self._iono_pts: List[Tuple[dt.datetime, float]] = []
+        self._ov_t1: Optional[dt.datetime] = None
+        self._ov_t2: Optional[dt.datetime] = None
         self._full_h: Optional[float] = None
         self._mean_h: Optional[float] = None
         self._hover_idx: int = -1
         self._pts_x: List[float] = []
-        self.setMinimumHeight(230)
+        self.setMinimumHeight(210 if mode == "iono" else 230)
         self.setMouseTracking(True)
-        self.setStyleSheet("background-color: #0b1222; border: 1px solid #1f2937; border-radius: 10px;")
+        self.setStyleSheet("background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px;")
 
-    def set_data(self, analysis: Optional[Dict[str, Any]]) -> None:
+    def set_data(self, analysis: Optional[Dict[str, Any]], excluded: Optional[List[bool]] = None) -> None:
         if not analysis:
             self._cycles = []
+            self._excluded = []
+            self._iono_pts = []
+            self._ov_t1 = None
+            self._ov_t2 = None
             self._full_h = None
             self._mean_h = None
         else:
             self._cycles = list(analysis.get("cycles") or [])
+            self._excluded = list(excluded) if excluded and len(excluded) == len(self._cycles) else [False] * len(self._cycles)
+            iono_b = analysis.get("iono") or {}
+            self._iono_pts = list(iono_b.get("series") or [])
+            s1, s2 = analysis.get("ov_start_iso"), analysis.get("ov_end_iso")
+            self._ov_t1 = dt.datetime.strptime(s1, "%Y-%m-%d %H:%M:%S") if s1 else None
+            self._ov_t2 = dt.datetime.strptime(s2, "%Y-%m-%d %H:%M:%S") if s2 else None
             full_s = analysis.get("full_solution") or {}
             self._full_h = float(full_s["height"]) if "height" in full_s else None
             self._mean_h = float(analysis["mean_height_m"]) if "mean_height_m" in analysis else None
         self._hover_idx = -1
         self.update()
+
+    def set_excluded(self, excluded: List[bool]) -> None:
+        if len(excluded) == len(self._cycles):
+            self._excluded = list(excluded)
+            self.update()
 
     def leaveEvent(self, event: Any) -> None:
         self._hover_idx = -1
@@ -2177,11 +2470,18 @@ class CycleChartWidget(QFrame):
                 self._hover_idx = best_i
                 self.update()
             c = self._cycles[best_i]
+            iono_str = (
+                f"Ionosfääri (SWEPOS): ka {c['iono_avg']} / max {c['iono_max']} mm\n"
+                if c.get("iono_max") is not None
+                else ""
+            )
+            excl_str = " [OHITETTU]" if (best_i < len(self._excluded) and self._excluded[best_i]) else ""
             tip = (
-                f"{c['label']}\n"
+                f"{c['label']}{excl_str}\n"
                 f"Korkeus H: {c['height']:.4f} m (σU={c['sdu_m']*1000:.1f} mm)\n"
                 f"Vs koko data: dE={c.get('de_full_mm', 0):+.2f}, "
                 f"dN={c.get('dn_full_mm', 0):+.2f}, dU={c.get('du_full_mm', 0):+.2f} mm\n"
+                f"{iono_str}"
                 f"FIX: {c['fix_pct']}% ({c['fix_epochs']}/{c['epochs']}) · Ratio ka={c['ratio_avg']} · Sat ka={c['ns_avg']}"
             )
             QToolTip.showText(event.globalPosition().toPoint(), tip, self)
@@ -2201,24 +2501,29 @@ class CycleChartWidget(QFrame):
         cw = max(40, w - ml - mr)
         ch = max(40, h - mt - mb)
 
-        # Title
-        p.setPen(QColor("#e2e8f0"))
+        p.setPen(QColor("#0f172a"))
         f_title = QFont(self.font())
         f_title.setBold(True)
         f_title.setPointSize(10)
         p.setFont(f_title)
         p.drawText(ml, 22, self._title)
 
-        if not self._cycles:
+        has_data = bool(self._iono_pts) if self._mode == "iono" else bool(self._cycles)
+        if not has_data:
             p.setPen(QColor("#64748b"))
             f_empty = QFont(self.font())
             f_empty.setBold(False)
             p.setFont(f_empty)
-            p.drawText(QRectF(ml, mt, cw, ch), Qt.AlignmentFlag.AlignCenter, "Aja syklianalyysi nähdäksesi graafin")
+            empty_txt = (
+                "SWEPOS-ionosfäärisarjaa ei ole vielä ladattu (tai yhteys puuttuu)"
+                if self._mode == "iono"
+                else "Aja syklianalyysi nähdäksesi graafin"
+            )
+            p.drawText(QRectF(ml, mt, cw, ch), Qt.AlignmentFlag.AlignCenter, empty_txt)
             return
 
         n = len(self._cycles)
-        xs = [ml + cw * (0.5 if n == 1 else i / (n - 1)) for i in range(n)]
+        xs = [ml + cw * (0.5 if n == 1 else i / max(n - 1, 1)) for i in range(n)] if n else []
         self._pts_x = xs
 
         if self._mode == "height":
@@ -2230,17 +2535,34 @@ class CycleChartWidget(QFrame):
             vmin, vmax = min(vals), max(vals)
             pad = max(0.004, (vmax - vmin) * 0.22)
             y0, y1 = vmin - pad, vmax + pad
-        else:
+        elif self._mode == "enu_diff":
             vals = [0.0]
             for c in self._cycles:
                 vals.extend([c.get("de_full_mm", 0.0), c.get("dn_full_mm", 0.0), c.get("du_full_mm", 0.0)])
             abs_m = max(10.0, max(abs(v) for v in vals) * 1.18)
             y0, y1 = -abs_m, abs_m
+        else:
+            max_v = max([v for _t, v in self._iono_pts] + [25.0])
+            y0, y1 = 0.0, min(60.0, max(25.0, max_v * 1.12))
 
         def _y_px(val: float) -> float:
             if abs(y1 - y0) < 1e-9:
                 return mt + ch * 0.5
             return mt + ch * (1.0 - (val - y0) / (y1 - y0))
+
+        # Iono severity zone bands
+        if self._mode == "iono":
+            bands = [
+                (0.0, 10.0, QColor(34, 197, 94, 42)),
+                (10.0, 15.0, QColor(234, 179, 8, 48)),
+                (15.0, 22.0, QColor(249, 115, 22, 55)),
+                (22.0, y1, QColor(239, 68, 68, 55)),
+            ]
+            for b0, b1, col in bands:
+                c0, c1 = max(y0, b0), min(y1, b1)
+                if c1 > c0:
+                    yp_top, yp_bot = _y_px(c1), _y_px(c0)
+                    p.fillRect(QRectF(ml, yp_top, cw, yp_bot - yp_top), col)
 
         # Horizontal grid & Y labels
         f_axis = QFont(self.font())
@@ -2252,44 +2574,56 @@ class CycleChartWidget(QFrame):
             frac = ti / (ticks - 1)
             yv = y0 + (y1 - y0) * frac
             yp = _y_px(yv)
-            p.setPen(QPen(QColor("#1e293b"), 1))
+            p.setPen(QPen(QColor("#e2e8f0"), 1))
             p.drawLine(QPointF(ml, yp), QPointF(ml + cw, yp))
-            p.setPen(QColor("#94a3b8"))
-            lbl = f"{yv:.4f}" if self._mode == "height" else f"{yv:+.1f}"
+            p.setPen(QColor("#475569"))
+            lbl = f"{yv:.4f}" if self._mode == "height" else f"{yv:.0f}" if self._mode == "iono" else f"{yv:+.1f}"
             p.drawText(QRectF(4, yp - 9, ml - 10, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
 
-        # Reference lines & bands
+        # Excluded cycle shading across all charts
+        if n > 0 and self._excluded:
+            half_w = (cw / max(n, 1)) * 0.48 if n > 1 else cw * 0.3
+            for i, ex in enumerate(self._excluded):
+                if ex:
+                    p.fillRect(QRectF(max(ml, xs[i] - half_w), mt, min(ml + cw, xs[i] + half_w) - max(ml, xs[i] - half_w), ch), QColor(220, 38, 38, 28))
+
+        # Reference lines & legends
         if self._mode == "height":
             if self._full_h is not None:
                 yf = _y_px(self._full_h)
-                p.setPen(QPen(QColor("#22c55e"), 1.6, Qt.PenStyle.DashLine))
+                p.setPen(QPen(QColor("#16a34a"), 1.8, Qt.PenStyle.DashLine))
                 p.drawLine(QPointF(ml, yf), QPointF(ml + cw, yf))
             if self._mean_h is not None:
                 ym = _y_px(self._mean_h)
-                p.setPen(QPen(QColor("#f59e0b"), 1.4, Qt.PenStyle.DotLine))
+                p.setPen(QPen(QColor("#d97706"), 1.5, Qt.PenStyle.DotLine))
                 p.drawLine(QPointF(ml, ym), QPointF(ml + cw, ym))
-            # Legend
-            lx = ml + cw - 300
-            p.setPen(QColor("#22c55e"))
+            lx = ml + cw - 305
+            p.setPen(QColor("#15803d"))
             p.drawText(lx, 22, f"-- Koko data ({self._full_h:.4f} m)" if self._full_h is not None else "")
-            p.setPen(QColor("#f59e0b"))
+            p.setPen(QColor("#b45309"))
             p.drawText(lx + 165, 22, f"·· Ka ({self._mean_h:.4f} m)" if self._mean_h is not None else "")
-        else:
-            # +-5 mm band + 0 mm zero line
+        elif self._mode == "enu_diff":
             y_p5, y_m5 = _y_px(5.0), _y_px(-5.0)
-            p.fillRect(QRectF(ml, y_p5, cw, y_m5 - y_p5), QColor(34, 197, 94, 20))
+            p.fillRect(QRectF(ml, y_p5, cw, y_m5 - y_p5), QColor(22, 163, 74, 24))
             yz = _y_px(0.0)
-            p.setPen(QPen(QColor("#64748b"), 1.4, Qt.PenStyle.DashLine))
+            p.setPen(QPen(QColor("#64748b"), 1.5, Qt.PenStyle.DashLine))
             p.drawLine(QPointF(ml, yz), QPointF(ml + cw, yz))
             lx = ml + cw - 255
-            p.setPen(QColor("#38bdf8"))
+            p.setPen(QColor("#0284c7"))
             p.drawText(lx, 22, "— dE (mm)")
-            p.setPen(QColor("#22c55e"))
+            p.setPen(QColor("#16a34a"))
             p.drawText(lx + 80, 22, "— dN (mm)")
-            p.setPen(QColor("#f43f5e"))
+            p.setPen(QColor("#dc2626"))
             p.drawText(lx + 160, 22, "— dU (mm)")
+        else:
+            lx = ml + cw - 240
+            p.setPen(QColor("#15803d"))
+            p.drawText(lx, 22, "Vihreä <10 · ")
+            p.setPen(QColor("#b45309"))
+            p.drawText(lx + 75, 22, "Keltainen 10–15 · ")
+            p.setPen(QColor("#b91c1c"))
+            p.drawText(lx + 178, 22, "Häiriö >15")
 
-        # Hover vertical crosshair
         if 0 <= self._hover_idx < n:
             hx = xs[self._hover_idx]
             p.setPen(QPen(QColor("#475569"), 1, Qt.PenStyle.DashLine))
@@ -2302,26 +2636,21 @@ class CycleChartWidget(QFrame):
                 path.moveTo(xs[0], _y_px(self._cycles[0]["height"]))
                 for i in range(1, n):
                     path.lineTo(xs[i], _y_px(self._cycles[i]["height"]))
-                p.setPen(QPen(QColor("#38bdf8"), 2.0))
+                p.setPen(QPen(QColor("#0284c7"), 2.2))
                 p.drawPath(path)
             for i, c in enumerate(self._cycles):
                 xp, yp = xs[i], _y_px(c["height"])
                 sd = max(0.0005, c["sdu_m"])
-                yp_hi, yp_lo = _y_px(c["height"] + sd), _y_px(c["height"] - sd)
-                p.setPen(QPen(QColor("#64748b"), 1.2))
-                p.drawLine(QPointF(xp, yp_hi), QPointF(xp, yp_lo))
-                col = QColor("#38bdf8" if c["fix_pct"] >= 99.0 else "#f59e0b" if c["fix_pct"] >= 90.0 else "#f43f5e")
-                r = 5.5 if i == self._hover_idx else 4.0
-                p.setPen(QPen(QColor("#0b1120"), 1.2))
+                p.setPen(QPen(QColor("#64748b"), 1.3))
+                p.drawLine(QPointF(xp, _y_px(c["height"] + sd)), QPointF(xp, _y_px(c["height"] - sd)))
+                is_ex = i < len(self._excluded) and self._excluded[i]
+                col = QColor("#94a3b8" if is_ex else "#0284c7" if c["fix_pct"] >= 99.0 else "#d97706" if c["fix_pct"] >= 90.0 else "#dc2626")
+                r = 5.5 if i == self._hover_idx else 4.2
+                p.setPen(QPen(QColor("#ffffff"), 1.3))
                 p.setBrush(col)
                 p.drawEllipse(QPointF(xp, yp), r, r)
-        else:
-            series = [
-                ("de_full_mm", "#38bdf8", 1.8),
-                ("dn_full_mm", "#22c55e", 1.8),
-                ("du_full_mm", "#f43f5e", 2.3),
-            ]
-            for key, color, width in series:
+        elif self._mode == "enu_diff":
+            for key, color, width in [("de_full_mm", "#0284c7", 1.9), ("dn_full_mm", "#16a34a", 1.9), ("du_full_mm", "#dc2626", 2.4)]:
                 qcol = QColor(color)
                 if n > 1:
                     path = QPainterPath()
@@ -2332,41 +2661,62 @@ class CycleChartWidget(QFrame):
                     p.drawPath(path)
                 for i, c in enumerate(self._cycles):
                     yp = _y_px(c.get(key, 0.0))
-                    r = 4.8 if i == self._hover_idx else 3.2
-                    p.setPen(QPen(QColor("#0b1120"), 1.0))
-                    p.setBrush(qcol)
+                    is_ex = i < len(self._excluded) and self._excluded[i]
+                    r = 5.0 if i == self._hover_idx else 3.4
+                    p.setPen(QPen(QColor("#ffffff"), 1.1))
+                    p.setBrush(QColor("#cbd5e1") if is_ex else qcol)
                     p.drawEllipse(QPointF(xs[i], yp), r, r)
+        else:
+            if self._ov_t1 and self._ov_t2 and self._ov_t2 > self._ov_t1:
+                tot_s = (self._ov_t2 - self._ov_t1).total_seconds()
+                path = QPainterPath()
+                first_pt = True
+                for t_pt, val in self._iono_pts:
+                    frac = max(0.0, min(1.0, (t_pt - self._ov_t1).total_seconds() / tot_s))
+                    x_pt = ml + cw * frac
+                    y_pt = _y_px(val)
+                    if first_pt:
+                        path.moveTo(x_pt, y_pt)
+                        first_pt = False
+                    else:
+                        path.lineTo(x_pt, y_pt)
+                p.setPen(QPen(QColor("#0f172a"), 2.0))
+                p.drawPath(path)
 
-        # X-axis labels (thinned cleanly)
-        p.setPen(QColor("#94a3b8"))
-        max_lbls = max(2, cw // 82)
-        step = max(1, math.ceil(n / max_lbls))
-        for i in range(0, n, step):
-            lbl = self._cycles[i]["label"].split("–")[0]
-            p.drawText(QRectF(xs[i] - 42, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, lbl)
-        if n > 1 and (n - 1) % step != 0:
-            lbl = self._cycles[-1]["label"].split("–")[0]
-            p.drawText(QRectF(xs[-1] - 42, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, lbl)
+        # X-axis labels
+        p.setPen(QColor("#475569"))
+        if n > 0:
+            max_lbls = max(2, cw // 82)
+            step = max(1, math.ceil(n / max_lbls))
+            for i in range(0, n, step):
+                lbl = self._cycles[i]["label"].split("–")[0]
+                p.drawText(QRectF(xs[i] - 42, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, lbl)
+            if n > 1 and (n - 1) % step != 0:
+                lbl = self._cycles[-1]["label"].split("–")[0]
+                p.drawText(QRectF(xs[-1] - 42, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, lbl)
+        elif self._ov_t1 and self._ov_t2:
+            p.drawText(QRectF(ml - 20, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, self._ov_t1.strftime("%H:%M"))
+            p.drawText(QRectF(ml + cw - 64, mt + ch + 6, 84, 20), Qt.AlignmentFlag.AlignCenter, self._ov_t2.strftime("%H:%M"))
 
 
 # ---------------------------------------------------------------------------
-# Modern PyQt6 Main Window
+# Modern PyQt6 Main Window (Light Theme)
 # ---------------------------------------------------------------------------
 QSS = """
 QMainWindow, QWidget {
-    background-color: #0b1120;
-    color: #e2e8f0;
+    background-color: #f1f5f9;
+    color: #0f172a;
     font-family: "Inter", "Segoe UI", "SF Pro Text", system-ui, sans-serif;
     font-size: 13px;
 }
 #Sidebar {
-    background-color: #080d1a;
-    border-right: 1px solid #1e293b;
+    background-color: #ffffff;
+    border-right: 1px solid #cbd5e1;
 }
 #AppLogo {
     font-size: 17px;
     font-weight: 700;
-    color: #f8fafc;
+    color: #0f172a;
 }
 #AppSub {
     font-size: 11px;
@@ -2377,107 +2727,108 @@ QPushButton#NavBtn {
     padding: 12px 14px;
     border-radius: 10px;
     background-color: transparent;
-    color: #94a3b8;
+    color: #334155;
     font-weight: 600;
     font-size: 13px;
     border: 1px solid transparent;
 }
 QPushButton#NavBtn:hover {
-    background-color: #131c31;
-    color: #e2e8f0;
+    background-color: #f1f5f9;
+    color: #0f172a;
 }
 QPushButton#NavBtn[active="true"] {
-    background-color: #172554;
-    color: #38bdf8;
-    border: 1px solid #1d4ed8;
+    background-color: #e0f2fe;
+    color: #0369a1;
+    border: 1px solid #7dd3fc;
 }
 QFrame#Card {
-    background-color: #111827;
-    border: 1px solid #1f2937;
+    background-color: #ffffff;
+    border: 1px solid #cbd5e1;
     border-radius: 12px;
 }
 QFrame#DropZone {
-    background-color: #0d1526;
-    border: 2px dashed #334155;
+    background-color: #f8fafc;
+    border: 2px dashed #94a3b8;
     border-radius: 12px;
 }
 QFrame#DropZone:hover, QFrame#DropZone[drag="true"] {
-    border-color: #38bdf8;
-    background-color: #111f38;
+    border-color: #0284c7;
+    background-color: #e0f2fe;
 }
 QLabel#CardTitle {
     font-size: 15px;
     font-weight: 700;
-    color: #f1f5f9;
+    color: #0f172a;
 }
 QLabel#PageTitle {
     font-size: 20px;
     font-weight: 700;
-    color: #f8fafc;
+    color: #0f172a;
 }
 QLabel#DropTitle {
     font-size: 14px;
     font-weight: 600;
-    color: #38bdf8;
+    color: #0369a1;
 }
 QLabel#Muted {
-    color: #94a3b8;
+    color: #475569;
     font-size: 12px;
 }
 QLabel#FieldLabel {
-    color: #94a3b8;
+    color: #475569;
     font-size: 11px;
     font-weight: 600;
 }
 QLabel#BadgeOk {
-    background-color: #052e16;
-    color: #4ade80;
-    border: 1px solid #166534;
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #86efac;
     border-radius: 999px;
     padding: 3px 10px;
     font-size: 11px;
     font-weight: 600;
 }
 QLabel#BadgeWarn {
-    background-color: #451a03;
-    color: #fbbf24;
-    border: 1px solid #92400e;
+    background-color: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
     border-radius: 999px;
     padding: 3px 10px;
     font-size: 11px;
     font-weight: 600;
 }
 QLabel#BadgeErr {
-    background-color: #450a0a;
-    color: #f87171;
-    border: 1px solid #991b1b;
+    background-color: #fee2e2;
+    color: #991b1b;
+    border: 1px solid #fca5a5;
     border-radius: 999px;
     padding: 3px 10px;
     font-size: 11px;
     font-weight: 600;
 }
 QLineEdit, QComboBox, QTextEdit {
-    background-color: #0b1222;
-    border: 1px solid #293548;
+    background-color: #ffffff;
+    border: 1px solid #cbd5e1;
     border-radius: 8px;
     padding: 7px 10px;
-    color: #f1f5f9;
+    color: #0f172a;
     selection-background-color: #0284c7;
+    selection-color: #ffffff;
 }
 QLineEdit:focus, QComboBox:focus, QTextEdit:focus {
-    border-color: #38bdf8;
+    border-color: #0284c7;
 }
 QPushButton {
-    background-color: #1e293b;
-    color: #e2e8f0;
-    border: 1px solid #334155;
+    background-color: #e2e8f0;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
     border-radius: 8px;
     padding: 8px 14px;
     font-weight: 600;
 }
 QPushButton:hover {
-    background-color: #273549;
-    border-color: #475569;
+    background-color: #cbd5e1;
+    border-color: #94a3b8;
 }
 QPushButton#PrimaryBtn {
     background-color: #0284c7;
@@ -2488,14 +2839,17 @@ QPushButton#PrimaryBtn:hover {
     background-color: #0369a1;
 }
 QPushButton#PrimaryBtn:disabled {
-    background-color: #1e293b;
-    color: #64748b;
-    border-color: #334155;
+    background-color: #e2e8f0;
+    color: #94a3b8;
+    border-color: #cbd5e1;
 }
 QPushButton#SuccessBtn {
     background-color: #16a34a;
     color: #ffffff;
     border: 1px solid #15803d;
+}
+QPushButton#SuccessBtn:hover {
+    background-color: #15803d;
 }
 QPushButton#DangerBtn {
     background-color: #dc2626;
@@ -2503,40 +2857,61 @@ QPushButton#DangerBtn {
     border: 1px solid #b91c1c;
 }
 QTableWidget {
-    background-color: #0b1222;
-    border: 1px solid #293548;
+    background-color: #ffffff;
+    border: 1px solid #cbd5e1;
     border-radius: 8px;
-    gridline-color: #1e293b;
-    alternate-background-color: #0f172a;
+    gridline-color: #e2e8f0;
+    alternate-background-color: #f8fafc;
+    color: #0f172a;
 }
 QTableWidget::item:selected {
     background-color: #0284c7;
     color: #ffffff;
 }
 QHeaderView::section {
-    background-color: #162033;
-    color: #94a3b8;
+    background-color: #f1f5f9;
+    color: #334155;
     border: 0px;
-    border-bottom: 1px solid #293548;
+    border-bottom: 1px solid #cbd5e1;
     padding: 7px 8px;
     font-weight: 700;
     font-size: 11px;
 }
 QFrame#KpiBox {
-    background-color: #0b1222;
-    border: 1px solid #1f2937;
+    background-color: #f8fafc;
+    border: 1px solid #cbd5e1;
     border-radius: 10px;
 }
 QProgressBar {
-    background-color: #0b1222;
-    border: 1px solid #1e293b;
+    background-color: #e2e8f0;
+    border: 1px solid #cbd5e1;
     border-radius: 6px;
     height: 8px;
     text-align: center;
 }
 QProgressBar::chunk {
-    background-color: #38bdf8;
+    background-color: #0284c7;
     border-radius: 5px;
+}
+QTabWidget::pane {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background-color: #ffffff;
+}
+QTabBar::tab {
+    background-color: #e2e8f0;
+    color: #334155;
+    padding: 6px 14px;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    margin-right: 4px;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #ffffff;
+    color: #0369a1;
+    border: 1px solid #cbd5e1;
+    border-bottom: 0px;
 }
 """
 
@@ -3050,7 +3425,7 @@ class PpkStudioWindow(QMainWindow):
         lay.setContentsMargins(24, 22, 24, 24)
         lay.setSpacing(14)
 
-        title = QLabel("4. Aikajaksoanalyysi (15 min / 30 min / 1 h) & vertailugraafit")
+        title = QLabel("4. Aikajaksoanalyysi (15 / 30 / 60 min), ionosfääri & datan rajaus")
         title.setObjectName("PageTitle")
         lay.addWidget(title)
 
@@ -3064,7 +3439,7 @@ class PpkStudioWindow(QMainWindow):
         crow.setSpacing(10)
         self.cmb_cycle_min = QComboBox()
         self.cmb_cycle_min.addItems(["15 min", "30 min", "60 min (1 h)"])
-        self.btn_run_cycles = QPushButton("▶ Aja syklianalyysi")
+        self.btn_run_cycles = QPushButton("▶ Aja syklianalyysi + hae ionosfääri")
         self.btn_run_cycles.setObjectName("PrimaryBtn")
         self.btn_run_cycles.setMinimumHeight(38)
         self.btn_run_cycles.clicked.connect(self._on_run_cycles)
@@ -3097,9 +3472,9 @@ class PpkStudioWindow(QMainWindow):
             kpi_row.addWidget(k)
         lay.addLayout(kpi_row)
 
-        # Charts
+        # 3 synchronized Charts
         card_g1, gl1 = self._make_card("Korkeusgraafi H (m) sykleittäin")
-        self.chart_height = CycleChartWidget("height", "Ellipsoidikorkeus H (m) ±1σ · vihreä katkoviiva = koko datan ratkaisu")
+        self.chart_height = CycleChartWidget("height", "Ellipsoidikorkeus H (m) ±1σ · vihreä katkoviiva = koko data (punainen varjostus = ohitettu)")
         gl1.addWidget(self.chart_height)
         lay.addWidget(card_g1)
 
@@ -3108,15 +3483,76 @@ class PpkStudioWindow(QMainWindow):
         gl2.addWidget(self.chart_enu)
         lay.addWidget(card_g2)
 
-        # Table
-        card_tbl, tl = self._make_card("Syklikohtaiset arvot (hover graafissa näyttää lisätiedot)")
-        self.tbl_cycles = QTableWidget(0, 9)
+        card_g3, gl3 = self._make_card("Ionosfäärin paikallinen aktiivisuus (SWEPOS 30 s, sama aika-akseli)")
+        self.chart_iono = CycleChartWidget("iono", "Ionosfäärivariaatio (SWEPOS Variability)")
+        gl3.addWidget(self.chart_iono)
+        lay.addWidget(card_g3)
+
+        # Official Finland (FINPOS) & Sweden (SWEPOS) images card
+        card_img, iml = self._make_card("Viralliset ionosfäärigraafit: Suomi (FINPOS) & Ruotsi (SWEPOS)")
+        self.iono_tabs = QTabWidget()
+
+        tab_swe = QWidget()
+        tsl = QVBoxLayout(tab_swe)
+        self.lbl_swepos_note = QLabel("Ladataan syklianalyysin yhteydessä (SWEPOS Norra Norrland).")
+        self.lbl_swepos_note.setObjectName("Muted")
+        self.lbl_swepos_img = QLabel("-")
+        self.lbl_swepos_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tsl.addWidget(self.lbl_swepos_note)
+        tsl.addWidget(self.lbl_swepos_img)
+
+        tab_fin = QWidget()
+        tfl = QVBoxLayout(tab_fin)
+        self.lbl_finpos_note = QLabel("Ladataan syklianalyysin yhteydessä (Maanmittauslaitos FINPOS IPI).")
+        self.lbl_finpos_note.setObjectName("Muted")
+        self.lbl_finpos_img = QLabel("-")
+        self.lbl_finpos_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tfl.addWidget(self.lbl_finpos_note)
+        tfl.addWidget(self.lbl_finpos_img)
+
+        self.iono_tabs.addTab(tab_swe, "Ruotsi · SWEPOS (Norra Norrland)")
+        self.iono_tabs.addTab(tab_fin, "Suomi · FINPOS (Pohjoinen / Keski / Etelä)")
+        iml.addWidget(self.iono_tabs)
+        lay.addWidget(card_img)
+
+        # Cycle checklist + clean selection solve
+        card_tbl, tl = self._make_card("Syklikohtaiset arvot & datan rajaus lopulliseen laskentaan")
+        sel_bar = QHBoxLayout()
+        sel_bar.setSpacing(8)
+        self.btn_sel_all = QPushButton("Valitse kaikki")
+        self.btn_sel_all.clicked.connect(self._on_cycles_select_all)
+        self.btn_drop_bad = QPushButton("Hylkää häiriöjaksot")
+        self.btn_drop_bad.clicked.connect(self._on_cycles_drop_noisy)
+        self.ed_sel_start = QLineEdit()
+        self.ed_sel_start.setPlaceholderText("YYYY-MM-DD HH:MM:SS")
+        self.ed_sel_end = QLineEdit()
+        self.ed_sel_end.setPlaceholderText("YYYY-MM-DD HH:MM:SS")
+        self.btn_solve_selected = QPushButton("▶ Laske lopullinen tulos valituista")
+        self.btn_solve_selected.setObjectName("SuccessBtn")
+        self.btn_solve_selected.setMinimumHeight(34)
+        self.btn_solve_selected.setEnabled(False)
+        self.btn_solve_selected.clicked.connect(self._on_solve_selected_cycles)
+        sel_bar.addWidget(self.btn_sel_all)
+        sel_bar.addWidget(self.btn_drop_bad)
+        sel_bar.addLayout(self._field("Alku (GPST)", self.ed_sel_start))
+        sel_bar.addLayout(self._field("Loppu (GPST)", self.ed_sel_end))
+        sel_bar.addWidget(self.btn_solve_selected)
+        tl.addLayout(sel_bar)
+
+        self.lbl_sel_result = QLabel("Voit poistaa rastin häiriösyklistä tai rajata alku/loppuajan ja laskea lopullisen koordinaatin uudelleen.")
+        self.lbl_sel_result.setObjectName("Muted")
+        self.lbl_sel_result.setWordWrap(True)
+        tl.addWidget(self.lbl_sel_result)
+
+        self.tbl_cycles = QTableWidget(0, 11)
         self.tbl_cycles.setHorizontalHeaderLabels(
-            ["Jakso (GPST)", "Epookit", "FIX-%", "Sat (ka)", "Ratio (ka)", "Korkeus H (m)", "dE (mm)", "dN (mm)", "dU (mm)"]
+            ["Käytä", "Jakso (GPST)", "Epookit", "FIX-%", "Sat (ka)", "Ratio (ka)", "Iono (ka/max)", "Korkeus H (m)", "dE (mm)", "dN (mm)", "dU (mm)"]
         )
         self.tbl_cycles.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_cycles.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.tbl_cycles.setAlternatingRowColors(True)
-        self.tbl_cycles.setMinimumHeight(185)
+        self.tbl_cycles.setMinimumHeight(210)
+        self.tbl_cycles.itemChanged.connect(self._on_cycle_table_item_changed)
         tl.addWidget(self.tbl_cycles)
         lay.addWidget(card_tbl, 1)
 
@@ -3136,7 +3572,7 @@ class PpkStudioWindow(QMainWindow):
         lt = QLabel(title)
         lt.setObjectName("FieldLabel")
         lv = QLabel(initial)
-        lv.setStyleSheet("font-size: 15px; font-weight: 700; color: #f8fafc;")
+        lv.setStyleSheet("font-size: 15px; font-weight: 700; color: #0f172a;")
         v.addWidget(lt)
         v.addWidget(lv)
         return box, lv
@@ -3607,7 +4043,7 @@ class PpkStudioWindow(QMainWindow):
             if b_first:
                 parts.append(f"Tukiasema: {b_first} – {b_last or '?'}")
             self.lbl_overlap.setText("  |  ".join(parts) if parts else "Valitse rover- ja tukiasematiedosto.")
-            self.lbl_overlap.setStyleSheet("color: #94a3b8;")
+            self.lbl_overlap.setStyleSheet("color: #475569;")
             return
         try:
             rf = dt.datetime.strptime(r_first, "%Y-%m-%d %H:%M:%S")
@@ -3618,10 +4054,10 @@ class PpkStudioWindow(QMainWindow):
             msg = f"Rover: {r_first} – {r_last or '?'}   |   Tukiasema: {b_first} – {b_last or '?'}"
             if overlap:
                 self.lbl_overlap.setText(f"✓ Ajat osuvat päällekkäin!   {msg}")
-                self.lbl_overlap.setStyleSheet("color: #4ade80; font-weight: 600;")
+                self.lbl_overlap.setStyleSheet("color: #15803d; font-weight: 600;")
             else:
                 self.lbl_overlap.setText(f"⚠ Ajat eivät osu päällekkäin!   {msg}")
-                self.lbl_overlap.setStyleSheet("color: #fbbf24; font-weight: 600;")
+                self.lbl_overlap.setStyleSheet("color: #b45309; font-weight: 600;")
         except Exception:
             pass
 
@@ -3802,28 +4238,49 @@ class PpkStudioWindow(QMainWindow):
                 f"{st['total_cycles']} × {res['cycle_minutes']} min jaksoa · Koko datan korkeus {st['full_height_m']:.4f} m"
             )
 
+            self.ed_sel_start.setText(res.get("ov_start_iso", ""))
+            self.ed_sel_end.setText(res.get("ov_end_iso", ""))
+
+            iono_b = res.get("iono") or {}
+            src_txt = iono_b.get("series_source") or "ei yhteyttä"
+            self.chart_iono._title = f"Ionosfäärivariaatio (30 s · {src_txt})"
             self.chart_height.set_data(res)
             self.chart_enu.set_data(res)
+            self.chart_iono.set_data(res)
+
+            self._set_iono_pixmap(self.lbl_swepos_img, self.lbl_swepos_note, iono_b.get("swepos_png"), iono_b.get("swepos_note", ""))
+            self._set_iono_pixmap(self.lbl_finpos_img, self.lbl_finpos_note, iono_b.get("finpos_png"), iono_b.get("finpos_note", ""))
 
             cycles = res["cycles"]
+            self.tbl_cycles.blockSignals(True)
             self.tbl_cycles.setRowCount(len(cycles))
             for r_i, c in enumerate(cycles):
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                chk_item.setCheckState(Qt.CheckState.Checked)
+                self.tbl_cycles.setItem(r_i, 0, chk_item)
+
+                iono_cell = f"{c['iono_avg']} / {c['iono_max']}" if c.get("iono_max") is not None else "-"
                 vals = [
                     c["label"],
                     f"{c['fix_epochs']}/{c['epochs']}",
                     f"{c['fix_pct']:.2f}%",
                     f"{c['ns_avg']:.1f}",
                     f"{c['ratio_avg']:.1f}",
+                    iono_cell,
                     f"{c['height']:.4f}",
                     f"{c['de_full_mm']:+.2f}",
                     f"{c['dn_full_mm']:+.2f}",
                     f"{c['du_full_mm']:+.2f}",
                 ]
-                for col_i, txt in enumerate(vals):
+                for idx_v, txt in enumerate(vals, start=1):
                     item = QTableWidgetItem(txt)
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter if col_i > 0 else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                    self.tbl_cycles.setItem(r_i, col_i, item)
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter if idx_v > 1 else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    self.tbl_cycles.setItem(r_i, idx_v, item)
+            self.tbl_cycles.blockSignals(False)
             self.btn_export_cycles.setEnabled(True)
+            self.btn_solve_selected.setEnabled(True)
 
         def err(msg: str) -> None:
             self.btn_run_cycles.setEnabled(True)
@@ -3833,6 +4290,126 @@ class PpkStudioWindow(QMainWindow):
 
         self._run_bg(
             lambda log_fn: run_cycle_analysis(params, log_cb=log_fn),
+            ok,
+            err,
+            on_log=self.lbl_cycle_log.setText,
+        )
+
+    def _set_iono_pixmap(self, lbl_img: QLabel, lbl_note: QLabel, raw_bytes: Optional[bytes], note: str) -> None:
+        lbl_note.setText(note)
+        if not raw_bytes:
+            lbl_img.setText("Kuvaa ei saatavilla")
+            return
+        pm = QPixmap()
+        if pm.loadFromData(raw_bytes):
+            scaled = pm.scaledToWidth(min(760, pm.width()), Qt.TransformationMode.SmoothTransformation)
+            lbl_img.setPixmap(scaled)
+        else:
+            lbl_img.setText("Kuvan dekoodaus epäonnistui")
+
+    def _sync_excluded_to_charts(self) -> List[bool]:
+        excl: List[bool] = []
+        for r_i in range(self.tbl_cycles.rowCount()):
+            it = self.tbl_cycles.item(r_i, 0)
+            excl.append(it is None or it.checkState() != Qt.CheckState.Checked)
+        self.chart_height.set_excluded(excl)
+        self.chart_enu.set_excluded(excl)
+        self.chart_iono.set_excluded(excl)
+        return excl
+
+    def _on_cycle_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0:
+            self._sync_excluded_to_charts()
+
+    def _on_cycles_select_all(self) -> None:
+        self.tbl_cycles.blockSignals(True)
+        for r_i in range(self.tbl_cycles.rowCount()):
+            it = self.tbl_cycles.item(r_i, 0)
+            if it:
+                it.setCheckState(Qt.CheckState.Checked)
+        self.tbl_cycles.blockSignals(False)
+        self._sync_excluded_to_charts()
+
+    def _on_cycles_drop_noisy(self) -> None:
+        if not self._last_cycle_result:
+            return
+        cycles = self._last_cycle_result.get("cycles") or []
+        self.tbl_cycles.blockSignals(True)
+        dropped = 0
+        for r_i, c in enumerate(cycles):
+            it = self.tbl_cycles.item(r_i, 0)
+            if not it:
+                continue
+            noisy = (
+                c["fix_pct"] < 98.0
+                or abs(c.get("du_full_mm", 0.0)) > 10.0
+                or (c.get("iono_max") is not None and float(c["iono_max"]) >= 15.0)
+            )
+            it.setCheckState(Qt.CheckState.Unchecked if noisy else Qt.CheckState.Checked)
+            if noisy:
+                dropped += 1
+        self.tbl_cycles.blockSignals(False)
+        self._sync_excluded_to_charts()
+        self.lbl_sel_result.setText(
+            f"Suodatus: merkitty {dropped}/{len(cycles)} häiriöjaksoa ohitettavaksi (FIX<98% tai |dU|>10 mm tai SWEPOS iono ≥ 15). Paina vihreää nappia laskeaksesi."
+        )
+
+    def _on_solve_selected_cycles(self) -> None:
+        if not self._last_cycle_result:
+            return
+        cycles = self._last_cycle_result.get("cycles") or []
+        try:
+            lim_s = dt.datetime.strptime(self.ed_sel_start.text().strip(), "%Y-%m-%d %H:%M:%S")
+            lim_e = dt.datetime.strptime(self.ed_sel_end.text().strip(), "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            QMessageBox.warning(self, APP_TITLE, "Tarkista alku- ja loppuajan muoto: YYYY-MM-DD HH:MM:SS")
+            return
+
+        spans: List[Tuple[dt.datetime, dt.datetime]] = []
+        for r_i, c in enumerate(cycles):
+            it = self.tbl_cycles.item(r_i, 0)
+            if it and it.checkState() == Qt.CheckState.Checked:
+                cs = max(lim_s, dt.datetime.strptime(c["start_iso"], "%Y-%m-%d %H:%M:%S"))
+                ce = min(lim_e, dt.datetime.strptime(c["end_iso"], "%Y-%m-%d %H:%M:%S"))
+                if ce > cs:
+                    spans.append((cs, ce))
+
+        if not spans:
+            QMessageBox.warning(self, APP_TITLE, "Valitse vähintään yksi jakso ja kelvollinen aikaväli.")
+            return
+
+        params = self._collect_ppk_params()
+        params["reuse_converted"] = self._last_cycle_result.get("prepared_cache")
+        self.btn_solve_selected.setEnabled(False)
+        self.pbar_cycles.setVisible(True)
+        self.lbl_sel_result.setText("Lasketaan lopullista PPK-tulosta valituista puhtaista jaksoista...")
+
+        def ok(res: Dict[str, Any]) -> None:
+            self.btn_solve_selected.setEnabled(True)
+            self.pbar_cycles.setVisible(False)
+            self.last_job_dir = res["job_dir"]
+            s = res["solution"]
+            full_s = self._last_cycle_result["full_solution"] if self._last_cycle_result else s
+            de, dn, du = ecef_diff_to_enu(full_s["x"], full_s["y"], full_s["z"], s["x"], s["y"], s["z"])
+            self.lbl_sel_result.setText(
+                f"✓ Valitun datan tulos ({res['duration_min']} min, FIX {res['fix_pct']}%):  "
+                f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f} m  |  "
+                f"XYZ: {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f}  |  "
+                f"Ero koko dataan: E={de*1000:+.2f}, N={dn*1000:+.2f}, U={du*1000:+.2f} mm"
+            )
+            self.ed_copy_xyz.setText(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
+            self.ed_copy_llh.setText(f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f}")
+            self.kpi_fix[1].setText(f"{res['fix_pct']}% ({res['fix_epochs']}/{res['total_epochs']})")
+            self.kpi_std[1].setText(f"{s['sdn_m']*1000:.1f} / {s['sde_m']*1000:.1f} / {s['sdu_m']*1000:.1f} mm")
+
+        def err(msg: str) -> None:
+            self.btn_solve_selected.setEnabled(True)
+            self.pbar_cycles.setVisible(False)
+            self.lbl_sel_result.setText(f"VIRHE: {msg.splitlines()[0]}")
+            QMessageBox.warning(self, APP_TITLE, msg)
+
+        self._run_bg(
+            lambda log_fn: solve_selected_spans(params, spans, log_cb=log_fn),
             ok,
             err,
             on_log=self.lbl_cycle_log.setText,
@@ -3851,10 +4428,14 @@ class PpkStudioWindow(QMainWindow):
             return
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["Jakso", "Epookit", "FIX", "FIX_pct", "Sat_ka", "Ratio_ka", "Lat", "Lon", "Height_m", "dE_full_mm", "dN_full_mm", "dU_full_mm"])
-            for c in self._last_cycle_result["cycles"]:
+            w.writerow(["Valittu", "Jakso", "Epookit", "FIX", "FIX_pct", "Sat_ka", "Ratio_ka", "Iono_ka", "Iono_max", "Lat", "Lon", "Height_m", "dE_full_mm", "dN_full_mm", "dU_full_mm"])
+            for r_i, c in enumerate(self._last_cycle_result["cycles"]):
+                it = self.tbl_cycles.item(r_i, 0)
+                sel = 1 if (it and it.checkState() == Qt.CheckState.Checked) else 0
                 w.writerow([
-                    c["label"], c["epochs"], c["fix_epochs"], c["fix_pct"], c["ns_avg"], c["ratio_avg"],
+                    sel, c["label"], c["epochs"], c["fix_epochs"], c["fix_pct"], c["ns_avg"], c["ratio_avg"],
+                    c.get("iono_avg") if c.get("iono_avg") is not None else "",
+                    c.get("iono_max") if c.get("iono_max") is not None else "",
                     f"{c['lat']:.9f}", f"{c['lon']:.9f}", f"{c['height']:.4f}",
                     c["de_full_mm"], c["dn_full_mm"], c["du_full_mm"],
                 ])
