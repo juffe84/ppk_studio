@@ -2407,7 +2407,10 @@ class FileDropZone(QFrame):
 
 
 class CycleChartWidget(QFrame):
-    """Lightweight interactive QPainter chart (light theme) for height, E/N/U diffs, and iono."""
+    """Interactive light-theme QPainter chart; click or drag to exclude/restore cycles."""
+
+    cycleToggled = pyqtSignal(int)
+    cyclesExclusionRequested = pyqtSignal(list, bool)
 
     def __init__(self, mode: str, title: str) -> None:
         super().__init__()
@@ -2420,10 +2423,15 @@ class CycleChartWidget(QFrame):
         self._ov_t2: Optional[dt.datetime] = None
         self._full_h: Optional[float] = None
         self._mean_h: Optional[float] = None
+        self._clean_mean_h: Optional[float] = None
         self._hover_idx: int = -1
         self._pts_x: List[float] = []
+        self._drag_btn: Any = None
+        self._drag_x0: float = 0.0
+        self._drag_x1: float = 0.0
         self.setMinimumHeight(210 if mode == "iono" else 230)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.setStyleSheet("background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px;")
 
     def set_data(self, analysis: Optional[Dict[str, Any]], excluded: Optional[List[bool]] = None) -> None:
@@ -2435,6 +2443,7 @@ class CycleChartWidget(QFrame):
             self._ov_t2 = None
             self._full_h = None
             self._mean_h = None
+            self._clean_mean_h = None
         else:
             self._cycles = list(analysis.get("cycles") or [])
             self._excluded = list(excluded) if excluded and len(excluded) == len(self._cycles) else [False] * len(self._cycles)
@@ -2446,12 +2455,15 @@ class CycleChartWidget(QFrame):
             full_s = analysis.get("full_solution") or {}
             self._full_h = float(full_s["height"]) if "height" in full_s else None
             self._mean_h = float(analysis["mean_height_m"]) if "mean_height_m" in analysis else None
+            self._clean_mean_h = self._mean_h
         self._hover_idx = -1
+        self._drag_btn = None
         self.update()
 
-    def set_excluded(self, excluded: List[bool]) -> None:
+    def set_excluded(self, excluded: List[bool], clean_mean_h: Optional[float] = None) -> None:
         if len(excluded) == len(self._cycles):
             self._excluded = list(excluded)
+            self._clean_mean_h = clean_mean_h
             self.update()
 
     def leaveEvent(self, event: Any) -> None:
@@ -2459,13 +2471,71 @@ class CycleChartWidget(QFrame):
         self.update()
         super().leaveEvent(event)
 
+    def _cycle_x_positions(self) -> List[float]:
+        w = self.width()
+        ml, mr = 74, 22
+        cw = max(40, w - ml - mr)
+        n = len(self._cycles)
+        if not n:
+            return []
+        if self._mode == "iono" and self._ov_t1 and self._ov_t2 and self._ov_t2 > self._ov_t1:
+            tot_s = (self._ov_t2 - self._ov_t1).total_seconds()
+            pos: List[float] = []
+            for c in self._cycles:
+                s_dt = dt.datetime.strptime(c["start_iso"], "%Y-%m-%d %H:%M:%S")
+                e_dt = dt.datetime.strptime(c["end_iso"], "%Y-%m-%d %H:%M:%S")
+                mid = s_dt + (e_dt - s_dt) * 0.5
+                frac = max(0.0, min(1.0, (mid - self._ov_t1).total_seconds() / tot_s))
+                pos.append(ml + cw * frac)
+            return pos
+        return [ml + cw * (0.5 if n == 1 else i / max(n - 1, 1)) for i in range(n)]
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._cycles and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            self._drag_btn = event.button()
+            self._drag_x0 = event.position().x()
+            self._drag_x1 = self._drag_x0
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._drag_btn is not None and event.button() == self._drag_btn and self._cycles:
+            x0, x1 = min(self._drag_x0, self._drag_x1), max(self._drag_x0, self._drag_x1)
+            btn = self._drag_btn
+            self._drag_btn = None
+            cxs = self._cycle_x_positions()
+            if cxs:
+                if abs(x1 - x0) >= 10.0:
+                    hits = [i for i, cx in enumerate(cxs) if x0 <= cx <= x1]
+                    if not hits:
+                        best_i = min(range(len(cxs)), key=lambda i: abs(cxs[i] - 0.5 * (x0 + x1)))
+                        hits = [best_i]
+                    self.cyclesExclusionRequested.emit(hits, btn == Qt.MouseButton.LeftButton)
+                else:
+                    best_i = min(range(len(cxs)), key=lambda i: abs(cxs[i] - event.position().x()))
+                    if abs(cxs[best_i] - event.position().x()) <= 48.0:
+                        if btn == Qt.MouseButton.RightButton:
+                            self.cyclesExclusionRequested.emit([best_i], False)
+                        else:
+                            self.cycleToggled.emit(best_i)
+            self.update()
+        else:
+            self._drag_btn = None
+        super().mouseReleaseEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if not self._cycles or not self._pts_x:
+        if self._drag_btn is not None:
+            self._drag_x1 = event.position().x()
+            self.update()
+            super().mouseMoveEvent(event)
+            return
+        cxs = self._cycle_x_positions()
+        if not self._cycles or not cxs:
             super().mouseMoveEvent(event)
             return
         mx = event.position().x()
-        best_i = min(range(len(self._pts_x)), key=lambda i: abs(self._pts_x[i] - mx))
-        if abs(self._pts_x[best_i] - mx) <= 36.0:
+        best_i = min(range(len(cxs)), key=lambda i: abs(cxs[i] - mx))
+        if abs(cxs[best_i] - mx) <= 36.0:
             if self._hover_idx != best_i:
                 self._hover_idx = best_i
                 self.update()
@@ -2475,7 +2545,7 @@ class CycleChartWidget(QFrame):
                 if c.get("iono_max") is not None
                 else ""
             )
-            excl_str = " [OHITETTU]" if (best_i < len(self._excluded) and self._excluded[best_i]) else ""
+            excl_str = " [OHITETTU · klikkaa palauttaaksesi]" if (best_i < len(self._excluded) and self._excluded[best_i]) else " [klikkaa tai maalaa poistaaksesi]"
             tip = (
                 f"{c['label']}{excl_str}\n"
                 f"Korkeus H: {c['height']:.4f} m (σU={c['sdu_m']*1000:.1f} mm)\n"
@@ -2523,7 +2593,7 @@ class CycleChartWidget(QFrame):
             return
 
         n = len(self._cycles)
-        xs = [ml + cw * (0.5 if n == 1 else i / max(n - 1, 1)) for i in range(n)] if n else []
+        xs = self._cycle_x_positions()
         self._pts_x = xs
 
         if self._mode == "height":
@@ -2585,7 +2655,15 @@ class CycleChartWidget(QFrame):
             half_w = (cw / max(n, 1)) * 0.48 if n > 1 else cw * 0.3
             for i, ex in enumerate(self._excluded):
                 if ex:
-                    p.fillRect(QRectF(max(ml, xs[i] - half_w), mt, min(ml + cw, xs[i] + half_w) - max(ml, xs[i] - half_w), ch), QColor(220, 38, 38, 28))
+                    p.fillRect(QRectF(max(ml, xs[i] - half_w), mt, min(ml + cw, xs[i] + half_w) - max(ml, xs[i] - half_w), ch), QColor(220, 38, 38, 32))
+
+        # Active drag-selection preview band
+        if self._drag_btn is not None and abs(self._drag_x1 - self._drag_x0) >= 6.0:
+            dx0 = max(float(ml), min(self._drag_x0, self._drag_x1))
+            dx1 = min(float(ml + cw), max(self._drag_x0, self._drag_x1))
+            if dx1 > dx0:
+                bcol = QColor(220, 38, 38, 52) if self._drag_btn == Qt.MouseButton.LeftButton else QColor(22, 163, 74, 52)
+                p.fillRect(QRectF(dx0, mt, dx1 - dx0, ch), bcol)
 
         # Reference lines & legends
         if self._mode == "height":
@@ -2593,15 +2671,17 @@ class CycleChartWidget(QFrame):
                 yf = _y_px(self._full_h)
                 p.setPen(QPen(QColor("#16a34a"), 1.8, Qt.PenStyle.DashLine))
                 p.drawLine(QPointF(ml, yf), QPointF(ml + cw, yf))
-            if self._mean_h is not None:
-                ym = _y_px(self._mean_h)
-                p.setPen(QPen(QColor("#d97706"), 1.5, Qt.PenStyle.DotLine))
+            ref_ka = self._clean_mean_h if (any(self._excluded) and self._clean_mean_h is not None) else self._mean_h
+            if ref_ka is not None:
+                ym = _y_px(ref_ka)
+                p.setPen(QPen(QColor("#d97706"), 1.6, Qt.PenStyle.DotLine))
                 p.drawLine(QPointF(ml, ym), QPointF(ml + cw, ym))
-            lx = ml + cw - 305
+            lx = ml + cw - 335
             p.setPen(QColor("#15803d"))
             p.drawText(lx, 22, f"-- Koko data ({self._full_h:.4f} m)" if self._full_h is not None else "")
             p.setPen(QColor("#b45309"))
-            p.drawText(lx + 165, 22, f"·· Ka ({self._mean_h:.4f} m)" if self._mean_h is not None else "")
+            ka_lbl = f"·· Puhtaat ({ref_ka:.4f} m)" if any(self._excluded) else f"·· Ka ({ref_ka:.4f} m)"
+            p.drawText(lx + 170, 22, ka_lbl if ref_ka is not None else "")
         elif self._mode == "enu_diff":
             y_p5, y_m5 = _y_px(5.0), _y_px(-5.0)
             p.fillRect(QRectF(ml, y_p5, cw, y_m5 - y_p5), QColor(22, 163, 74, 24))
@@ -3472,9 +3552,13 @@ class PpkStudioWindow(QMainWindow):
             kpi_row.addWidget(k)
         lay.addLayout(kpi_row)
 
-        # 3 synchronized Charts
+        # 3 synchronized interactive Charts
+        hint_lbl = QLabel("Vinkki: klikkaa pistettä tai maalaa hiirellä alue poistaaksesi huonot jaksot (oikea hiiren nappi = palauta).")
+        hint_lbl.setObjectName("Muted")
+        lay.addWidget(hint_lbl)
+
         card_g1, gl1 = self._make_card("Korkeusgraafi H (m) sykleittäin")
-        self.chart_height = CycleChartWidget("height", "Ellipsoidikorkeus H (m) ±1σ · vihreä katkoviiva = koko data (punainen varjostus = ohitettu)")
+        self.chart_height = CycleChartWidget("height", "Ellipsoidikorkeus H (m) ±1σ · vihreä katkoviiva = koko data (klikkaa/maalaa = ohita)")
         gl1.addWidget(self.chart_height)
         lay.addWidget(card_g1)
 
@@ -3487,6 +3571,10 @@ class PpkStudioWindow(QMainWindow):
         self.chart_iono = CycleChartWidget("iono", "Ionosfäärivariaatio (SWEPOS Variability)")
         gl3.addWidget(self.chart_iono)
         lay.addWidget(card_g3)
+
+        for ch_w in (self.chart_height, self.chart_enu, self.chart_iono):
+            ch_w.cycleToggled.connect(self._on_chart_cycle_toggled)
+            ch_w.cyclesExclusionRequested.connect(self._on_chart_cycles_exclusion)
 
         # Official Finland (FINPOS) & Sweden (SWEPOS) images card
         card_img, iml = self._make_card("Viralliset ionosfäärigraafit: Suomi (FINPOS) & Ruotsi (SWEPOS)")
@@ -3539,10 +3627,34 @@ class PpkStudioWindow(QMainWindow):
         sel_bar.addWidget(self.btn_solve_selected)
         tl.addLayout(sel_bar)
 
-        self.lbl_sel_result = QLabel("Voit poistaa rastin häiriösyklistä tai rajata alku/loppuajan ja laskea lopullisen koordinaatin uudelleen.")
+        self.lbl_sel_result = QLabel("Voit poistaa rastin häiriösyklistä (myös suoraan graafeista) tai rajata alku/loppuajan ja laskea lopullisen koordinaatin.")
         self.lbl_sel_result.setObjectName("Muted")
         self.lbl_sel_result.setWordWrap(True)
         tl.addWidget(self.lbl_sel_result)
+
+        cyc_copy_grid = QGridLayout()
+        cyc_copy_grid.setSpacing(8)
+        self.ed_cyc_copy_llh = QLineEdit()
+        self.ed_cyc_copy_llh.setReadOnly(True)
+        self.ed_cyc_copy_llh.setFont(QFont("Monospace", 11))
+        self.btn_cyc_copy_llh = QPushButton("Kopioi GPS Dec")
+        self.btn_cyc_copy_llh.clicked.connect(
+            lambda: self._copy_with_feedback(self.ed_cyc_copy_llh.text(), self.btn_cyc_copy_llh, "Kopioi GPS Dec")
+        )
+        self.ed_cyc_copy_xyz = QLineEdit()
+        self.ed_cyc_copy_xyz.setReadOnly(True)
+        self.ed_cyc_copy_xyz.setFont(QFont("Monospace", 11))
+        self.btn_cyc_copy_xyz = QPushButton("Kopioi XYZ")
+        self.btn_cyc_copy_xyz.clicked.connect(
+            lambda: self._copy_with_feedback(self.ed_cyc_copy_xyz.text(), self.btn_cyc_copy_xyz, "Kopioi XYZ")
+        )
+        cyc_copy_grid.addWidget(QLabel("GPS Dec (Lat, Lon, H):"), 0, 0)
+        cyc_copy_grid.addWidget(self.ed_cyc_copy_llh, 0, 1)
+        cyc_copy_grid.addWidget(self.btn_cyc_copy_llh, 0, 2)
+        cyc_copy_grid.addWidget(QLabel("ECEF XYZ (m):"), 1, 0)
+        cyc_copy_grid.addWidget(self.ed_cyc_copy_xyz, 1, 1)
+        cyc_copy_grid.addWidget(self.btn_cyc_copy_xyz, 1, 2)
+        tl.addLayout(cyc_copy_grid)
 
         self.tbl_cycles = QTableWidget(0, 11)
         self.tbl_cycles.setHorizontalHeaderLabels(
@@ -4139,6 +4251,8 @@ class PpkStudioWindow(QMainWindow):
             dms_str = f"{_to_dms(s['lat'], 'N', 'S')}, {_to_dms(s['lon'], 'E', 'W')}, {s['height']:.4f} m"
             ddm_str = f"{_to_ddm(s['lat'], 'N', 'S')}, {_to_ddm(s['lon'], 'E', 'W')}, {s['height']:.4f} m"
 
+            self.ed_cyc_copy_xyz.setText(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
+            self.ed_cyc_copy_llh.setText(f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f}")
             self.ed_copy_xyz.setText(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
             self.ed_copy_llh.setText(f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f}")
             self.ed_copy_dms.setText(dms_str)
@@ -4281,6 +4395,7 @@ class PpkStudioWindow(QMainWindow):
             self.tbl_cycles.blockSignals(False)
             self.btn_export_cycles.setEnabled(True)
             self.btn_solve_selected.setEnabled(True)
+            self._sync_excluded_to_charts()
 
         def err(msg: str) -> None:
             self.btn_run_cycles.setEnabled(True)
@@ -4312,10 +4427,55 @@ class PpkStudioWindow(QMainWindow):
         for r_i in range(self.tbl_cycles.rowCount()):
             it = self.tbl_cycles.item(r_i, 0)
             excl.append(it is None or it.checkState() != Qt.CheckState.Checked)
-        self.chart_height.set_excluded(excl)
-        self.chart_enu.set_excluded(excl)
-        self.chart_iono.set_excluded(excl)
+
+        clean_mean_h: Optional[float] = None
+        if self._last_cycle_result:
+            cycles = self._last_cycle_result.get("cycles") or []
+            kept = [c for i, c in enumerate(cycles) if i < len(excl) and not excl[i]]
+            fix_kept = [c for c in kept if c["q"] == 1]
+            use_kept = fix_kept if fix_kept else kept
+            if use_kept:
+                wxyz, _ = _weighted_xyz_from_items(use_kept)
+                wlat, wlon, clean_mean_h = ecef_to_llh(*wxyz)
+                self.ed_cyc_copy_llh.setText(f"{wlat:.9f}, {wlon:.9f}, {clean_mean_h:.4f}")
+                self.ed_cyc_copy_xyz.setText(f"{wxyz[0]:.4f} {wxyz[1]:.4f} {wxyz[2]:.4f}")
+                full_s = self._last_cycle_result.get("full_solution") or {}
+                if "x" in full_s:
+                    de, dn, du = ecef_diff_to_enu(full_s["x"], full_s["y"], full_s["z"], *wxyz)
+                    self.lbl_sel_result.setText(
+                        f"Valittuna {len(kept)}/{len(cycles)} sykliä · Painotettu tulos: {wlat:.9f}, {wlon:.9f}, {clean_mean_h:.4f} m "
+                        f"(ero koko dataan E={de*1000:+.2f}, N={dn*1000:+.2f}, U={du*1000:+.2f} mm) — "
+                        "paina vihreää nappia laskeaksesi virallisen RTKLIB-tuloksen."
+                    )
+            else:
+                self.ed_cyc_copy_llh.clear()
+                self.ed_cyc_copy_xyz.clear()
+                self.lbl_sel_result.setText("Ei valittuja syklejä — klikkaa oikeaa hiirenpainiketta tai 'Valitse kaikki'.")
+
+        self.chart_height.set_excluded(excl, clean_mean_h=clean_mean_h)
+        self.chart_enu.set_excluded(excl, clean_mean_h=clean_mean_h)
+        self.chart_iono.set_excluded(excl, clean_mean_h=clean_mean_h)
         return excl
+
+    def _on_chart_cycle_toggled(self, idx: int) -> None:
+        if 0 <= idx < self.tbl_cycles.rowCount():
+            it = self.tbl_cycles.item(idx, 0)
+            if it:
+                self.tbl_cycles.blockSignals(True)
+                it.setCheckState(Qt.CheckState.Unchecked if it.checkState() == Qt.CheckState.Checked else Qt.CheckState.Checked)
+                self.tbl_cycles.blockSignals(False)
+                self._sync_excluded_to_charts()
+
+    def _on_chart_cycles_exclusion(self, indices: List[int], exclude: bool) -> None:
+        state = Qt.CheckState.Unchecked if exclude else Qt.CheckState.Checked
+        self.tbl_cycles.blockSignals(True)
+        for idx in indices:
+            if 0 <= idx < self.tbl_cycles.rowCount():
+                it = self.tbl_cycles.item(idx, 0)
+                if it:
+                    it.setCheckState(state)
+        self.tbl_cycles.blockSignals(False)
+        self._sync_excluded_to_charts()
 
     def _on_cycle_table_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
@@ -4397,6 +4557,8 @@ class PpkStudioWindow(QMainWindow):
                 f"XYZ: {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f}  |  "
                 f"Ero koko dataan: E={de*1000:+.2f}, N={dn*1000:+.2f}, U={du*1000:+.2f} mm"
             )
+            self.ed_cyc_copy_xyz.setText(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
+            self.ed_cyc_copy_llh.setText(f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f}")
             self.ed_copy_xyz.setText(f"{s['x']:.4f} {s['y']:.4f} {s['z']:.4f}")
             self.ed_copy_llh.setText(f"{s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f}")
             self.kpi_fix[1].setText(f"{res['fix_pct']}% ({res['fix_epochs']}/{res['total_epochs']})")
