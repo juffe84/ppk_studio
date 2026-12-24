@@ -30,7 +30,7 @@ jobs:
             runner: ubuntu-22.04
             zip_name: ppk_studio-linux-x64.zip
           - os_label: macos-arm64
-            runner: macos-14
+            runner: macos-15
             zip_name: ppk_studio-macos-arm64.zip
           - os_label: macos-x64
             runner: macos-15-intel
