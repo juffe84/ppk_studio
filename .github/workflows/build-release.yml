@@ -7,6 +7,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      use_latest_demo5:
+        description: "Test applying patches onto latest upstream demo5 HEAD instead of pinned c89aadd8"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -15,15 +21,16 @@ jobs:
   build:
     name: Build (${{ matrix.os_label }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
           - os_label: linux-x64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             zip_name: ppk_studio-linux-x64.zip
           - os_label: macos-arm64
-            runner: macos-latest
+            runner: macos-14
             zip_name: ppk_studio-macos-arm64.zip
           - os_label: macos-x64
             runner: macos-15-intel
@@ -44,10 +51,37 @@ jobs:
       - name: Install PyInstaller and PyQt6
         run: python -m pip install pyinstaller PyQt6
 
-      - name: Clone rtklibexplorer/RTKLIB
+      - name: Clone rtklibexplorer/RTKLIB & apply PPK Studio patches
         shell: bash
         run: |
-          git clone --depth 1 https://github.com/rtklibexplorer/RTKLIB.git rtklib_src
+          PATCH_DIR="$PWD/rtklib_demo5_pr"
+          BASE_SHA="c89aadd88d17846874dc56cc76a4755e8790c127"
+          if [ "${{ inputs.use_latest_demo5 }}" = "true" ]; then
+            git clone --depth 1 https://github.com/rtklibexplorer/RTKLIB.git rtklib_src
+            if git -C rtklib_src apply --check "$PATCH_DIR/01_mw_iflc_ar.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/02_vmf3_v3gr_tropo.patch"; then
+              git -C rtklib_src apply "$PATCH_DIR/01_mw_iflc_ar.patch"
+              git -C rtklib_src apply "$PATCH_DIR/02_vmf3_v3gr_tropo.patch"
+            else
+              echo "Patches conflicted with latest upstream HEAD; falling back to pinned $BASE_SHA..."
+              rm -rf rtklib_src
+            fi
+          fi
+          if [ ! -d rtklib_src ]; then
+            git clone https://github.com/rtklibexplorer/RTKLIB.git rtklib_src
+            if git -C rtklib_src checkout "$BASE_SHA" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/01_mw_iflc_ar.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/02_vmf3_v3gr_tropo.patch"; then
+              git -C rtklib_src apply "$PATCH_DIR/01_mw_iflc_ar.patch"
+              git -C rtklib_src apply "$PATCH_DIR/02_vmf3_v3gr_tropo.patch"
+            else
+              echo "Using exact vendored patched_src backup files..."
+              cp "$PATCH_DIR"/patched_src/* rtklib_src/src/
+            fi
+          fi
+          grep -q "file-vmffile" rtklib_src/src/options.c
+          grep -q "vmf_eval" rtklib_src/src/rtkpos.c
+          grep -q "IONOOPT_IFLC" rtklib_src/src/rtkpos.c
 
       - name: Build RTKLIB binaries (Linux)
         if: runner.os == 'Linux'
@@ -125,14 +159,17 @@ jobs:
 
   release:
     needs: build
-    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
-    runs-on: ubuntu-latest
+    if: always()
+    runs-on: ubuntu-22.04
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: release_assets
           merge-multiple: true
+
+      - name: Verify at least one artifact downloaded
+        run: ls -lh release_assets/*.zip
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
