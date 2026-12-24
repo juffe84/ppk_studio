@@ -1,0 +1,225 @@
+diff --git a/src/rtkpos.c b/src/rtkpos.c
+index d164f7ed..f564281c 100644
+--- a/src/rtkpos.c
++++ b/src/rtkpos.c
+@@ -825,8 +825,9 @@ static void detslp_dop(rtk_t *rtk, const obsd_t *obs, const int *ix, int ns,
+ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                    const int *iu, const int *ir, int ns, const nav_t *nav)
+ {
+-    double cp,pr,cp1,cp2,pr1,pr2,*bias,offset,freqi,freq1,freq2,C1,C2;
+-    int i,j,k,slip,rejc,reset,nf=NF(&rtk->opt),f2;
++    double cp,pr,cp1,cp2,pr1,pr2,*bias,*mw_ep,offset,freqi,freq1,freq2,C1,C2,d1,d2;
++    int i,j,k,m,slip,rejc,reset,nf=NF(&rtk->opt),f2,n_mw;
++    int *mw_ok;
+ 
+     trace(3,"udbias  : tt=%.3f ns=%d\n",tt,ns);
+ 
+@@ -866,9 +867,15 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+ 
+             if (rtk->opt.modear==ARMODE_INST&&rtk->x[IB(i,k,&rtk->opt)]!=0.0) {
+                 initx(rtk,0.0,0.0,IB(i,k,&rtk->opt));
++                if (rtk->opt.ionoopt==IONOOPT_IFLC) {
++                    rtk->ambc[i-1].n[0]=0; rtk->ambc[i-1].LC[0]=0.0; rtk->ambc[i-1].LCv[0]=0.0;
++                }
+             }
+             else if (reset&&rtk->x[IB(i,k,&rtk->opt)]!=0.0) {
+                 initx(rtk,0.0,0.0,IB(i,k,&rtk->opt));
++                if (rtk->opt.ionoopt==IONOOPT_IFLC) {
++                    rtk->ambc[i-1].n[0]=0; rtk->ambc[i-1].LC[0]=0.0; rtk->ambc[i-1].LCv[0]=0.0;
++                }
+                 trace(3,"udbias : obs outage counter overflow (sat=%3d L%d n=%d)\n",
+                       i,k+1,rtk->ssat[i-1].outc[k]);
+                 rtk->ssat[i-1].outc[k]=0;
+@@ -892,10 +899,16 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+             rtk->x[j]=0.0;
+             rtk->ssat[sat[i]-1].rejc[k]=0;
+             rtk->ssat[sat[i]-1].lock[k]=-rtk->opt.minlock;
++            if (rtk->opt.ionoopt==IONOOPT_IFLC) {
++                rtk->ambc[sat[i]-1].n[0]=0; rtk->ambc[sat[i]-1].LC[0]=0.0; rtk->ambc[sat[i]-1].LCv[0]=0.0;
++            }
+             /* retain icbiases for GLONASS sats */
+             if (rtk->ssat[sat[i]-1].sys!=SYS_GLO) rtk->ssat[sat[i]-1].icbias[k]=0;
+         }
+         bias=zeros(ns,1);
++        mw_ep=zeros(ns,1);
++        mw_ok=imat(ns,1);
++        for (i=0;i<ns;i++) mw_ok[i]=0;
+ 
+         /* estimate approximate phase-bias by delta phase - delta code */
+         for (i=j=0,offset=0.0;i<ns;i++) {
+@@ -917,18 +930,61 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                 pr2=sdobs(obs,iu[i],ir[i],NFREQ+f2);
+                 freq1=sat2freq(sat[i],obs[iu[i]].code[0],nav);
+                 freq2=sat2freq(sat[i],obs[iu[i]].code[f2],nav);
+-                if (cp1==0.0||cp2==0.0||pr1==0.0||pr2==0.0||freq1<=0.0||freq2<=0.0) continue;
++                if (cp1==0.0||cp2==0.0||pr1==0.0||pr2==0.0||freq1<=0.0||freq2<=0.0||fabs(freq1-freq2)<1.0) continue;
+ 
+                 C1= SQR(freq1)/(SQR(freq1)-SQR(freq2));
+                 C2=-SQR(freq2)/(SQR(freq1)-SQR(freq2));
+                 /* estimate bias in meters */
+                 bias[i]=(C1*cp1*CLIGHT/freq1+C2*cp2*CLIGHT/freq2)-(C1*pr1+C2*pr2);
++
++                /* single-differenced Melbourne-Wubbena bias in Wide-lane cycles */
++                mw_ep[i]=(cp1-cp2)-((freq1-freq2)/CLIGHT)*((freq1*pr1+freq2*pr2)/(freq1+freq2));
++                mw_ok[i]=1;
++                rtk->ambc[sat[i]-1].LC[1]=freq1;
++                rtk->ambc[sat[i]-1].LC[2]=freq2;
+             }
+             if (rtk->x[IB(sat[i],k,&rtk->opt)]!=0.0) {
+                 offset+=bias[i]-rtk->x[IB(sat[i],k,&rtk->opt)];
+                 j++;
+             }
+         }
++        /* update smoothed Melbourne-Wubbena wide-lane bias per constellation */
++        if (rtk->opt.ionoopt==IONOOPT_IFLC) {
++            static const int syss[6]={SYS_GPS,SYS_GLO,SYS_GAL,SYS_CMP,SYS_QZS,SYS_IRN};
++            for (m=0;m<6;m++) {
++                double mw_off=0.0;
++                int mw_j=0;
++                for (i=0;i<ns;i++) {
++                    if (!mw_ok[i]||rtk->ssat[sat[i]-1].sys!=syss[m]) continue;
++                    if (rtk->ambc[sat[i]-1].n[0]>0) {
++                        mw_off+=mw_ep[i]-rtk->ambc[sat[i]-1].LC[0];
++                        mw_j++;
++                    }
++                }
++                if (mw_j>0&&fabs(mw_off/mw_j)>2.0) {
++                    double sh=mw_off/mw_j;
++                    for (i=1;i<=MAXSAT;i++) {
++                        if (rtk->ssat[i-1].sys==syss[m]&&rtk->ambc[i-1].n[0]>0) {
++                            rtk->ambc[i-1].LC[0]+=sh;
++                        }
++                    }
++                }
++            }
++            for (i=0;i<ns;i++) {
++                if (!mw_ok[i]) continue;
++                int sidx=sat[i]-1;
++                if (rtk->ambc[sidx].n[0]>0&&fabs(mw_ep[i]-rtk->ambc[sidx].LC[0])>4.0) {
++                    rtk->ambc[sidx].n[0]=0;
++                    rtk->ambc[sidx].LC[0]=0.0;
++                    rtk->ambc[sidx].LCv[0]=0.0;
++                }
++                n_mw=++rtk->ambc[sidx].n[0];
++                d1=mw_ep[i]-rtk->ambc[sidx].LC[0];
++                rtk->ambc[sidx].LC[0]+=d1/n_mw;
++                d2=mw_ep[i]-rtk->ambc[sidx].LC[0];
++                rtk->ambc[sidx].LCv[0]+=d1*d2;
++            }
++        }
+         /* correct phase-bias offset to ensure phase-code coherency */
+         if (j>0) {
+             for (i=1;i<=MAXSAT;i++) {
+@@ -945,6 +1001,8 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+             }
+         }
+         free(bias);
++        free(mw_ep);
++        free(mw_ok);
+     }
+ }
+ /* Temporal update of states --------------------------------------------------*/
+@@ -1569,6 +1731,7 @@ static int ddidx(rtk_t *rtk, int *ix, int gps, int glo, int sbs)
+ 
+         /* skip if ambiguity resolution turned off for this sys */
+         nofix=(m==0&&gps==0)||(m==1&&glo==0)||(m==3&&rtk->opt.bdsmodear==0);
++        if (rtk->opt.ionoopt==IONOOPT_IFLC && m==1) nofix=1; /* skip FDMA GLO for IFLC WL/NL AR */
+ 
+         /* step through freqs */
+         for (f=0,k=na;f<nf;f++,k+=MAXSAT) {
+@@ -1581,8 +1744,14 @@ static int ddidx(rtk_t *rtk, int *ix, int gps, int glo, int sbs)
+                     continue;
+                 }
+                 /* set sat to use for fixing ambiguity if meets criteria */
++                int wl_ok=1;
++                if (rtk->opt.ionoopt==IONOOPT_IFLC) {
++                    int f2=seliflc(rtk->opt.nf,rtk->ssat[i-k].sys);
++                    wl_ok=(rtk->ambc[i-k].n[0]>=3&&rtk->ambc[i-k].LC[1]>0.0&&rtk->ambc[i-k].LC[2]>0.0&&
++                           !(rtk->ssat[i-k].slip[f2]&LLI_HALFC));
++                }
+                 if (rtk->ssat[i-k].lock[f]>=0&&!(rtk->ssat[i-k].slip[f]&LLI_HALFC)&&
+-                    rtk->ssat[i-k].azel[1]>=rtk->opt.elmaskar&&!nofix) {
++                    rtk->ssat[i-k].azel[1]>=rtk->opt.elmaskar&&!nofix&&wl_ok) {
+                     rtk->ssat[i-k].fix[f]=2; /* fix */
+                     break;/* break out of loop if find good sat */
+                 }
+@@ -1597,9 +1766,19 @@ static int ddidx(rtk_t *rtk, int *ix, int gps, int glo, int sbs)
+                     continue;
+                 }
+                 if (sbs==0 && satsys(j-k+1,NULL)==SYS_SBS) continue;
++                int wl_pair_ok=1;
++                if (rtk->opt.ionoopt==IONOOPT_IFLC) {
++                    int f2=seliflc(rtk->opt.nf,rtk->ssat[j-k].sys);
++                    double mw_dd=rtk->ambc[i-k].LC[0]-rtk->ambc[j-k].LC[0];
++                    wl_pair_ok=(rtk->ambc[j-k].n[0]>=3&&
++                                fabs(rtk->ambc[i-k].LC[1]-rtk->ambc[j-k].LC[1])<1.0&&
++                                fabs(rtk->ambc[i-k].LC[2]-rtk->ambc[j-k].LC[2])<1.0&&
++                                !(rtk->ssat[j-k].slip[f2]&LLI_HALFC)&&
++                                fabs(mw_dd-ROUND(mw_dd))<=0.28);
++                }
+                 if (rtk->ssat[j-k].lock[f]>=0&&!(rtk->ssat[j-k].slip[f]&LLI_HALFC)&&
+                     rtk->ssat[j-k].vsat[f]&&
+-                    rtk->ssat[j-k].azel[1]>=rtk->opt.elmaskar&&!nofix) {
++                    rtk->ssat[j-k].azel[1]>=rtk->opt.elmaskar&&!nofix&&wl_pair_ok) {
+                     /* set D coeffs to subtract sat j from sat i */
+                     ix[nb*2  ]=i; /* state index of ref bias */
+                     ix[nb*2+1]=j; /* state index of target bias */
+@@ -1798,6 +1977,10 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+     /* nx=# of float states, na=# of fixed states, nb=# of double-diff phase biases */
+     y=mat(nb,1); DP=mat(nb,nx-na); b=mat(nb,2); db=mat(nb,1); Qb=mat(nb,nb);
+     Qab=mat(na,nb); QQ=mat(na,nb);
++    double *lam_nl=NULL,*alpha_wl=NULL,*n_wl=NULL;
++    if (opt->ionoopt==IONOOPT_IFLC) {
++        lam_nl=mat(nb,1); alpha_wl=mat(nb,1); n_wl=mat(nb,1);
++    }
+ 
+     /* phase-bias covariance (Qb) and real-parameters to bias covariance (Qab) */
+     /* y=D*xc, Qb=D*Qc*D', Qab=Qac*D' */
+@@ -1813,6 +1996,25 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+     for (j=0;j<nb;j++) for (i=0;i<na;i++) {
+         Qab[i+j*na]=rtk->P[i+ix[j*2]*nx]-rtk->P[i+ix[j*2+1]*nx];
+     }
++    if (opt->ionoopt==IONOOPT_IFLC) {
++        /* Melbourne-Wubbena Wide-lane (L5) + Narrow-lane (L3) transformation */
++        for (i=0;i<nb;i++) {
++            int sref=ix[i*2]-na;
++            int sj=ix[i*2+1]-na;
++            double f1=rtk->ambc[sref].LC[1];
++            double f2=rtk->ambc[sref].LC[2];
++            lam_nl[i]=CLIGHT/(f1+f2);
++            alpha_wl[i]=CLIGHT*f2/(SQR(f1)-SQR(f2));
++            n_wl[i]=ROUND(rtk->ambc[sref].LC[0]-rtk->ambc[sj].LC[0]);
++            y[i]=(y[i]-alpha_wl[i]*n_wl[i])/lam_nl[i];
++        }
++        for (j=0;j<nb;j++) for (i=0;i<nb;i++) {
++            Qb[i+j*nb]/=(lam_nl[i]*lam_nl[j]);
++        }
++        for (j=0;j<nb;j++) for (i=0;i<na;i++) {
++            Qab[i+j*na]/=lam_nl[j];
++        }
++    }
+ 
+ #ifdef TRACE
+     double QQb[MAXSAT];
+@@ -1860,7 +2062,12 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+             /* y = differences between float and fixed dd phase-biases
+                bias = fixed dd phase-biases   */
+             for (i=0;i<nb;i++) {
+-                bias[i]=b[i];
++                if (opt->ionoopt==IONOOPT_IFLC) {
++                    bias[i]=lam_nl[i]*b[i]+alpha_wl[i]*n_wl[i];
++                }
++                else {
++                    bias[i]=b[i];
++                }
+                 y[i]-=b[i];
+             }
+             /* adjust non phase-bias states and covariances using fixed solution values */
+@@ -1895,6 +2102,7 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+     }
+     free(ix);
+     free(y); free(DP); free(b); free(db); free(Qb); free(Qab); free(QQ);
++    if (lam_nl) { free(lam_nl); free(alpha_wl); free(n_wl); }
+ 
+     return nb; /* number of ambiguities */
+ }

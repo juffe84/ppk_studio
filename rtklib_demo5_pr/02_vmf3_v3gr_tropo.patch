@@ -1,0 +1,246 @@
+diff --git a/src/options.c b/src/options.c
+index 29d6642f..b352183f 100644
+--- a/src/options.c
++++ b/src/options.c
+@@ -195,6 +195,7 @@ EXPORT opt_t sysopts[]={
+     {"file-dcbfile",    2,  (void *)&filopt_.dcb,        ""     },
+     {"file-eopfile",    2,  (void *)&filopt_.eop,        ""     },
+     {"file-blqfile",    2,  (void *)&filopt_.blq,        ""     },
++    {"file-vmffile",    2,  (void *)&filopt_.vmf,        ""     },
+     {"file-tempdir",    2,  (void *)&filopt_.tempdir,    ""     },
+     {"file-geexefile",  2,  (void *)&filopt_.geexe,      ""     },
+     {"file-solstatfile",2,  (void *)&filopt_.solstat,    ""     },
+@@ -530,6 +531,7 @@ extern void resetsysopts(void)
+     filopt_.geoid  [0]='\0';
+     filopt_.dcb    [0]='\0';
+     filopt_.blq    [0]='\0';
++    filopt_.vmf    [0]='\0';
+     filopt_.solstat[0]='\0';
+     filopt_.trace  [0]='\0';
+     elmask_=15.0;
+diff --git a/src/postpos.c b/src/postpos.c
+index c1202ed9..a873af11 100644
+--- a/src/postpos.c
++++ b/src/postpos.c
+@@ -993,6 +993,43 @@ static void readotl(prcopt_t *popt, const char *file, const sta_t *sta)
+         readblq(file,sta[i].name,popt->odisp[i]);
+     }
+ }
++/* read VMF3/V3GR station troposphere table -----------------------------------*/
++static void readvmf(prcopt_t *popt, const char *file)
++{
++    FILE *fp;
++    char buff[512];
++    int sta=-1,idx;
++    double mjd,zhd,zwd,ah,aw,gnh,geh,gnw,gew;
++
++    popt->nvmf[0]=popt->nvmf[1]=0;
++    if (!file||!*file||!(fp=fopen(file,"r"))) {
++        trace(2,"vmf file open error: file=%s\n",file?file:"");
++        return;
++    }
++    while (fgets(buff,sizeof(buff),fp)) {
++        if (buff[0]=='#'||buff[0]=='%'||buff[0]=='\n'||buff[0]=='\r') continue;
++        if (sscanf(buff,"STA %d",&idx)==1) {
++            sta=(idx==0||idx==1)?idx:-1;
++            continue;
++        }
++        if (sta>=0&&popt->nvmf[sta]<16&&
++            sscanf(buff,"%lf %lf %lf %lf %lf %lf %lf %lf %lf",
++                   &mjd,&zhd,&zwd,&ah,&aw,&gnh,&geh,&gnw,&gew)==9) {
++            int n=popt->nvmf[sta]++;
++            popt->vmf[sta][n].mjd=mjd;
++            popt->vmf[sta][n].zhd=zhd;
++            popt->vmf[sta][n].zwd=zwd;
++            popt->vmf[sta][n].ah=ah;
++            popt->vmf[sta][n].aw=aw;
++            popt->vmf[sta][n].gnh=gnh;
++            popt->vmf[sta][n].geh=geh;
++            popt->vmf[sta][n].gnw=gnw;
++            popt->vmf[sta][n].gew=gew;
++        }
++    }
++    fclose(fp);
++    trace(3,"readvmf: file=%s n0=%d n1=%d\n",file,popt->nvmf[0],popt->nvmf[1]);
++}
+ /* write header to output file -----------------------------------------------*/
+ static int outhead(const char *outfile, const char **infile, int n,
+                    const prcopt_t *popt, const solopt_t *sopt)
+@@ -1115,6 +1152,10 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+     if (popt_.mode>PMODE_SINGLE&&*fopt->blq) {
+         readotl(&popt_,fopt->blq,stas);
+     }
++    /* read VMF3/V3GR weather grid station table */
++    if (popt_.mode>PMODE_SINGLE&&*fopt->vmf) {
++        readvmf(&popt_,fopt->vmf);
++    }
+     /* rover/reference fixed position */
+     if (popt_.mode==PMODE_FIXED) {
+         if (!antpos(&popt_,1,&obss,&navs,stas,fopt->stapos)) {
+diff --git a/src/rtklib.h b/src/rtklib.h
+index aff1734d..cbd9ae04 100644
+--- a/src/rtklib.h
++++ b/src/rtklib.h
+@@ -1105,6 +1105,15 @@ typedef struct {        /* processing options type */
+     double odisp[2][2][11][3]; // Ocean tide loading parameters {rov,base}{amp,phase}
+     int  freqopt;       /* disable L2-AR */
+     char pppopt[256];   /* ppp option */
++    int  nvmf[2];       /* number of VMF3/V3GR epochs {rov,base} */
++    struct {
++        double mjd;     /* modified julian date (UTC) */
++        double zhd;     /* zenith hydrostatic delay at station height (m) */
++        double zwd;     /* zenith wet delay at station height (m) */
++        double ah, aw;  /* hydrostatic & wet mapping coefficients a */
++        double gnh, geh; /* hydrostatic N/E gradients (mm) */
++        double gnw, gew; /* wet N/E gradients (mm) */
++    } vmf[2][16];       /* VMF3/V3GR station troposphere table {rov,base} */
+ } prcopt_t;
+ 
+ typedef struct {        /* solution options type */
+@@ -1138,6 +1147,7 @@ typedef struct {        /* file options type */
+     char dcb    [MAXSTRPATH]; /* dcb data file */
+     char eop    [MAXSTRPATH]; /* eop data file */
+     char blq    [MAXSTRPATH]; /* ocean tide loading blq file */
++    char vmf    [MAXSTRPATH]; /* VMF3/V3GR station troposphere file */
+     char tempdir[MAXSTRPATH]; /* ftp/http temporary directory */
+     char geexe  [MAXSTRPATH]; /* google earth exec file */
+     char solstat[MAXSTRPATH]; /* solution statistics file */
+diff --git a/src/rtkpos.c b/src/rtkpos.c
+index b411b999..f564281c 100644
+--- a/src/rtkpos.c
++++ b/src/rtkpos.c
+@@ -1098,6 +1098,88 @@ static void zdres_sat(int base, double r, const obsd_t *obs, const nav_t *nav,
+         O   y[(0:1)+i*2] = zero diff residuals {phase,code} (m)
+         O   e    = line of sight unit vectors to sats
+         O   azel = [az, el] to sats                                           */
++/* evaluate VMF3/V3GR tropospheric delay, mapping functions, and gradients -----*/
++static int vmf_eval(const prcopt_t *opt, int sta, gtime_t time,
++                    const double *pos, const double *azel,
++                    double *zhd_o, double *zwd_o, double *mfh_o,
++                    double *mfw_o, double *grad_o)
++{
++    const double ep2000[6]={2000,1,1,12,0,0};
++    double mjd,doy,phh,c11h,c10h,bh=0.0029,c0h=0.062,ch,bw=0.00146,cw=0.04391;
++    double sine,beta,gamma,topcon,mfh,mfw,ht_corr_coef,ht_corr;
++    double zhd,zwd,ah,aw,gnh,geh,gnw,gew,el,az,se,te,mgh,mgw;
++    int n,i,i0,i1;
++
++    if (!opt||(sta!=0&&sta!=1)||opt->nvmf[sta]<=0) return 0;
++    n=opt->nvmf[sta];
++    mjd=51544.5+timediff(gpst2utc(time),epoch2time(ep2000))/86400.0;
++
++    if (mjd<=opt->vmf[sta][0].mjd||n==1) {
++        i0=i1=0;
++    }
++    else if (mjd>=opt->vmf[sta][n-1].mjd) {
++        i0=i1=n-1;
++    }
++    else {
++        i0=0; i1=n-1;
++        for (i=0;i<n-1;i++) {
++            if (mjd>=opt->vmf[sta][i].mjd&&mjd<=opt->vmf[sta][i+1].mjd) {
++                i0=i; i1=i+1; break;
++            }
++        }
++    }
++    if (i0==i1||fabs(opt->vmf[sta][i1].mjd-opt->vmf[sta][i0].mjd)<1e-9) {
++        zhd=opt->vmf[sta][i0].zhd; zwd=opt->vmf[sta][i0].zwd;
++        ah =opt->vmf[sta][i0].ah;  aw =opt->vmf[sta][i0].aw;
++        gnh=opt->vmf[sta][i0].gnh; geh=opt->vmf[sta][i0].geh;
++        gnw=opt->vmf[sta][i0].gnw; gew=opt->vmf[sta][i0].gew;
++    }
++    else {
++        double w=(mjd-opt->vmf[sta][i0].mjd)/(opt->vmf[sta][i1].mjd-opt->vmf[sta][i0].mjd);
++        zhd=(1.0-w)*opt->vmf[sta][i0].zhd+w*opt->vmf[sta][i1].zhd;
++        zwd=(1.0-w)*opt->vmf[sta][i0].zwd+w*opt->vmf[sta][i1].zwd;
++        ah =(1.0-w)*opt->vmf[sta][i0].ah +w*opt->vmf[sta][i1].ah;
++        aw =(1.0-w)*opt->vmf[sta][i0].aw +w*opt->vmf[sta][i1].aw;
++        gnh=(1.0-w)*opt->vmf[sta][i0].gnh+w*opt->vmf[sta][i1].gnh;
++        geh=(1.0-w)*opt->vmf[sta][i0].geh+w*opt->vmf[sta][i1].geh;
++        gnw=(1.0-w)*opt->vmf[sta][i0].gnw+w*opt->vmf[sta][i1].gnw;
++        gew=(1.0-w)*opt->vmf[sta][i0].gew+w*opt->vmf[sta][i1].gew;
++    }
++
++    az=azel[0]; el=azel[1];
++    sine=sin(el>0.01?el:0.01);
++    doy=mjd-44239.0+1.0-28.0;
++    if (pos[0]<0.0) { phh=PI; c11h=0.007; c10h=0.002; }
++    else            { phh=0.0; c11h=0.005; c10h=0.001; }
++    ch=c0h+((cos(doy/365.25*2.0*PI+phh)+1.0)*c11h/2.0+c10h)*(1.0-cos(pos[0]));
++    beta=bh/(sine+ch);
++    gamma=ah/(sine+beta);
++    topcon=1.0+ah/(1.0+bh/(1.0+ch));
++    mfh=topcon/(sine+gamma);
++
++    ht_corr_coef=1.0/sine-(1.0+2.53e-5/(1.0+5.49e-3/(1.0+1.14e-3)))/
++                          (sine+2.53e-5/(sine+5.49e-3/(sine+1.14e-3)));
++    ht_corr=ht_corr_coef*(pos[2]/1000.0);
++    mfh+=ht_corr;
++
++    beta=bw/(sine+cw);
++    gamma=aw/(sine+beta);
++    topcon=1.0+aw/(1.0+bw/(1.0+cw));
++    mfw=topcon/(sine+gamma);
++
++    *zhd_o=zhd; *zwd_o=zwd; *mfh_o=mfh; *mfw_o=mfw;
++    if (el>0.01) {
++        se=sin(el); te=tan(el);
++        mgh=1.0/(se*te+0.0031);
++        mgw=1.0/(se*te+0.0007);
++        *grad_o=(mgh*(gnh*cos(az)+geh*sin(az))+mgw*(gnw*cos(az)+gew*sin(az)))*1e-3;
++    }
++    else {
++        *grad_o=0.0;
++    }
++    return 1;
++}
++/* zero-differenced phase/code residuals -------------------------------------*/
+ static int zdres(int base, const obsd_t *obs, int n, const double *rs,
+                  const double *dts, const double *var, const int *svh,
+                  const nav_t *nav, const double *rr, const prcopt_t *opt,
+@@ -1138,10 +1220,24 @@ static int zdres(int base, const obsd_t *obs, int n, const double *rs,
+         /* adjust range for satellite clock-bias */
+         r+=-CLIGHT*dts[i*2];
+ 
+-        /* adjust range for troposphere delay model (hydrostatic) */
+-        zhd=tropmodel(obs[0].time,pos,zazel,0.0);
+-        mapfh=tropmapf(obs[i].time,pos,azel+i*2,NULL);
+-        r+=mapfh*zhd;
++        /* adjust range for troposphere delay model */
++        {
++            double vzhd,vzwd,vmfh,vmfw,vgrad;
++            if (vmf_eval(opt,base,obs[0].time,pos,azel+i*2,&vzhd,&vzwd,&vmfh,&vmfw,&vgrad)) {
++                zhd=vzhd; mapfh=vmfh;
++                if (opt->tropopt>=TROPOPT_EST) {
++                    r+=vmfh*vzhd+vgrad;
++                }
++                else {
++                    r+=vmfh*vzhd+vmfw*vzwd+vgrad;
++                }
++            }
++            else {
++                zhd=tropmodel(obs[0].time,pos,zazel,0.0);
++                mapfh=tropmapf(obs[i].time,pos,azel+i*2,NULL);
++                r+=mapfh*zhd;
++            }
++        }
+ 
+         /* calc receiver antenna phase center correction */
+         antmodel(opt->pcvr+base,opt->antdel[base],azel+i*2,opt->posopt[1],
+@@ -1242,7 +1338,15 @@ static double prectrop(gtime_t time, const double *pos, int r,
+     int i=IT(r,opt);
+ 
+     /* wet mapping function */
+-    tropmapf(time,pos,azel,&m_w);
++    {
++        double vzhd,vzwd,vmfh,vmfw,vgrad;
++        if (vmf_eval(opt,r,time,pos,azel,&vzhd,&vzwd,&vmfh,&vmfw,&vgrad)) {
++            m_w=vmfw;
++        }
++        else {
++            tropmapf(time,pos,azel,&m_w);
++        }
++    }
+ 
+     if (opt->tropopt>=TROPOPT_ESTG&&azel[1]>0.0) {
+ 
