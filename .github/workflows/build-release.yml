@@ -81,7 +81,9 @@ jobs:
           fi
           grep -q "file-vmffile" rtklib_src/src/options.c
           grep -q "vmf_eval" rtklib_src/src/rtkpos.c
+          grep -q "vmf3_bc" rtklib_src/src/rtkpos.c
           grep -q "IONOOPT_IFLC" rtklib_src/src/rtkpos.c
+          test -f rtklib_src/src/vmf3_coeffs.h
 
       - name: Build RTKLIB binaries (Linux)
         if: runner.os == 'Linux'

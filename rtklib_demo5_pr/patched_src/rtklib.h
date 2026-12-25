@@ -1041,6 +1041,14 @@ typedef struct {        /* SNR mask type */
     double mask[MAXFREQ][9]; /* mask (dBHz) at 5,10,...85 deg */
 } snrmask_t;
 
+/* Station-height VMF3/V3GR sample. Tables are read-only during positioning.
+ * postpos() owns tables loaded from file-vmffile; rtkinit()/rtkfree() borrow them.
+ * Direct API callers own their arrays and must keep them alive until rtkfree(). */
+typedef struct {
+    double mjd,zhd,zwd,ah,aw; /* UTC MJD, delays (m), dimensionless a coefficients */
+    double gnh,geh,gnw,gew;  /* hydrostatic/wet north/east gradients (mm) */
+} vmf_t;
+
 typedef struct {        /* processing options type */
     int mode;           /* positioning mode (PMODE_???) */
     int soltype;        /* solution type (0:forward,1:backward,2:combined) */
@@ -1105,15 +1113,8 @@ typedef struct {        /* processing options type */
     double odisp[2][2][11][3]; // Ocean tide loading parameters {rov,base}{amp,phase}
     int  freqopt;       /* disable L2-AR */
     char pppopt[256];   /* ppp option */
-    int  nvmf[2];       /* number of VMF3/V3GR epochs {rov,base} */
-    struct {
-        double mjd;     /* modified julian date (UTC) */
-        double zhd;     /* zenith hydrostatic delay at station height (m) */
-        double zwd;     /* zenith wet delay at station height (m) */
-        double ah, aw;  /* hydrostatic & wet mapping coefficients a */
-        double gnh, geh; /* hydrostatic N/E gradients (mm) */
-        double gnw, gew; /* wet N/E gradients (mm) */
-    } vmf[2][16];       /* VMF3/V3GR station troposphere table {rov,base} */
+    int nvmf[2];         /* number of VMF3/V3GR epochs {rover,base} */
+    const vmf_t *vmf[2];  /* borrowed station tables; no fixed epoch limit */
 } prcopt_t;
 
 typedef struct {        /* solution options type */

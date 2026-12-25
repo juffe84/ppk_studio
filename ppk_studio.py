@@ -1610,6 +1610,13 @@ def download_vmf3_for_span(
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[float], List[Tuple[float, List[Tuple[float, float, float, float, float, float, float, float]]]]]:
     """Ensure TU Wien orography + 6-hourly V3GR weather grids covering [t_start, t_end] are cached."""
+    # Public callers may supply naive UTC or aware timestamps. Normalize once.
+    def utc_naive(value: dt.datetime) -> dt.datetime:
+        return value.astimezone(dt.timezone.utc).replace(tzinfo=None) if value.tzinfo is not None else value
+
+    t_start, t_end = utc_naive(t_start), utc_naive(t_end)
+    if t_end < t_start:
+        raise ValueError("VMF3-aikavälin loppu on ennen alkua.")
     orog = _vmf3_orography_1x1(log_cb=log_cb)
     t0 = t_start - dt.timedelta(minutes=5)
     t1 = t_end + dt.timedelta(minutes=5)
@@ -1619,12 +1626,13 @@ def download_vmf3_for_span(
         end_bound += dt.timedelta(hours=6)
 
     epochs: List[Tuple[float, List[Tuple[float, float, float, float, float, float, float, float]]]] = []
-    while cur <= end_bound and len(epochs) < 16:
+    while cur <= end_bound:
         try:
             epochs.append(_vmf3_epoch_grid(cur, log_cb=log_cb))
         except Exception as exc:
-            if log_cb:
-                log_cb(f"⚠ [VMF3] Epookki {cur.strftime('%Y-%m-%d %H:00')} puuttuu ({exc})")
+            raise RuntimeError(
+                f"VMF3-epookki {cur.strftime('%Y-%m-%d %H:00')} UTC puuttuu; säätaulukon on katettava koko havaintoväli."
+            ) from exc
         cur += dt.timedelta(hours=6)
     if not epochs:
         raise RuntimeError("Yhtään V3GR/VMF3-sääruudukkoepookkia ei saatu haettua tälle aikavälille.")
@@ -1688,6 +1696,9 @@ def write_vmf3_station_file(
 ) -> Optional[str]:
     """Generate station-specific V3GR table (vmf_trop.dat) for RTKLIB rnx2rtkp."""
     try:
+        for xyz in (rover_xyz, base_xyz):
+            if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz) or math.sqrt(sum(v*v for v in xyz)) < 3.0e6:
+                raise ValueError("VMF3 tarvitsee molempien asemien kelvolliset likimääräiset ECEF-koordinaatit.")
         orog, epochs = download_vmf3_for_span(t_start, t_end, log_cb=log_cb)
         r_lat, r_lon, r_h = ecef_to_llh(*rover_xyz)
         b_lat, b_lon, b_h = ecef_to_llh(*base_xyz)
@@ -2210,19 +2221,24 @@ def _prepare_ppk_inputs(
 
     vmf_file: Optional[str] = None
     if use_vmf3:
-        vmf_t1 = ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)
-        vmf_t2 = ov_t2 or r_t2 or vmf_t1
+        t1_cands = [t for t in (ov_t1, r_t1, b_t1) if t is not None]
+        t2_cands = [t for t in (ov_t2, r_t2, b_t2) if t is not None]
+        vmf_t1 = min(t1_cands) if t1_cands else None
+        vmf_t2 = max(t2_cands) if t2_cands else None
         r_xyz_v = rover_hdr.get("approx_xyz")
-        if not r_xyz_v or not any(abs(v) > 1.0 for v in r_xyz_v):
-            r_xyz_v = list(ref_xyz)
-        vmf_file = write_vmf3_station_file(
-            job_dir / "vmf_trop.dat",
-            vmf_t1,
-            vmf_t2,
-            (float(r_xyz_v[0]), float(r_xyz_v[1]), float(r_xyz_v[2])),
-            ref_xyz,
-            log_cb=emit,
-        )
+        xyz_ok = (r_xyz_v is not None and len(r_xyz_v) == 3
+                  and all(math.isfinite(v) for v in r_xyz_v)
+                  and math.sqrt(sum(v*v for v in r_xyz_v)) >= 3.0e6)
+        if vmf_t1 is None or vmf_t2 is None:
+            emit("⚠ [VMF3] Havaintoaikaväli puuttuu -> käytetään Saastamoista.")
+        elif not xyz_ok:
+            emit("⚠ [VMF3] Roverin likimääräiset koordinaatit puuttuvat -> käytetään Saastamoista.")
+        else:
+            vmf_file = write_vmf3_station_file(
+                job_dir / "vmf_trop.dat", vmf_t1, vmf_t2,
+                (float(r_xyz_v[0]), float(r_xyz_v[1]), float(r_xyz_v[2])),
+                ref_xyz, log_cb=emit,
+            )
 
     conf_path = job_dir / "ppk.conf"
     conf_lines = [
@@ -2326,6 +2342,7 @@ def _prepare_ppk_inputs(
         "dur_s": dur_s,
         "ionoopt": ionoopt,
         "tropopt": tropopt,
+        "vmf_used": bool(vmf_file),
         "atx_path": atx_path,
         "common_args": common_args,
         "input_files": input_files,
@@ -2713,6 +2730,7 @@ def run_ppk_job(
         "atx_used": atx_path or "",
         "ionoopt": ionoopt,
         "tropopt": tropopt,
+        "vmf_used": prep.get("vmf_used", False),
         "baseline_km": round(baseline_km, 2),
         "workers_used": n_workers,
         "elapsed_s": total_elapsed,
@@ -3428,13 +3446,13 @@ def run_multibase_network_job(
                     f_cur, f_if = res["fix_pct"], res_if["fix_pct"]
                     if (f_if - f_cur >= 3.0) or (abs(f_if - f_cur) < 3.0 and f_if >= min_fix and res["baseline_km"] >= 25.0):
                         res = res_if
-                        best_label = "dual-freq+vmf3" if use_vmf3 else "dual-freq+saas"
+                        best_label = "dual-freq+vmf3" if res.get("vmf_used") else "dual-freq+saas"
 
                 atmo_note = f"{best_label} ({' / '.join(cmp_parts)})"
                 emit(f"  [Vertailu] {st_name} valinta: {atmo_note}")
             else:
                 res = run_ppk_job(dict(base_ppk, atmo_mode=atmo_req), log_cb=sta_cb)
-                atmo_note = f"{res['ionoopt']}+{'vmf3' if use_vmf3 else res['tropopt']}"
+                atmo_note = f"{res['ionoopt']}+{'vmf3' if res.get('vmf_used') else res['tropopt']}"
 
             sol = res["solution"]
             emit(

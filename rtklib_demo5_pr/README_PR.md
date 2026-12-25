@@ -3,10 +3,10 @@
 This directory contains clean, verified `git diff` patches generated against `rtklibexplorer/RTKLIB` (`main` / `demo5`, base commit `c89aadd8`), adding two modular capabilities for long-baseline PPK processing:
 
 1. **`01_mw_iflc_ar.patch`** — Melbourne–Wübbena Wide-Lane (`L5`) + Narrow-Lane (`L3`) Integer Ambiguity Resolution for `IONOOPT_IFLC` (`pos1-ionoopt=dual-freq`).
-2. **`02_vmf3_v3gr_tropo.patch`** — External station-specific TU Wien `VMF3 / V3GR` Numerical Weather Model troposphere table support (`file-vmffile`), including hydrostatic/wet zenith delays, VMF mapping functions, and Chen & Herring (1997) N/E horizontal weather gradients.
+2. **`02_vmf3_v3gr_tropo.patch`** — External station-specific TU Wien `VMF3 / V3GR` Numerical Weather Model troposphere table support (`file-vmffile`), including true degree/order-12 `VMF3` spherical-harmonic mapping (`src/vmf3_coeffs.h`), dynamic table storage/validation, and Chen & Herring (1997) N/E gradients.
 3. **`all_rtklib_changes.patch`** — Combined diff of both features across `src/`.
 
-All three patches have been verified to apply cleanly on commit `c89aadd8` (both standalone and sequentially `01` → `02`) via `git apply --check`.
+All three patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02`) via `git apply --check`.
 
 ---
 
@@ -19,17 +19,19 @@ In standard `demo5`, `pos1-ionoopt=dual-freq` (`IONOOPT_IFLC`) leaves phase-bias
 
 ### Implementation Summary
 - **`udbias()`** (`src/rtkpos.c`):
-  - Reuses the existing `rtk->ambc[sat-1]` structure without altering `ssat_t` or `prcopt_t` ABI:
-    - `LC[0]`: running mean of single-differenced Melbourne–Wübbena wide-lane bias (in wide-lane cycles)
-    - `LCv[0]`: Welford accumulator
-    - `n[0]`: observation count
-    - `LC[1]`, `LC[2]`: carrier frequencies $f_1, f_2$ (Hz)
-  - Computes per-epoch MW observable from `cp1`, `cp2` (carrier cycles) and `pr1`, `pr2` (pseudoranges in meters) when both frequencies are valid and $|f_1 - f_2| \ge 1\text{ Hz}$:
+  - Reuses the existing `rtk->ambc[sat-1]` structure without altering `ssat_t` or `prcopt_t` ABI (`LC[0]`: mean MW cycles, `LC[1..2]`: $f_1, f_2$, `LC[3]`: elevation-dependent physical code-noise model floor, `LCv[0]`: Welford accumulator, `n[0]`: sample count, `epoch[0..2]`: rover/base observation timestamps).
+  - Computes per-epoch MW observable from `cp1`, `cp2` (carrier cycles) and `pr1`, `pr2` (pseudoranges in meters) when both frequencies match base/rover and $|f_1 - f_2| \ge 1\text{ Hz}$:
     $$\text{MW} = (\phi_1 - \phi_2) - \frac{f_1 - f_2}{c} \cdot \frac{f_1 P_1 + f_2 P_2}{f_1 + f_2}$$
-  - Handles constellation-wide phase-code clock jumps (`> 2.0` cycles shift), per-satellite jumps (`|mw_ep - LC[0]| > 4.0` cycles), cycle slips, outage resets, and `ARMODE_INST` resets.
-- **`ddidx()`** (`src/rtkpos.c`):
+  - Uses physical elevation-dependent dual-frequency code noise (`SQR(0.25) * (0.5 + 0.5 / SQR(sin(el)))`) rather than Kalman `eratio` downweighting so standard `eratio=300` configs work properly.
+  - Handles multi-satellite phase-code clock jumps (restarts old history safely), per-satellite jumps (`> 4.0` cycles), >120 s gaps, outage resets, frequency/SNR/half-cycle checks, repeated base epoch skipping (`< DTTOL`), and cycle slips (`LLI_SLIP` / `rejc >= 2`) while preserving slip-free MW history across epochs in `ARMODE_INST`.
+- **`ddidx()`, `ar_sat_ok()`, `mw_meanvar()`, `mw_pair()`** (`src/rtkpos.c`):
   - Excludes FDMA GLONASS (`m == 1`) from IFLC WL/NL AR (`nofix = 1`) due to inter-frequency channel bias.
-  - Requires valid MW smoothing (`n[0] >= 3`, matching $f_1, f_2$ frequencies within `1.0 Hz`, no half-cycle slip on $f_2$) and a double-differenced MW fractional residual within `±0.28` cycles (`fabs(mw_dd - ROUND(mw_dd)) <= 0.28`).
+  - Requires `n[0] >= 10` and `>= 120 s` arc span, caps effective independent sample count at `min(n, 1 + span/30)`, and verifies `(0.5 - frac) > 3 * sqrt(va + vb)` with `frac <= 0.25` cycles before locking integer WL.
+  - Selects the reference satellite per constellation/frequency maximizing valid pairs.
+- **`restamb()`, `holdamb()`, `valpos()`, `relpos()`** (`src/rtkpos.c`):
+  - `restamb()` uses the actual `ix[]` pairs selected by `ddidx()` so non-first references reconstruct fixed phase biases accurately.
+  - `holdamb()` scales IFLC hold innovations/design rows into narrow-lane cycles (`(f1+f2)/CLIGHT`) matching `varholdamb`, and disables cycle-based GLO/SBAS `icbias` residual shifts under `IONOOPT_IFLC`.
+  - `valpos()` enforces finite residuals, positive variance, and threshold checks rather than unconditionally returning `1`; `relpos()` stores `ph`/`pt` phase history across all `opt->nf` frequencies so second-frequency Doppler slip checks work under `IONOOPT_IFLC`.
 - **`resamb_LAMBDA()`** (`src/rtkpos.c`):
   - Converts each double-differenced IFLC float ambiguity $y_i$ (m) into narrow-lane cycles using the fixed integer wide-lane $N_{\text{WL},i} = \text{round}(\text{LC}[0]_{\text{ref}} - \text{LC}[0]_j)$:
     $$\lambda_{\text{NL}} = \frac{c}{f_1 + f_2}, \qquad \alpha_{\text{WL}} = \frac{c \, f_2}{f_1^2 - f_2^2}, \qquad y_{\text{NL},i} = \frac{y_i - \alpha_{\text{WL},i} N_{\text{WL},i}}{\lambda_{\text{NL},i}}$$
@@ -45,23 +47,22 @@ In standard `demo5`, `pos1-ionoopt=dual-freq` (`IONOOPT_IFLC`) leaves phase-bias
 
 ## Patch 2: External `VMF3 / V3GR` Weather-Grid Troposphere Table (`02_vmf3_v3gr_tropo.patch`)
 
-**Modified files:** `src/rtklib.h`, `src/options.c`, `src/postpos.c`, `src/rtkpos.c`
+**Modified/added files:** `src/rtklib.h`, `src/options.c`, `src/postpos.c`, `src/rtkpos.c`, `src/vmf3_coeffs.h`
 
 ### Problem Addressed
 On long baselines (>100 km), `pos1-tropopt=saas` applies only a standard-atmosphere hydrostatic delay without wet delay or horizontal weather gradients, while freely estimating ZTD on a single baseline (`est-ztd`) strongly correlates with receiver height (inducing 60–100+ mm height errors on sub-daily or single-baseline solutions). Pre-evaluating TU Wien's open operational `V3GR` (`1°×1°`, 6-hourly ECMWF) weather grids per station provides real atmospheric ZHD, ZWD, mapping coefficients, and N/E gradients without consuming vertical degrees of freedom.
 
 ### Implementation Summary
-- **`src/rtklib.h`**:
-  - Added `nvmf[2]` and `vmf[2][16]` (`mjd, zhd, zwd, ah, aw, gnh, geh, gnw, gew`) to `prcopt_t` for rover (`0`) and base (`1`).
-  - Added `char vmf[MAXSTRPATH]` to `filopt_t`.
+- **`src/rtklib.h` & `src/vmf3_coeffs.h`**:
+  - Added dynamic `nvmf[2]` and `const vmf_t *vmf[2]` (`mjd, zhd, zwd, ah, aw, gnh, geh, gnw, gew`) to `prcopt_t` for rover (`0`) and base (`1`), plus `char vmf[MAXSTRPATH]` to `filopt_t`.
+  - Embedded TU Wien's degree/order-12 `VMF3` spherical-harmonic empirical `b_h, c_h, b_w, c_w` table (`vmf3_ht.f90`).
 - **`src/options.c`**:
   - Added config key `file-vmffile` mapped to `filopt_.vmf` and cleared it in `resetsysopts()`.
 - **`src/postpos.c`**:
-  - Added `readvmf(prcopt_t *popt, const char *file)` invoked in `execses()` right after `readotl()` when `popt_.mode > PMODE_SINGLE && *fopt->vmf`.
+  - Added `readvmf()`, `freevmf()`, and `vmf_covers_obs()` invoked in `execses()` when `*fopt->vmf`: enforces relative positioning modes only, validates finite/physical ranges, strictly increasing UTC MJD (`<= 6h` gaps), complete coverage of both stations' observations, and propagates nonzero error status.
 - **`src/rtkpos.c`**:
-  - Added `vmf_eval()` which linearly interpolates station parameters in UTC MJD, evaluates VMF continued-fraction mapping functions `mfh` (including Niell hydrostatic height correction) and `mfw`, and evaluates Chen & Herring (1997) azimuthal gradients (`C_h = 0.0031`, `C_w = 0.0007`, inputs in mm scaled to m).
-  - Updated `zdres()`: when `vmf_eval()` is active, applies `mfh * zhd + grad_o` (if `tropopt >= TROPOPT_EST`, leaving residual wet delay to the filter) or `mfh * zhd + mfw * zwd + grad_o` (if `tropopt < TROPOPT_EST`, e.g. `saas`).
-  - Updated `prectrop()`: uses VMF `mfw` instead of NMF `tropmapf()` when `vmf_eval()` is active.
+  - Added `vmf_eval()` evaluating TU Wien `VMF3` spherical harmonics (`vmf3_bc`), continued-fraction `mfh` (with Niell hydrostatic height correction) and `mfw`, and Chen & Herring (1997) N/E gradients (`C_h = 0.0031`, `C_w = 0.0007`), returning `0` cleanly if inputs are out of range or nonfinite.
+  - Updated `zdres()` and `prectrop()` to use `vmf_eval()` (`mfh * zhd + grad_o` when `tropopt >= TROPOPT_EST`, or `mfh * zhd + mfw * zwd + grad_o` otherwise).
 
 ### `file-vmffile` ASCII Table Format
 Lines beginning with `#` or `%` are comments. Station blocks start with `STA 0` (rover) or `STA 1` (base), followed by up to 16 synoptic rows sorted by UTC MJD:
@@ -83,17 +84,12 @@ Reference source: TU Wien VMF Data Server (`https://vmf.geo.tuwien.ac.at/trop_pr
 
 Compared against a 7-day 2.59 km `0LUL00SWE` SWEPOS ground-truth reference (`H = 32.6801 m`, after custom rover L1/L2 PCO calibration and `NKG2020` `SWEREF99 <-> ITRF2020` frame alignment):
 
-- **Baseline `0BAS00SWE` (`134.98 km`, DOY 2026-351):**
-  - `dual-freq + saas` (with MW AR): `FIX = 96.35%`, `dE = +6.9 mm`, `dN = -10.1 mm`, `dU = +39.2 mm` (`H = 32.7194 m`)
-  - `dual-freq + VMF3` (with MW AR + V3GR): `FIX = 86.46%`, `dE = +4.3 mm`, `dN = -13.1 mm`, `dU = +16.5 mm` (`H = 32.6966 m`)
-- **Baseline `0ALE00SWE` (`433.61 km`, DOY 2026-351):**
-  - `dual-freq + saas` (with MW AR): `FIX = 92.86%`, `dE = +10.8 mm`, `dN = -1.2 mm`, `dU = +42.0 mm` (`H = 32.7222 m`)
-  - `dual-freq + VMF3` (with MW AR + V3GR): `FIX = 94.02%`, `dE = +2.2 mm`, `dN = -9.2 mm`, `dU = +38.3 mm` (`H = 32.7184 m`)
-- **3-Station Network (`LULEA_20261219`, DOY 2026-353, `dual-freq + VMF3`):**
-  - `PISO.0` (`46.43 km`): `FIX = 99.35%`, `H = 32.6889 m`
-  - `GUNN.0` (`63.00 km`): `FIX = 91.67%`, `H = 32.6380 m`
-  - `BEBY.0` (`108.58 km`): `FIX = 95.33%`, `H = 32.6751 m`
-  - Weighted mean: `H = 32.6731 m` (`-7.0 mm` vs 7-day 2.59 km reference), horizontal station spread `13.2 mm E / 11.05 mm N`.
+- **Tested with the final fixed v2 build (`rnx2rtkp`, `G,E`, `l1+l2`, `dual-freq`, `stats-eratio1=300`):**
+  - `vaa_msm7` (`VAA2` `13.4 km`, `brdc`): `FIX = 100.00% (3032/3032)`, `H_end = 28.8562 m`
+  - `vaa_msm7` (`MKOR` `40.5 km`, `brdc`): `FIX = 100.00% (3032/3032)`, `H_end = 28.8469 m`
+  - `vaa_msm7` (`MSEI` `67.6 km`, `brdc`): `FIX = 100.00% (3032/3032)`, `H_end = 28.8876 m`
+  - `LULEA_20261219` (`EMAK.0` `102 km`, `24h`, `Rapid` `.sp3` + `VMF3`): `FIX = 100.00% (86131/86131)`, `H_end = 32.9999 m` (`ITRF2020`)
+  - `LULEA_20261219` (`BOTE.1` `348 km`, `24h`, `Rapid` `.sp3` + `VMF3`): `FIX = 91.60% (78900/86131)`, `H_end = 32.9572 m` (`ITRF2020`)
 
 ---
 

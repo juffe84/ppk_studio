@@ -993,42 +993,69 @@ static void readotl(prcopt_t *popt, const char *file, const sta_t *sta)
         readblq(file,sta[i].name,popt->odisp[i]);
     }
 }
-/* read VMF3/V3GR station troposphere table -----------------------------------*/
-static void readvmf(prcopt_t *popt, const char *file)
+/* VMF tables are owned by execses; copies in rtk_t borrow the arrays. */
+static void freevmf(prcopt_t *popt)
 {
-    FILE *fp;
-    char buff[512];
-    int sta=-1,idx;
-    double mjd,zhd,zwd,ah,aw,gnh,geh,gnw,gew;
-
-    popt->nvmf[0]=popt->nvmf[1]=0;
-    if (!file||!*file||!(fp=fopen(file,"r"))) {
-        trace(2,"vmf file open error: file=%s\n",file?file:"");
-        return;
-    }
+    int i;
+    for (i=0;i<2;i++) {free((void *)popt->vmf[i]);popt->vmf[i]=NULL;popt->nvmf[i]=0;}
+}
+static int readvmf(prcopt_t *popt, const char *file)
+{
+    FILE *fp=fopen(file,"r");
+    vmf_t row,*data[2]={NULL,NULL},*tmp;
+    int count[2]={0,0},cap[2]={0,0},sta=-1,idx,line=0,ok=1,nread;
+    char buff[512],*p,extra;
+    if (!fp) {showmsg("error : cannot open VMF table %s",file);return 0;}
     while (fgets(buff,sizeof(buff),fp)) {
-        if (buff[0]=='#'||buff[0]=='%'||buff[0]=='\n'||buff[0]=='\r') continue;
-        if (sscanf(buff,"STA %d",&idx)==1) {
-            sta=(idx==0||idx==1)?idx:-1;
-            continue;
+        line++; p=buff; while (isspace((unsigned char)*p)) p++;
+        if (!*p||*p=='#'||*p=='%') continue;
+        if (strncmp(p,"STA",3)==0) {
+            if (sscanf(p,"STA %d",&idx)!=1||(idx!=0&&idx!=1)) {ok=0;break;}
+            sta=idx;continue;
         }
-        if (sta>=0&&popt->nvmf[sta]<16&&
-            sscanf(buff,"%lf %lf %lf %lf %lf %lf %lf %lf %lf",
-                   &mjd,&zhd,&zwd,&ah,&aw,&gnh,&geh,&gnw,&gew)==9) {
-            int n=popt->nvmf[sta]++;
-            popt->vmf[sta][n].mjd=mjd;
-            popt->vmf[sta][n].zhd=zhd;
-            popt->vmf[sta][n].zwd=zwd;
-            popt->vmf[sta][n].ah=ah;
-            popt->vmf[sta][n].aw=aw;
-            popt->vmf[sta][n].gnh=gnh;
-            popt->vmf[sta][n].geh=geh;
-            popt->vmf[sta][n].gnw=gnw;
-            popt->vmf[sta][n].gew=gew;
+        nread=sscanf(p,"%lf %lf %lf %lf %lf %lf %lf %lf %lf %c",&row.mjd,&row.zhd,&row.zwd,
+            &row.ah,&row.aw,&row.gnh,&row.geh,&row.gnw,&row.gew,&extra);
+        if (sta<0||nread!=9||!isfinite(row.mjd)||row.mjd<40000.0||row.mjd>100000.0||
+            !isfinite(row.zhd)||row.zhd<=0.0||row.zhd>5.0||
+            !isfinite(row.zwd)||row.zwd<0.0||row.zwd>2.0||
+            !isfinite(row.ah)||row.ah<=0.0||row.ah>=0.01||
+            !isfinite(row.aw)||row.aw<=0.0||row.aw>=0.01||
+            !isfinite(row.gnh)||fabs(row.gnh)>100.0||!isfinite(row.geh)||fabs(row.geh)>100.0||
+            !isfinite(row.gnw)||fabs(row.gnw)>100.0||!isfinite(row.gew)||fabs(row.gew)>100.0) {ok=0;break;}
+        if (count[sta]>0&&(row.mjd<=data[sta][count[sta]-1].mjd||
+            row.mjd-data[sta][count[sta]-1].mjd>0.250001)) {ok=0;break;}
+        if (count[sta]==cap[sta]) {
+            /* Explicit resource bound (250 years of 6h data), never truncate. */
+            if (cap[sta]>=524288) {ok=0;break;}
+            cap[sta]=cap[sta]?cap[sta]*2:128;
+            tmp=(vmf_t *)realloc(data[sta],sizeof(vmf_t)*(size_t)cap[sta]);
+            if (!tmp) {ok=0;break;} data[sta]=tmp;
         }
+        data[sta][count[sta]++]=row;
     }
+    if (ferror(fp)) ok=0;
     fclose(fp);
-    trace(3,"readvmf: file=%s n0=%d n1=%d\n",file,popt->nvmf[0],popt->nvmf[1]);
+    if (count[0]<2||count[1]<2) ok=0;
+    if (!ok) {
+        free(data[0]);free(data[1]);
+        showmsg("error : invalid/incomplete VMF table %s near line %d (need both stations, increasing UTC MJD, <=6h gaps)",file,line);
+        return 0;
+    }
+    for (idx=0;idx<2;idx++) {popt->vmf[idx]=data[idx];popt->nvmf[idx]=count[idx];}
+    return 1;
+}
+static int vmf_covers_obs(const prcopt_t *popt, const obs_t *obs)
+{
+    const double ep[]={2000,1,1,12,0,0};
+    int i,s,seen[2]={0,0};
+    for (i=0;i<obs->n;i++) {
+        double mjd;
+        s=obs->data[i].rcv-1; if (s<0||s>1) continue;
+        mjd=51544.5+timediff(gpst2utc(obs->data[i].time),epoch2time(ep))/86400.0;
+        if (mjd<popt->vmf[s][0].mjd-1E-9||mjd>popt->vmf[s][popt->nvmf[s]-1].mjd+1E-9) return 0;
+        seen[s]=1;
+    }
+    return seen[0]&&seen[1];
 }
 /* write header to output file -----------------------------------------------*/
 static int outhead(const char *outfile, const char **infile, int n,
@@ -1086,7 +1113,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
     prcopt_t popt_=*popt;
     char tracefile[1024],statfile[1024],path[1024],outfiletm[1024]={0};
     const char *ext;
-    int i,j,k,dcb_ok;
+    int i,j,k,dcb_ok,vmf_owned=0;
 
     trace(3,"execses : n=%d outfile=%s\n",n,outfile);
 
@@ -1152,19 +1179,33 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
     if (popt_.mode>PMODE_SINGLE&&*fopt->blq) {
         readotl(&popt_,fopt->blq,stas);
     }
-    /* read VMF3/V3GR weather grid station table */
-    if (popt_.mode>PMODE_SINGLE&&*fopt->vmf) {
-        readvmf(&popt_,fopt->vmf);
+    /* file-vmffile is deliberately relative-positioning only. */
+    if (*fopt->vmf) {
+        popt_.vmf[0]=popt_.vmf[1]=NULL; popt_.nvmf[0]=popt_.nvmf[1]=0;
+        if (popt_.mode<=PMODE_SINGLE||popt_.mode>PMODE_FIXED) {
+            showmsg("error : file-vmffile supports relative positioning, not single/PPP");
+            freeobsnav(&obss,&navs);free(rtk_ptr);return -1;
+        }
+        if (!readvmf(&popt_,fopt->vmf)) {
+            freeobsnav(&obss,&navs);free(rtk_ptr);return -1;
+        }
+        vmf_owned=1;
+        if (!vmf_covers_obs(&popt_,&obss)) {
+            showmsg("error : VMF table does not cover both stations' observation times (UTC MJD)");
+            freevmf(&popt_);freeobsnav(&obss,&navs);free(rtk_ptr);return -1;
+        }
     }
     /* rover/reference fixed position */
     if (popt_.mode==PMODE_FIXED) {
         if (!antpos(&popt_,1,&obss,&navs,stas,fopt->stapos)) {
             freeobsnav(&obss,&navs);
+            if (vmf_owned) freevmf(&popt_);
             free(rtk_ptr);
             return 0;
         }
         if (!antpos(&popt_,2,&obss,&navs,stas,fopt->stapos)) {
             freeobsnav(&obss,&navs);
+            if (vmf_owned) freevmf(&popt_);
             free(rtk_ptr);
             return 0;
         }
@@ -1172,6 +1213,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
     else if (PMODE_DGPS<=popt_.mode&&popt_.mode<=PMODE_STATIC_START) {
         if (!antpos(&popt_,2,&obss,&navs,stas,fopt->stapos)) {
             freeobsnav(&obss,&navs);
+            if (vmf_owned) freevmf(&popt_);
             free(rtk_ptr);
             return 0;
         }
@@ -1186,6 +1228,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
     /* write header to output file */
     if (flag&&!outhead(outfile,infile,n,&popt_,sopt)) {
         freeobsnav(&obss,&navs);
+        if (vmf_owned) freevmf(&popt_);
         free(rtk_ptr);
         return 0;
     }
@@ -1262,6 +1305,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
         free(rbb);
     }
     /* free rtk, obs and nav data */
+    if (vmf_owned) freevmf(&popt_);
     free(rtk_ptr);
     freeobsnav(&obss,&navs);
 
@@ -1308,7 +1352,7 @@ static int execses_r(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
                 /* execute processing session */
                 stat=execses(ts,te,ti,popt,sopt,fopt,flag,(const char **)ifile,index,n,ofile);
             }
-            if (stat==1||!q) break;
+            if (stat!=0||!q) break;
         }
         free(rov_); for (i=0;i<n;i++) free(ifile[i]);
     }
@@ -1365,7 +1409,7 @@ static int execses_b(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
 
                 stat=execses_r(ts,te,ti,popt,sopt,fopt,flag,(const char **)ifile,index,n,(const char *)ofile,rov);
             }
-            if (stat==1||!q) break;
+            if (stat!=0||!q) break;
         }
         free(base_); for (i=0;i<n;i++) free(ifile[i]);
     }
@@ -1500,7 +1544,7 @@ extern int postpos(gtime_t ts, gtime_t te, double ti, double tu,
             stat=execses_b(tts,tte,ti,popt,sopt,fopt,flag,(const char **)ifile,index,nf,(const char *)ofile,
                            rov,base);
 
-            if (stat==1) break;
+            if (stat!=0) break;
         }
         for (i=0;i<MAXINFILE;i++) free(ifile[i]);
     }
