@@ -427,6 +427,51 @@ def find_antenna_atx(custom_path: Optional[str] = None) -> Optional[str]:
     return None
 
 
+IGS20_ATX_URL = "https://files.igs.org/pub/station/general/igs20.atx"
+
+
+def ensure_igs20_atx(
+    log_cb: Optional[Callable[[str], None]] = None,
+    download: bool = True,
+) -> Optional[str]:
+    """Locate or download official IGS20 ANTEX calibration file matching CODE IGS20 orbits."""
+    ant_dir = WORK_DIR / "ant"
+    local_cands = [
+        ant_dir / "igs20.atx",
+        WORK_DIR / "igs20.atx",
+        pathlib.Path(__file__).resolve().parent / "bin" / "igs20.atx",
+        pathlib.Path.home() / "Documents" / "RTKLIB" / "data" / "ant" / "igs20.atx",
+    ]
+    for c in local_cands:
+        if c.is_file() and c.stat().st_size > 100_000:
+            return str(c)
+    if not download:
+        return None
+    target = ant_dir / "igs20.atx"
+    tmp = ant_dir / "igs20.atx.tmp"
+    try:
+        ant_dir.mkdir(parents=True, exist_ok=True)
+        if log_cb:
+            log_cb("[Antenni] Ladataan virallinen igs20.atx (IGS20) kertaluonteisesti välimuistiin...")
+        req = urllib.request.Request(IGS20_ATX_URL, headers={"User-Agent": "PPKStudio/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 256)
+        head = tmp.read_bytes()[:256]
+        if b"ANTEX" not in head:
+            raise ValueError("Ladattu tiedosto ei ole kelvollinen ANTEX-tiedosto.")
+        tmp.replace(target)
+        return str(target)
+    except Exception as exc:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        if log_cb:
+            log_cb(f"⚠ [Antenni] igs20.atx-lataus epäonnistui ({exc}); käytetään varatiedostoa (igs14.atx).")
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Archive & CRINEX helpers
 # ---------------------------------------------------------------------------
@@ -2135,6 +2180,13 @@ def _prepare_ppk_inputs(
     use_atx = bool(params.get("use_atx", True))
     custom_atx_raw = str(params.get("atx_path") or "").strip()
     custom_atx_missing = False
+    igs20_path = ensure_igs20_atx(
+        log_cb=emit if (use_atx or sateph_opt == "precise") else None,
+        download=(sateph_opt == "precise"),
+    )
+    fallback_atx = igs20_path or find_antenna_atx(None)
+    sat_atx_path = fallback_atx if (use_atx or sateph_opt == "precise") else None
+
     if not use_atx:
         atx_path = None
     elif custom_atx_raw:
@@ -2143,20 +2195,21 @@ def _prepare_ppk_inputs(
             atx_path = str(custom_atx_file)
         else:
             custom_atx_missing = True
-            atx_path = find_antenna_atx(None)
+            atx_path = fallback_atx
     else:
-        atx_path = find_antenna_atx(None)
+        atx_path = fallback_atx
 
     systems = str(params.get("systems") or "G,E")
     elev_mask = str(params.get("elev_mask") or "15")
     use_vmf3 = bool(params.get("use_vmf3", False))
 
     atx_log_label = "pois (valinnainen)" if not use_atx else (pathlib.Path(atx_path).name if atx_path else "ei")
+    sat_atx_label = pathlib.Path(sat_atx_path).name if sat_atx_path else "ei"
     vmf_log_label = "+VMF3(V3GR)" if use_vmf3 else ""
     emit(
         f"Asetukset: kantaväli={baseline_km:.2f} km · kesto={dur_s/60.0:.1f} min · "
         f"mode={pos_opt} · sys={systems} · freq={freq_opt} · sateph={sateph_opt} · {ionoopt}+{tropopt}{vmf_log_label} · "
-        f"mask={elev_mask}° · ATX={atx_log_label}"
+        f"mask={elev_mask}° · ATX={atx_log_label} (PCV={'on' if use_atx else 'off'}, SAT={sat_atx_label})"
     )
 
     if custom_atx_missing:
@@ -2252,6 +2305,8 @@ def _prepare_ppk_inputs(
         f"pos1-tropopt       ={tropopt}",
         f"pos1-sateph        ={sateph_opt}",
         "pos1-navsys        =9",
+        f"pos1-posopt1       ={'on' if sat_atx_path else 'off'}",
+        f"pos1-posopt2       ={'on' if atx_path else 'off'}",
         "pos2-armode        =continuous",
         "pos2-gloarmode     =off",
         "pos2-bdsarmode     =off",
@@ -2305,6 +2360,7 @@ def _prepare_ppk_inputs(
         "ant2-antdele       =0",
         "ant2-antdeln       =0",
         "ant2-antdelu       =0",
+        f"file-satantfile    ={sat_atx_path or ''}",
         f"file-rcvantfile    ={atx_path or ''}",
         f"file-vmffile       ={vmf_file or ''}",
     ]
@@ -2342,12 +2398,25 @@ def _prepare_ppk_inputs(
         "dur_s": dur_s,
         "ionoopt": ionoopt,
         "tropopt": tropopt,
+        "posmode": pos_opt,
         "vmf_used": bool(vmf_file),
         "atx_path": atx_path,
+        "sat_atx_path": sat_atx_path,
         "common_args": common_args,
         "input_files": input_files,
         "frame_transform": frame_transform,
     }
+
+
+def _pick_representative_row(rows: List[Dict[str, Any]], posmode: str) -> Optional[Dict[str, Any]]:
+    """Select representative solution row (min-variance smoothed FIX epoch for static, latest for kinematic)."""
+    if not rows:
+        return None
+    fix_rows = [r for r in rows if r["q"] == 1]
+    pool = fix_rows if fix_rows else rows
+    if posmode == "static":
+        return min(pool, key=lambda r: r["sdx"] ** 2 + r["sdy"] ** 2 + r["sdz"] ** 2)
+    return pool[-1]
 
 
 def _run_parallel_windows(
@@ -2361,8 +2430,10 @@ def _run_parallel_windows(
     emit: Callable[[str], None],
     tag: str = "Osa",
     stream_first: bool = True,
+    posmode: str = "static",
 ) -> List[Tuple[int, str, List[str], List[Dict[str, Any]], float]]:
     total_w = len(windows)
+    first_wid = windows[0][0] if windows else 1
 
     def _run_win(
         win: Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str],
@@ -2379,7 +2450,7 @@ def _run_parallel_windows(
         rc, tail = _run_stream_proc(
             w_cmd,
             timeout=solver_timeout,
-            on_line=emit if (stream_first and w_id == 1) else None,
+            on_line=emit if (stream_first and w_id == first_wid) else None,
             prefix=f"[{tag} {w_id}/{total_w}] ",
         )
         elapsed_w = time.monotonic() - tc0
@@ -2392,10 +2463,11 @@ def _run_parallel_windows(
             raise RuntimeError(f"rnx2rtkp {tag} {w_id}/{total_w} ({label}) epäonnistui:\n{tail}")
         ch_hdrs, ch_rows = _parse_xyz_pos_file(w_pos)
         c_fix = [r for r in ch_rows if r["q"] == 1]
-        c_rep = c_fix[-1] if c_fix else (ch_rows[-1] if ch_rows else None)
+        c_rep = _pick_representative_row(ch_rows, posmode)
         fix_p = 100.0 * len(c_fix) / max(len(ch_rows), 1) if ch_rows else 0.0
         if c_rep:
             emit(
+                f"[{tag} {w_id}/{total_w} {label} · {elapsed_w:.1f} s] "
                 f"[{tag} {w_id}/{total_w} {label} · {elapsed_w:.1f} s] "
                 f"FIX {fix_p:.1f}% ({len(c_fix)}/{len(ch_rows)}) · "
                 f"σ={c_rep['sdx']*1000:.1f}/{c_rep['sdy']*1000:.1f}/{c_rep['sdz']*1000:.1f} mm · "
@@ -2465,6 +2537,7 @@ def run_ppk_job(
     dur_s = prep["dur_s"]
     ionoopt = prep["ionoopt"]
     tropopt = prep["tropopt"]
+    pos_opt = prep.get("posmode", "static")
     atx_path = prep["atx_path"]
     common_args = prep["common_args"]
     input_files = prep["input_files"]
@@ -2475,6 +2548,7 @@ def run_ppk_job(
     res_headers: List[str] = []
     xyz_rows: List[Dict[str, Any]] = []
     chunk_summaries: List[Dict[str, Any]] = []
+    full_arc_rep: Optional[Dict[str, Any]] = None
 
     cores_mode = str(params.get("cores_mode") or "Auto (moniydin)")
     cpu_n = max(1, os.cpu_count() or 2)
@@ -2513,6 +2587,76 @@ def run_ppk_job(
         else:
             emit(f"rnx2rtkp valmis ({time.monotonic() - t_sol0:.1f} s).")
             res_headers, xyz_rows = _parse_xyz_pos_file(pos_xyz)
+    elif pos_opt == "static" and dur_s >= 12.0 * 3600.0:
+        assert ov_t1 is not None and ov_t2 is not None
+        sub_n = 3 if (dur_s >= 18.0 * 3600.0 and cpu_n >= 4) else 2
+        step_s = dur_s / sub_n
+        ts_full = ov_t1 - dt.timedelta(seconds=30)
+        te_full = ov_t2 + dt.timedelta(seconds=30)
+        windows: List[Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str]] = [
+            (0, ts_full, te_full, f"Koko kaari ({dur_s/3600.0:.1f} h)")
+        ]
+        for idx in range(sub_n):
+            ts_dt = ts_full if idx == 0 else (ov_t1 + dt.timedelta(seconds=int(round(idx * step_s))))
+            te_dt = te_full if idx == sub_n - 1 else (ov_t1 + dt.timedelta(seconds=max(0, int(round((idx + 1) * step_s)) - 1)))
+            windows.append((idx + 1, ts_dt, te_dt, f"{ts_dt.strftime('%H:%M')}–{te_dt.strftime('%H:%M')}"))
+        n_par = min(cpu_n, len(windows))
+        emit(
+            f"Staattinen koko kaari + {sub_n} x ~{step_s/3600.0:.1f} h vakausosaratkaisua "
+            f"({n_par} ydintä)..."
+        )
+        t_par0 = time.monotonic()
+        chunk_results = _run_parallel_windows(
+            rnx2rtkp, common_args, input_files, job_dir, windows, solver_timeout, n_par, emit,
+            tag="Kaari", posmode=pos_opt,
+        )
+        for c_id, _lbl, ch_hdrs, ch_rows, elapsed_c in chunk_results:
+            if not ch_rows:
+                continue
+            if c_id == 0:
+                if ch_hdrs:
+                    res_headers = list(ch_hdrs)
+                xyz_rows = list(ch_rows)
+                pos_xyz.write_text(
+                    "\n".join([*res_headers, *(r["raw"] for r in ch_rows)]) + "\n", encoding="utf-8"
+                )
+                full_arc_rep = _pick_representative_row(ch_rows, pos_opt)
+            else:
+                c_fix = [r for r in ch_rows if r["q"] == 1]
+                c_rep = _pick_representative_row(ch_rows, pos_opt)
+                assert c_rep is not None
+                chunk_summaries.append(
+                    {
+                        "chunk": c_id,
+                        "epochs": len(ch_rows),
+                        "fix_epochs": len(c_fix),
+                        "fix_pct": round(100.0 * len(c_fix) / len(ch_rows), 2),
+                        "x": c_rep["x"],
+                        "y": c_rep["y"],
+                        "z": c_rep["z"],
+                        "sdx": c_rep["sdx"],
+                        "sdy": c_rep["sdy"],
+                        "sdz": c_rep["sdz"],
+                        "sdxy": c_rep["sdxy"],
+                        "sdyz": c_rep["sdyz"],
+                        "sdzx": c_rep["sdzx"],
+                        "q": c_rep["q"],
+                        "ns": c_rep["ns"],
+                        "ratio": c_rep["ratio"],
+                        "elapsed_s": round(elapsed_c, 2),
+                    }
+                )
+        if not xyz_rows and chunk_summaries:
+            # Fallback if full-arc failed to emit rows
+            for c_id, _lbl, ch_hdrs, ch_rows, _ in chunk_results:
+                if ch_rows:
+                    if ch_hdrs and not res_headers:
+                        res_headers = list(ch_hdrs)
+                    xyz_rows.extend(ch_rows)
+            pos_xyz.write_text(
+                "\n".join([*res_headers, *(r["raw"] for r in xyz_rows)]) + "\n", encoding="utf-8"
+            )
+        emit(f"Koko kaari + osaratkaisut valmiit ajassa {time.monotonic() - t_par0:.1f} s.")
     else:
         assert ov_t1 is not None and ov_t2 is not None
         step_s = dur_s / n_workers
@@ -2536,7 +2680,8 @@ def run_ppk_job(
         )
         t_par0 = time.monotonic()
         chunk_results = _run_parallel_windows(
-            rnx2rtkp, common_args, input_files, job_dir, windows, solver_timeout, n_workers, emit, tag="Osa"
+            rnx2rtkp, common_args, input_files, job_dir, windows, solver_timeout, n_workers, emit,
+            tag="Osa", posmode=pos_opt,
         )
         merged_raw_lines: List[str] = []
         for c_id, _lbl, ch_hdrs, ch_rows, elapsed_c in chunk_results:
@@ -2547,7 +2692,8 @@ def run_ppk_job(
             xyz_rows.extend(ch_rows)
             merged_raw_lines.extend(r["raw"] for r in ch_rows)
             c_fix = [r for r in ch_rows if r["q"] == 1]
-            c_rep = c_fix[-1] if c_fix else ch_rows[-1]
+            c_rep = _pick_representative_row(ch_rows, pos_opt)
+            assert c_rep is not None
             chunk_summaries.append(
                 {
                     "chunk": c_id,
@@ -2638,11 +2784,32 @@ def run_ppk_job(
 
     total_ep = sum(q_counts.values())
     fix_ep = q_counts.get(1, 0)
-    fix_rows = [r for r in xyz_rows if r["q"] == 1]
-    rep_row = fix_rows[-1] if fix_rows else xyz_rows[-1]
+    rep_row = _pick_representative_row(xyz_rows, pos_opt)
+    assert rep_row is not None
 
     chunk_spread_mm = None
-    if len(chunk_summaries) > 1:
+    if full_arc_rep is not None:
+        sol_xyz = [rep_row["x"], rep_row["y"], rep_row["z"]]
+        sol_sdxyz = (rep_row["sdx"], rep_row["sdy"], rep_row["sdz"])
+        sol_q = rep_row["q"]
+        sol_ns = rep_row["ns"]
+        sol_ratio = rep_row["ratio"]
+        if chunk_summaries:
+            fix_chunks = [c for c in chunk_summaries if c["q"] == 1]
+            use_chunks = fix_chunks if fix_chunks else chunk_summaries
+            ces = [abs(ecef_diff_to_enu(sol_xyz[0], sol_xyz[1], sol_xyz[2], c["x"], c["y"], c["z"])[0]) * 1000.0 for c in use_chunks]
+            cns = [abs(ecef_diff_to_enu(sol_xyz[0], sol_xyz[1], sol_xyz[2], c["x"], c["y"], c["z"])[1]) * 1000.0 for c in use_chunks]
+            cus = [abs(ecef_diff_to_enu(sol_xyz[0], sol_xyz[1], sol_xyz[2], c["x"], c["y"], c["z"])[2]) * 1000.0 for c in use_chunks]
+            chunk_spread_mm = {
+                "e_mm": round(max(ces), 2),
+                "n_mm": round(max(cns), 2),
+                "u_mm": round(max(cus), 2),
+            }
+            emit(
+                f"Koko kaaren staattinen tulos (6–12 h vakausvertailu, {len(use_chunks)} osaa): "
+                f"osien max poikkeama E/N/U = {chunk_spread_mm['e_mm']}/{chunk_spread_mm['n_mm']}/{chunk_spread_mm['u_mm']} mm"
+            )
+    elif len(chunk_summaries) > 1:
         fix_chunks = [c for c in chunk_summaries if c["q"] == 1]
         use_chunks = fix_chunks if fix_chunks else chunk_summaries
         sol_xyz, sol_sdxyz = _weighted_xyz_from_items(use_chunks)
@@ -2672,7 +2839,7 @@ def run_ppk_job(
         sol_ratio = rep_row["ratio"]
 
     sol_lat, sol_lon, sol_h = ecef_to_llh(sol_xyz[0], sol_xyz[1], sol_xyz[2])
-    if len(chunk_summaries) > 1:
+    if len(chunk_summaries) > 1 and full_arc_rep is None:
         sol_sdn, sol_sde, sol_sdu = ecef_cov_to_enu_sd(
             sol_lat, sol_lon, sol_sdxyz[0], sol_sdxyz[1], sol_sdxyz[2]
         )
