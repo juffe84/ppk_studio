@@ -3704,7 +3704,21 @@ class _FnThread(QThread):
             self.failed.emit(str(exc))
 
 
-class MountComboBox(QComboBox):
+class NoWheelComboBox(QComboBox):
+    """Alasvetovalikko, joka ei muuta arvoa hiiren rullalla valikon ollessa kiinni."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: Any) -> None:
+        if self.view() and self.view().isVisible():
+            super().wheelEvent(event)
+            return
+        event.ignore()
+
+
+class MountComboBox(NoWheelComboBox):
     clickedEmpty = pyqtSignal()
 
     def __init__(self) -> None:
@@ -4753,7 +4767,7 @@ class PpkStudioWindow(QMainWindow):
 
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
-        self.cmb_mb_weight = QComboBox()
+        self.cmb_mb_weight = NoWheelComboBox()
         self.cmb_mb_weight.addItems(
             [
                 "FIX% / (d² · σ²) (Suositeltu)",
@@ -4762,7 +4776,7 @@ class PpkStudioWindow(QMainWindow):
                 "Tasapaino (keskiarvo)",
             ]
         )
-        self.cmb_mb_atmo = QComboBox()
+        self.cmb_mb_atmo = NoWheelComboBox()
         self.cmb_mb_atmo.addItems(
             [
                 "Auto-vertailu (valitse paras per asema)",
@@ -4774,7 +4788,7 @@ class PpkStudioWindow(QMainWindow):
                 "Pitkä (est-stec + est-ztd)",
             ]
         )
-        self.cmb_mb_products = QComboBox()
+        self.cmb_mb_products = NoWheelComboBox()
         self.cmb_mb_products.addItems(
             [
                 "Broadcast (vakio)",
@@ -4782,11 +4796,11 @@ class PpkStudioWindow(QMainWindow):
                 "Final (.sp3 + IONEX, auto)",
             ]
         )
-        self.cmb_mb_freq = QComboBox()
+        self.cmb_mb_freq = NoWheelComboBox()
         self.cmb_mb_freq.addItems(["l1+l2", "l1+l2+l5"])
-        self.cmb_mb_sys = QComboBox()
+        self.cmb_mb_sys = NoWheelComboBox()
         self.cmb_mb_sys.addItems(["G,E", "G,E,C", "G,R,E,C", "G", "G,R", "G,R,E"])
-        self.cmb_mb_posmode = QComboBox()
+        self.cmb_mb_posmode = NoWheelComboBox()
         self.cmb_mb_posmode.addItems(["static", "kinematic"])
         self.ed_mb_min_fix = QLineEdit("30")
         self.ed_mb_tr = QLineEdit()
@@ -4973,7 +4987,7 @@ class PpkStudioWindow(QMainWindow):
         self.ed_ftp_year = QLineEdit()
         self.ed_ftp_doy = QLineEdit()
         self.ed_ftp_station = QLineEdit()
-        self.cmb_ftp_stations = QComboBox()
+        self.cmb_ftp_stations = NoWheelComboBox()
         self.cmb_ftp_stations.addItem("Valitse asema listasta (klikkaa 'Listaa lähimmät')...")
         self.cmb_ftp_stations.currentIndexChanged.connect(self._on_ftp_station_picked)
 
@@ -5064,7 +5078,7 @@ class PpkStudioWindow(QMainWindow):
 
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
-        self.cmb_products = QComboBox()
+        self.cmb_products = NoWheelComboBox()
         self.cmb_products.addItems(
             [
                 "Broadcast (vakio)",
@@ -5072,9 +5086,9 @@ class PpkStudioWindow(QMainWindow):
                 "Final (.sp3 + IONEX, auto)",
             ]
         )
-        self.cmb_sys = QComboBox()
+        self.cmb_sys = NoWheelComboBox()
         self.cmb_sys.addItems(["G,E", "G,E,C", "G,R,E,C", "G", "G,R", "G,R,E"])
-        self.cmb_atmo = QComboBox()
+        self.cmb_atmo = NoWheelComboBox()
         self.cmb_atmo.addItems(
             [
                 "Auto",
@@ -5085,11 +5099,11 @@ class PpkStudioWindow(QMainWindow):
                 "Pitkä (est-stec + est-ztd)",
             ]
         )
-        self.cmb_freq = QComboBox()
+        self.cmb_freq = NoWheelComboBox()
         self.cmb_freq.addItems(["l1+l2", "l1+l2+l5"])
-        self.cmb_posmode = QComboBox()
+        self.cmb_posmode = NoWheelComboBox()
         self.cmb_posmode.addItems(["static", "kinematic"])
-        self.cmb_cores = QComboBox()
+        self.cmb_cores = NoWheelComboBox()
         self.cmb_cores.addItems(["Auto (moniydin)", "Moniydin", "1 ydin"])
         self.ed_mask = QLineEdit()
         self.ed_extra_dh = QLineEdit()
@@ -5244,7 +5258,7 @@ class PpkStudioWindow(QMainWindow):
 
         crow = QHBoxLayout()
         crow.setSpacing(10)
-        self.cmb_cycle_min = QComboBox()
+        self.cmb_cycle_min = NoWheelComboBox()
         self.cmb_cycle_min.addItems(["15 min", "30 min", "60 min (1 h)"])
         self.btn_run_cycles = QPushButton("▶ Aja syklianalyysi + hae ionosfääri")
         self.btn_run_cycles.setObjectName("PrimaryBtn")
@@ -5512,7 +5526,7 @@ class PpkStudioWindow(QMainWindow):
 
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
-        self.cmb_mb_weight = QComboBox()
+        self.cmb_mb_weight = NoWheelComboBox()
         self.cmb_mb_weight.addItems(
             [
                 "FIX% / (d² · σ²) (Suositeltu)",
@@ -5521,7 +5535,7 @@ class PpkStudioWindow(QMainWindow):
                 "Tasapaino (keskiarvo)",
             ]
         )
-        self.cmb_mb_atmo = QComboBox()
+        self.cmb_mb_atmo = NoWheelComboBox()
         self.cmb_mb_atmo.addItems(
             [
                 "Auto-vertailu (valitse paras per asema)",
@@ -5533,7 +5547,7 @@ class PpkStudioWindow(QMainWindow):
                 "Pitkä (est-stec + est-ztd)",
             ]
         )
-        self.cmb_mb_products = QComboBox()
+        self.cmb_mb_products = NoWheelComboBox()
         self.cmb_mb_products.addItems(
             [
                 "Broadcast (vakio)",
@@ -5541,11 +5555,11 @@ class PpkStudioWindow(QMainWindow):
                 "Final (.sp3 + IONEX, auto)",
             ]
         )
-        self.cmb_mb_freq = QComboBox()
+        self.cmb_mb_freq = NoWheelComboBox()
         self.cmb_mb_freq.addItems(["l1+l2", "l1+l2+l5"])
-        self.cmb_mb_sys = QComboBox()
+        self.cmb_mb_sys = NoWheelComboBox()
         self.cmb_mb_sys.addItems(["G,E", "G,E,C", "G,R,E,C", "G", "G,R", "G,R,E"])
-        self.cmb_mb_posmode = QComboBox()
+        self.cmb_mb_posmode = NoWheelComboBox()
         self.cmb_mb_posmode.addItems(["static", "kinematic"])
         self.ed_mb_min_fix = QLineEdit("30")
         self.ed_mb_tr = QLineEdit()
