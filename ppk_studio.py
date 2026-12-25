@@ -119,6 +119,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_cycle_min": "30 min",
     "mb_rover_path": "",
     "mb_base_zips": [],
+    "mb_station_configs": [],
     "mb_swepos_min_km": "40",
     "mb_swepos_max_km": "100",
     "mb_ftp_year": str(dt.datetime.now(dt.timezone.utc).year),
@@ -189,43 +190,145 @@ def llh_to_ecef(lat_deg: float, lon_deg: float, h: float) -> Tuple[float, float,
     return x, y, z
 
 
-_ATX_ANTENNA_CACHE: Dict[str, set[str]] = {}
+_ATX_ANTENNA_CACHE: Dict[Tuple[str, int], Dict[str, set[str]]] = {}
+
+
+def _atx_antennas_freqs(atx_path: Optional[str]) -> Dict[str, set[str]]:
+    """Return mapping of normalized antenna name -> set of calibrated ANTEX frequency codes (e.g. G01, G02, G05)."""
+    if not atx_path:
+        return {}
+    p = pathlib.Path(atx_path)
+    if not p.is_file():
+        return {}
+    try:
+        key = (str(p), p.stat().st_mtime_ns)
+    except OSError:
+        key = (str(p), 0)
+    if key not in _ATX_ANTENNA_CACHE:
+        ants: Dict[str, set[str]] = {}
+        cur_ant: Optional[str] = None
+        try:
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "TYPE / SERIAL NO" in line:
+                    cur_ant = " ".join(line[:20].split())
+                    ants.setdefault(cur_ant, set())
+                elif cur_ant and "START OF FREQUENCY" in line:
+                    fcode = line[:10].strip().upper()
+                    if fcode:
+                        ants[cur_ant].add(fcode)
+                elif "END OF ANTENNA" in line:
+                    cur_ant = None
+        except Exception:
+            pass
+        _ATX_ANTENNA_CACHE[key] = ants
+    return _ATX_ANTENNA_CACHE[key]
 
 
 def _atx_antennas_set(atx_path: Optional[str]) -> set[str]:
-    if not atx_path or not pathlib.Path(atx_path).is_file():
-        return set()
-    if atx_path not in _ATX_ANTENNA_CACHE:
-        ants: set[str] = set()
-        try:
-            for line in pathlib.Path(atx_path).read_text(encoding="utf-8", errors="replace").splitlines():
-                if "TYPE / SERIAL NO" in line:
-                    ants.add(" ".join(line[:20].split()))
-        except Exception:
-            pass
-        _ATX_ANTENNA_CACHE[atx_path] = ants
-    return _ATX_ANTENNA_CACHE[atx_path]
+    return set(_atx_antennas_freqs(atx_path).keys())
 
 
-def check_antenna_in_atx(ant_type: str, atx_path: Optional[str]) -> Dict[str, str]:
-    """Check whether an antenna (model + radome) exists in the loaded ANTEX (.atx) file."""
+def check_antenna_in_atx(ant_type: str, atx_path: Optional[str]) -> Dict[str, Any]:
+    """Check whether an antenna (model + radome) exists in the loaded ANTEX (.atx) file and list its frequencies."""
     norm = " ".join((ant_type or "").split())
     if not norm or norm.upper() in ("*", "NONE", "NONE NONE", "ADVNULLANTENNA"):
-        return {"status": "uncalibrated", "ant": norm or "NONE", "matched": ""}
+        return {"status": "uncalibrated", "ant": norm or "NONE", "matched": "", "has_g05": True}
     if not atx_path or not pathlib.Path(atx_path).is_file():
-        return {"status": "no_atx", "ant": norm, "matched": ""}
-    ants = _atx_antennas_set(atx_path)
-    if norm in ants:
-        return {"status": "exact", "ant": norm, "matched": norm}
+        return {"status": "no_atx", "ant": norm, "matched": "", "has_g05": True}
+    ant_freqs = _atx_antennas_freqs(atx_path)
+    if norm in ant_freqs:
+        return {"status": "exact", "ant": norm, "matched": norm, "has_g05": "G05" in ant_freqs[norm]}
     parts = norm.split()
     model = parts[0]
     radome_none = f"{model} NONE"
-    if radome_none in ants:
-        return {"status": "radome_fallback", "ant": norm, "matched": radome_none}
-    for a in ants:
+    if radome_none in ant_freqs:
+        return {"status": "radome_fallback", "ant": norm, "matched": radome_none, "has_g05": "G05" in ant_freqs[radome_none]}
+    for a, freqs in ant_freqs.items():
         if a.startswith(model + " ") or a == model:
-            return {"status": "radome_fallback", "ant": norm, "matched": a}
-    return {"status": "missing", "ant": norm, "matched": ""}
+            return {"status": "radome_fallback", "ant": norm, "matched": a, "has_g05": "G05" in freqs}
+    return {"status": "missing", "ant": norm, "matched": "", "has_g05": True}
+
+
+def _detect_gps_l2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
+    """
+    Detect when a RINEX 3.x OBS file lists a higher-priority GPS L2 signal (e.g. C2P)
+    that is mostly empty while another L2 signal (e.g. C2W/C2X) is populated, and
+    return '-GL2<code>' (e.g. '-GL2W') so RTKLIB reads actual L2 observations.
+    """
+    if not obs_path or not pathlib.Path(obs_path).is_file():
+        return ""
+    rtklib_l2_pri = "CPYWMNDLSX"
+    try:
+        with pathlib.Path(obs_path).open("r", encoding="utf-8", errors="ignore") as f:
+            ver = 3.0
+            g_types: List[str] = []
+            cur_sys = ""
+            n_expected = 0
+            in_body = False
+            epochs = 0
+            counts: Dict[str, int] = {}
+            c_idx: Dict[str, int] = {}
+            l_idx: Dict[str, int] = {}
+            l2_codes: List[str] = []
+
+            for line in f:
+                if not in_body:
+                    lbl = line[60:80]
+                    if "RINEX VERSION / TYPE" in lbl:
+                        try:
+                            ver = float(line[:9].strip())
+                        except ValueError:
+                            ver = 3.0
+                    elif "SYS / # / OBS TYPES" in lbl:
+                        s_ch = line[0]
+                        if s_ch != " ":
+                            cur_sys = s_ch
+                            try:
+                                n_expected = int(line[3:6].strip())
+                            except ValueError:
+                                n_expected = 0
+                        if cur_sys == "G":
+                            tokens = line[7:60].split()
+                            g_types.extend(tokens)
+                            if len(g_types) >= n_expected:
+                                cur_sys = ""
+                    elif "END OF HEADER" in lbl:
+                        if ver < 3.0 or not g_types:
+                            return ""
+                        c_idx = {t[2]: i for i, t in enumerate(g_types) if len(t) == 3 and t[:2] == "C2"}
+                        l_idx = {t[2]: i for i, t in enumerate(g_types) if len(t) == 3 and t[:2] == "L2"}
+                        l2_codes = [ch for ch in rtklib_l2_pri if ch in c_idx and ch in l_idx]
+                        if len(l2_codes) < 2:
+                            return ""
+                        counts = {ch: 0 for ch in l2_codes}
+                        in_body = True
+                    continue
+
+                if line.startswith(">"):
+                    epochs += 1
+                    if epochs > 15:
+                        break
+                    continue
+                if not line.startswith("G"):
+                    continue
+                for ch in l2_codes:
+                    ic, il = c_idx[ch], l_idx[ch]
+                    sc = line[3 + ic * 16 : 3 + ic * 16 + 14].strip()
+                    sl = line[3 + il * 16 : 3 + il * 16 + 14].strip()
+                    if sc and sl:
+                        counts[ch] += 1
+
+            if not l2_codes:
+                return ""
+            top_hdr = l2_codes[0]  # highest RTKLIB priority in header
+            top_cnt = counts.get(top_hdr, 0)
+            best_code = max(l2_codes, key=lambda ch: (counts.get(ch, 0), ch == "W"))
+            best_cnt = counts.get(best_code, 0)
+            if best_code != top_hdr and best_cnt > 0 and (top_cnt == 0 or top_cnt < 0.5 * best_cnt):
+                return f"-GL2{best_code}"
+    except Exception:
+        return ""
+    return ""
 
 
 def _detect_local_frame(base_obs: pathlib.Path, base_hdr: Dict[str, Any]) -> Optional[str]:
@@ -2241,6 +2344,12 @@ def _prepare_ppk_inputs(
             )
         elif base_ant_chk["status"] == "no_atx":
             emit("⚠ VAROITUS: Antennikalibrointitiedostoa (.atx) ei löydy! Tukiaseman PCO/PCV jää pois.")
+        if "l5" in freq_opt.lower() and base_ant_chk["status"] in ("exact", "radome_fallback") and not base_ant_chk.get("has_g05", True):
+            emit(
+                f"⚠ VAROITUS: Tukiaseman antennilta '{base_ant_chk['matched']}' puuttuu G05 (L5/E5a) -kalibrointi "
+                f"tiedostosta {pathlib.Path(atx_path).name}! Tilassa {freq_opt} tämä voi aiheuttaa 10–20 cm korkeusvirheen "
+                f"(suositus: käytä l1+l2 tai valitse tukiasema, jolla on G05-kalibrointi)."
+            )
 
         rov_ant_chk = check_antenna_in_atx(rover_ant_type, atx_path)
         if rov_ant_chk["status"] == "missing":
@@ -2251,6 +2360,11 @@ def _prepare_ppk_inputs(
             emit(
                 f"⚠ HUOM: Roverin antennikupua '{rov_ant_chk['ant']}' ei löydy .atx-tiedostosta -> "
                 f"käytetään mallia '{rov_ant_chk['matched']}'."
+            )
+        if "l5" in freq_opt.lower() and rov_ant_chk["status"] in ("exact", "radome_fallback") and not rov_ant_chk.get("has_g05", True):
+            emit(
+                f"⚠ VAROITUS: Roverin antennilta '{rov_ant_chk['matched']}' puuttuu G05 (L5/E5a) -kalibrointi! "
+                f"Tilassa {freq_opt} tämä voi aiheuttaa merkittävän korkeusvirheen (käytä l1+l2)."
             )
 
     frame_transform: Optional[Dict[str, Any]] = None
@@ -2292,6 +2406,13 @@ def _prepare_ppk_inputs(
                 (float(r_xyz_v[0]), float(r_xyz_v[1]), float(r_xyz_v[2])),
                 ref_xyz, log_cb=emit,
             )
+
+    rov_rnxopt = _detect_gps_l2_rnxopt(rover_obs)
+    base_rnxopt = _detect_gps_l2_rnxopt(base_obs)
+    if rov_rnxopt:
+        emit(f"[RINEX] Rover GPS L2: ensisijainen L2-koodi tyhjä -> asetetaan misc-rnxopt1={rov_rnxopt}")
+    if base_rnxopt:
+        emit(f"[RINEX] Tukiasema GPS L2: ensisijainen L2-koodi tyhjä -> asetetaan misc-rnxopt2={base_rnxopt}")
 
     conf_path = job_dir / "ppk.conf"
     conf_lines = [
@@ -2360,6 +2481,8 @@ def _prepare_ppk_inputs(
         "ant2-antdele       =0",
         "ant2-antdeln       =0",
         "ant2-antdelu       =0",
+        f"misc-rnxopt1       ={rov_rnxopt}",
+        f"misc-rnxopt2       ={base_rnxopt}",
         f"file-satantfile    ={sat_atx_path or ''}",
         f"file-rcvantfile    ={atx_path or ''}",
         f"file-vmffile       ={vmf_file or ''}",
@@ -3422,10 +3545,27 @@ def run_multibase_network_job(
     if not rover_raw.is_file():
         raise FileNotFoundError(f"Rover-tiedostoa ei löydy: {rover_raw}")
 
-    base_zips = [pathlib.Path(p.strip()).expanduser() for p in params.get("base_zips", []) if p.strip()]
-    if not base_zips:
-        raise ValueError("Lisää vähintään yksi tukiaseman MML .zip-, SWEPOS-kansio- tai RINEX-tiedosto.")
-    for zp in base_zips:
+    raw_sc = params.get("station_configs")
+    station_cfgs: List[Dict[str, Any]] = []
+    if isinstance(raw_sc, list) and raw_sc:
+        for item in raw_sc:
+            if not isinstance(item, dict):
+                continue
+            if not bool(item.get("enabled", True)):
+                continue
+            p_str = str(item.get("path") or "").strip()
+            if p_str:
+                station_cfgs.append(dict(item, path=p_str))
+    else:
+        for p in params.get("base_zips", []):
+            p_str = str(p).strip()
+            if p_str:
+                station_cfgs.append({"path": p_str, "enabled": True})
+
+    if not station_cfgs:
+        raise ValueError("Lisää ja valitse käyttöön vähintään yksi tukiaseman MML .zip-, SWEPOS-kansio- tai RINEX-tiedosto.")
+    for item in station_cfgs:
+        zp = pathlib.Path(item["path"]).expanduser()
         if not zp.exists():
             raise FileNotFoundError(f"Tukiasemapakettia tai kansiota ei löydy: {zp}")
 
@@ -3457,11 +3597,12 @@ def run_multibase_network_job(
     emit(f"Rover valmis: {rover_obs.name} ({rover_hdr.get('first_obs') or '?'} -> {rover_hdr.get('last_obs') or '?'})")
 
     # Unpack all base packages first and group observation files by station marker_name
-    station_groups: List[Tuple[str, str, List[str], List[str]]] = []
+    station_groups: List[Tuple[str, str, List[str], List[str], Dict[str, Any]]] = []
     global_navs: List[str] = []
-    for idx, zp in enumerate(base_zips, start=1):
+    for idx, st_cfg in enumerate(station_cfgs, start=1):
+        zp = pathlib.Path(st_cfg["path"]).expanduser()
         if zp.is_dir():
-            emit(f"--- [{idx}/{len(base_zips)}] Luetaan tukiasemakansio: {zp.name} ---")
+            emit(f"--- [{idx}/{len(station_cfgs)}] Luetaan tukiasemakansio: {zp.name} ---")
             plain = [
                 p
                 for p in sorted(zp.iterdir())
@@ -3486,7 +3627,7 @@ def run_multibase_network_job(
             nav_list = list(dict.fromkeys(nav_list))
             global_navs.extend(nav_list)
         else:
-            emit(f"--- [{idx}/{len(base_zips)}] Puretaan tukiasemapaketti: {zp.name} ---")
+            emit(f"--- [{idx}/{len(station_cfgs)}] Puretaan tukiasemapaketti: {zp.name} ---")
             unpack_dir = net_dir / "bases" / f"{idx:02d}_{zp.stem}"
             prepared = prepare_rinex_file(zp, unpack_dir)
             obs_list = [p for p in prepared if not is_ignored_file(p) and not is_nav_file(p)]
@@ -3501,18 +3642,27 @@ def run_multibase_network_job(
             mk = (hdr.get("marker_name") or op.stem[:4] or zp.stem).strip()
             by_marker.setdefault(mk, []).append(str(op))
         for mk, o_files in by_marker.items():
-            station_groups.append((mk, zp.name, o_files, nav_list))
+            station_groups.append((mk, zp.name, o_files, nav_list, st_cfg))
 
     atmo_req = str(params.get("atmo_mode") or "Auto-vertailu (valitse paras per asema)")
     products_req = str(params.get("products_mode") or "Broadcast (vakio)")
     freq_req = str(params.get("frequency") or "l1+l2").strip().lower()
+    sys_req = str(params.get("systems") or "G,E")
     pos_req = str(params.get("posmode") or "static").strip().lower()
+    mask_req = str(params.get("elev_mask") or "15")
+    dh_req = float(params.get("extra_delta_h") or 0.0)
+    use_atx_req = bool(params.get("use_atx", True))
     min_fix = float(params.get("min_fix_pct") or 30.0)
 
     use_vmf3 = bool(params.get("use_vmf3", False))
-    # Pre-download Rapid/Final SP3 + IONEX once for all stations if selected
-    extra_products: List[str] = []
-    if products_req.startswith("Rapid") or products_req.startswith("Final"):
+    all_prod_modes = [products_req] + [str(sc.get("products_mode") or "") for sc in station_cfgs]
+    need_rapid = any(m.startswith("Rapid") for m in all_prod_modes if m)
+    need_final = any(m.startswith("Final") for m in all_prod_modes if m)
+    need_any_vmf3 = use_vmf3 or any(sc.get("use_vmf3") is True for sc in station_cfgs)
+
+    # Pre-download Rapid/Final SP3 + IONEX once if either global or any station needs them
+    products_by_tag: Dict[str, List[str]] = {"rapid": [], "final": []}
+    if need_rapid or need_final:
         t1_s, t2_s = rover_hdr.get("first_obs"), rover_hdr.get("last_obs")
         if t1_s and t2_s:
             t1 = dt.datetime.strptime(t1_s, "%Y-%m-%d %H:%M:%S")
@@ -3522,12 +3672,14 @@ def run_multibase_network_job(
             prod_date = dt.datetime.strptime(t1_s, "%Y-%m-%d %H:%M:%S").date()
         else:
             prod_date = dt.datetime.now(dt.timezone.utc).date()
-        dl_prod = download_precise_products(
-            prod_date, "Final" if products_req.startswith("Final") else "Rapid", log_cb=emit
-        )
-        extra_products = dl_prod["sp3_files"] + dl_prod["inx_files"]
+        if need_rapid:
+            dl_prod = download_precise_products(prod_date, "Rapid", log_cb=emit)
+            products_by_tag["rapid"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
+        if need_final:
+            dl_prod = download_precise_products(prod_date, "Final", log_cb=emit)
+            products_by_tag["final"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
 
-    if use_vmf3:
+    if need_any_vmf3:
         t1_s, t2_s = rover_hdr.get("first_obs"), rover_hdr.get("last_obs")
         vt1 = dt.datetime.strptime(t1_s, "%Y-%m-%d %H:%M:%S") if t1_s else dt.datetime.now(dt.timezone.utc)
         vt2 = dt.datetime.strptime(t2_s, "%Y-%m-%d %H:%M:%S") if t2_s else vt1
@@ -3548,15 +3700,37 @@ def run_multibase_network_job(
             f"Rinnakkaislaskenta: {len(station_groups)} asemaa yhtä aikaa ({max_par_workers} ydintä, 1 yhtenäinen kaari / asema)."
         )
 
-    def _solve_one_station(task: Tuple[int, str, str, List[str], List[str]]) -> Optional[Tuple[int, Dict[str, Any]]]:
-        s_idx, st_name, src_name, obs_files, nav_list = task
-        use_navs = list(dict.fromkeys((nav_list or global_navs) + extra_products))
+    def _solve_one_station(task: Tuple[int, str, str, List[str], List[str], Dict[str, Any]]) -> Optional[Tuple[int, Dict[str, Any]]]:
+        s_idx, st_name, src_name, obs_files, nav_list, st_cfg = task
+        st_products = str(st_cfg.get("products_mode") or "").strip() or products_req
+        if st_products.startswith("Final"):
+            st_extra = products_by_tag.get("final", [])
+        elif st_products.startswith("Rapid"):
+            st_extra = products_by_tag.get("rapid", [])
+        else:
+            st_extra = []
+
+        st_atmo = str(st_cfg.get("atmo_mode") or "").strip() or atmo_req
+        st_freq = (str(st_cfg.get("frequency") or "").strip() or freq_req).lower()
+        st_sys = str(st_cfg.get("systems") or "").strip() or sys_req
+        st_pos = (str(st_cfg.get("posmode") or "").strip() or pos_req).lower()
+        st_mask = str(st_cfg.get("elev_mask") or "").strip() or mask_req
+        st_vmf3 = st_cfg["use_vmf3"] if st_cfg.get("use_vmf3") is not None else use_vmf3
+        st_atx = st_cfg["use_atx"] if st_cfg.get("use_atx") is not None else use_atx_req
+        st_dh_raw = str(st_cfg.get("extra_delta_h") or "").strip()
+        st_dh = float(st_dh_raw) if st_dh_raw else dh_req
+
+        use_navs = list(dict.fromkeys((nav_list or global_navs) + st_extra))
         if not use_navs:
             emit(f"  [VAROITUS] Asemalle {st_name} ei löytynyt navigointitiedostoa; ohitetaan.")
             return None
         safe_st = re.sub(r"[^A-Za-z0-9._-]+", "_", st_name).strip("_") or f"sta{s_idx}"
         sta_job_dir = net_dir / "stations" / f"{s_idx:02d}_{safe_st}"
-        emit(f"--- [{s_idx}/{len(station_groups)}] Käynnistetään tukiasema: {st_name} ({len(obs_files)} obs, freq={freq_req}, ytimet={per_station_cores}) ---")
+        emit(
+            f"--- [{s_idx}/{len(station_groups)}] Käynnistetään tukiasema: {st_name} "
+            f"({len(obs_files)} obs, sys={st_sys}, freq={st_freq}, mask={st_mask}°, mode={st_pos}, "
+            f"vmf3={'on' if st_vmf3 else 'off'}, atx={'on' if st_atx else 'off'}, ytimet={per_station_cores}) ---"
+        )
         base_ppk = {
             "job_dir": str(sta_job_dir),
             "reuse_converted": {
@@ -3564,23 +3738,23 @@ def run_multibase_network_job(
                 "base_obs_list": obs_files,
                 "nav_list": use_navs,
             },
-            "systems": params.get("systems") or "G,E",
-            "products_mode": products_req,
-            "frequency": freq_req,
-            "posmode": pos_req,
+            "systems": st_sys,
+            "products_mode": st_products,
+            "frequency": st_freq,
+            "posmode": st_pos,
             "cores_mode": per_station_cores,
-            "elev_mask": params.get("elev_mask") or "15",
-            "extra_delta_h": float(params.get("extra_delta_h") or 0.0),
+            "elev_mask": st_mask,
+            "extra_delta_h": st_dh,
             "apply_delta_h": bool(params.get("apply_delta_h", True)),
             "auto_frame": bool(params.get("auto_frame", True)),
-            "use_atx": bool(params.get("use_atx", True)),
+            "use_atx": st_atx,
             "atx_path": params.get("atx_path") or "",
-            "use_vmf3": use_vmf3,
+            "use_vmf3": st_vmf3,
         }
         sta_cb = (lambda line, _n=st_name: emit(f"[{_n}] {line}")) if parallel_stations > 1 else cb
         try:
-            if atmo_req.startswith("Auto-vertailu"):
-                has_inx_here = any(is_ionex_file(pathlib.Path(x)) for x in extra_products)
+            if st_atmo.startswith("Auto-vertailu"):
+                has_inx_here = any(is_ionex_file(pathlib.Path(x)) for x in st_extra)
                 candidates_atmo = ["Lyhyt (brdc + saas)"]
                 if has_inx_here:
                     candidates_atmo.append("IONEX (ionex-tec + saas)")
@@ -3618,19 +3792,20 @@ def run_multibase_network_job(
                 atmo_note = f"{best_label} ({' / '.join(cmp_parts)})"
                 emit(f"  [Vertailu] {st_name} valinta: {atmo_note}")
             else:
-                res = run_ppk_job(dict(base_ppk, atmo_mode=atmo_req), log_cb=sta_cb)
+                res = run_ppk_job(dict(base_ppk, atmo_mode=st_atmo), log_cb=sta_cb)
                 atmo_note = f"{res['ionoopt']}+{'vmf3' if res.get('vmf_used') else res['tropopt']}"
 
             sol = res["solution"]
+            param_note = f"{st_freq} · {st_sys} · {atmo_note}"
             emit(
                 f"✓ [{st_name}] Valmis ({res['baseline_km']:.1f} km): FIX={res['fix_pct']:.2f}% | "
-                f"H={sol['height']:.4f} m | {atmo_note}"
+                f"H={sol['height']:.4f} m | {param_note}"
             )
             return s_idx, {
                 "station": st_name,
                 "source": src_name,
                 "baseline_km": res["baseline_km"],
-                "atmo_used": atmo_note,
+                "atmo_used": param_note,
                 "fix_pct": res["fix_pct"],
                 "fix_epochs": res["fix_epochs"],
                 "total_epochs": res["total_epochs"],
@@ -3652,7 +3827,10 @@ def run_multibase_network_job(
             return None
 
     indexed_rows: List[Tuple[int, Dict[str, Any]]] = []
-    tasks = [(s_idx, st_name, src_name, obs_files, nav_list) for s_idx, (st_name, src_name, obs_files, nav_list) in enumerate(station_groups, start=1)]
+    tasks = [
+        (s_idx, st_name, src_name, obs_files, nav_list, st_cfg)
+        for s_idx, (st_name, src_name, obs_files, nav_list, st_cfg) in enumerate(station_groups, start=1)
+    ]
     if max_par_workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_par_workers) as pool:
             futs = [pool.submit(_solve_one_station, t) for t in tasks]
@@ -3688,6 +3866,9 @@ def run_multibase_network_job(
     wz = sum(r["z"] * (raw_weights[id(r)] / w_sum) for r in accepted)
     wlat, wlon, wh = ecef_to_llh(wx, wy, wz)
 
+    has_rov_xyz = bool(rover_hdr.get("approx_xyz") and any(abs(v) > 1.0 for v in rover_hdr["approx_xyz"]))
+    rx_hdr, ry_hdr, rz_hdr = rover_hdr["approx_xyz"] if has_rov_xyz else (0.0, 0.0, 0.0)
+
     for r in rows:
         if id(r) in raw_weights:
             r["accepted"] = True
@@ -3699,6 +3880,28 @@ def run_multibase_network_job(
         r["de_mm"] = round(de_m * 1000.0, 2)
         r["dn_mm"] = round(dn_m * 1000.0, 2)
         r["du_mm"] = round(du_m * 1000.0, 2)
+        if has_rov_xyz:
+            rde_m, rdn_m, rdu_m = ecef_diff_to_enu(rx_hdr, ry_hdr, rz_hdr, r["x"], r["y"], r["z"])
+            r["rov_de_mm"] = round(rde_m * 1000.0, 2)
+            r["rov_dn_mm"] = round(rdn_m * 1000.0, 2)
+            r["rov_du_mm"] = round(rdu_m * 1000.0, 2)
+        else:
+            r["rov_de_mm"] = None
+            r["rov_dn_mm"] = None
+            r["rov_du_mm"] = None
+
+    enu_vs_rov = None
+    if has_rov_xyz:
+        w_de, w_dn, w_du = ecef_diff_to_enu(rx_hdr, ry_hdr, rz_hdr, wx, wy, wz)
+        enu_vs_rov = {
+            "e_mm": round(w_de * 1000.0, 2),
+            "n_mm": round(w_dn * 1000.0, 2),
+            "u_mm": round(w_du * 1000.0, 2),
+        }
+        emit(
+            f"[Rover] Otsikon lähettämä sijainti ({rx_hdr:.4f}, {ry_hdr:.4f}, {rz_hdr:.4f}) | "
+            f"Painotetun tuloksen ero roveriin E/N/U = {enu_vs_rov['e_mm']:+.1f} / {enu_vs_rov['n_mm']:+.1f} / {enu_vs_rov['u_mm']:+.1f} mm"
+        )
 
     spread_e = round(max(r["de_mm"] for r in accepted) - min(r["de_mm"] for r in accepted), 2)
     spread_n = round(max(r["dn_mm"] for r in accepted) - min(r["dn_mm"] for r in accepted), 2)
@@ -3730,6 +3933,7 @@ def run_multibase_network_job(
             "lon": wlon,
             "height": wh,
         },
+        "enu_diff_vs_rover_header_mm": enu_vs_rov,
         "rows": rows,
     }
 
@@ -4920,17 +5124,36 @@ class PpkStudioWindow(QMainWindow):
         il.addWidget(mb_src_tabs)
 
         list_hdr = QHBoxLayout()
-        list_hdr.addWidget(QLabel("Laskentaan otettavat tukiasemat (.zip / SWEPOS-kansio / RINEX, yksi per rivi):"))
+        list_hdr.addWidget(QLabel("Tukiasemat & asemakohtaiset parametrit ('<Oletus>' käyttää yläpuolen yleisasetuksia):"))
+        b_copy_defs = QPushButton("📋 Kopioi yleisasetukset riveille")
+        b_copy_defs.setToolTip("Kopioi yllä valitut yleisasetukset jokaiselle tukiasemariville erikseen muokattavaksi")
+        b_copy_defs.clicked.connect(self._copy_mb_defaults_to_rows)
+        b_reset_defs = QPushButton("↺ Palauta <Oletus>")
+        b_reset_defs.setToolTip("Palauttaa kaikkien asemien parametrit käyttämään yllä olevia yleisasetuksia")
+        b_reset_defs.clicked.connect(self._reset_mb_rows_to_default)
         b_clr_zips = QPushButton("Tyhjennä tukiasemalista")
-        b_clr_zips.clicked.connect(lambda: (self.txt_mb_zips.clear(), self._save_ui_to_config()))
+        b_clr_zips.clicked.connect(self._clear_mb_station_rows)
         list_hdr.addStretch(1)
+        list_hdr.addWidget(b_copy_defs)
+        list_hdr.addWidget(b_reset_defs)
         list_hdr.addWidget(b_clr_zips)
         il.addLayout(list_hdr)
 
-        self.txt_mb_zips = QTextEdit()
-        self.txt_mb_zips.setPlaceholderText("Tukiasemien .zip-polut tai ladatut SWEPOS-kansiot (yksi per rivi)...")
-        self.txt_mb_zips.setMaximumHeight(95)
-        il.addWidget(self.txt_mb_zips)
+        self.tbl_mb_stations = QTableWidget(0, 11)
+        self.tbl_mb_stations.setHorizontalHeaderLabels(
+            ["Käytä", "Tukiasema / Paketti", "Radat", "Atmosfääri", "Taajuudet", "Konstell.", "Tila", "Maski (°)", "VMF3", ".atx", "Poista"]
+        )
+        hdr_st = self.tbl_mb_stations.horizontalHeader()
+        hdr_st.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr_st.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        col_widths = {0: 52, 2: 140, 3: 185, 4: 92, 5: 92, 6: 92, 7: 68, 8: 82, 9: 82, 10: 54}
+        for c_i, cw in col_widths.items():
+            self.tbl_mb_stations.setColumnWidth(c_i, cw)
+        self.tbl_mb_stations.verticalHeader().setDefaultSectionSize(32)
+        self.tbl_mb_stations.verticalHeader().setVisible(False)
+        self.tbl_mb_stations.setAlternatingRowColors(True)
+        self.tbl_mb_stations.setMinimumHeight(185)
+        il.addWidget(self.tbl_mb_stations)
 
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
@@ -5084,9 +5307,9 @@ class PpkStudioWindow(QMainWindow):
         cgrid.addWidget(self.btn_mb_copy_llh, 1, 2)
         rl.addLayout(cgrid)
 
-        self.tbl_mb = QTableWidget(0, 10)
+        self.tbl_mb = QTableWidget(0, 11)
         self.tbl_mb.setHorizontalHeaderLabels(
-            ["Asema", "Kantaväli", "Atmosfääri", "FIX-%", "Std 3D (mm)", "Paino (%)", "Lat", "Lon", "H (m)", "Ero E/N/U (mm)"]
+            ["Asema", "Kantaväli", "Atmosfääri", "FIX-%", "Std 3D (mm)", "Paino (%)", "Lat", "Lon", "H (m)", "Ero verkkoon E/N/U (mm)", "Ero roveriin E/N/U (mm)"]
         )
         self.tbl_mb.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.tbl_mb.setAlternatingRowColors(True)
@@ -5268,6 +5491,7 @@ class PpkStudioWindow(QMainWindow):
         )
         self.cmb_freq = NoWheelComboBox()
         self.cmb_freq.addItems(["l1+l2", "l1+l2+l5"])
+        self.cmb_freq.currentTextChanged.connect(lambda _t: self._update_base_summary())
         self.cmb_posmode = NoWheelComboBox()
         self.cmb_posmode.addItems(["static", "kinematic"])
         self.cmb_cores = NoWheelComboBox()
@@ -5679,17 +5903,36 @@ class PpkStudioWindow(QMainWindow):
         il.addWidget(mb_src_tabs)
 
         list_hdr = QHBoxLayout()
-        list_hdr.addWidget(QLabel("Laskentaan otettavat tukiasemat (.zip / SWEPOS-kansio / RINEX, yksi per rivi):"))
+        list_hdr.addWidget(QLabel("Tukiasemat & asemakohtaiset parametrit ('<Oletus>' käyttää yläpuolen yleisasetuksia):"))
+        b_copy_defs = QPushButton("📋 Kopioi yleisasetukset riveille")
+        b_copy_defs.setToolTip("Kopioi yllä valitut yleisasetukset jokaiselle tukiasemariville erikseen muokattavaksi")
+        b_copy_defs.clicked.connect(self._copy_mb_defaults_to_rows)
+        b_reset_defs = QPushButton("↺ Palauta <Oletus>")
+        b_reset_defs.setToolTip("Palauttaa kaikkien asemien parametrit käyttämään yllä olevia yleisasetuksia")
+        b_reset_defs.clicked.connect(self._reset_mb_rows_to_default)
         b_clr_zips = QPushButton("Tyhjennä tukiasemalista")
-        b_clr_zips.clicked.connect(lambda: (self.txt_mb_zips.clear(), self._save_ui_to_config()))
+        b_clr_zips.clicked.connect(self._clear_mb_station_rows)
         list_hdr.addStretch(1)
+        list_hdr.addWidget(b_copy_defs)
+        list_hdr.addWidget(b_reset_defs)
         list_hdr.addWidget(b_clr_zips)
         il.addLayout(list_hdr)
 
-        self.txt_mb_zips = QTextEdit()
-        self.txt_mb_zips.setPlaceholderText("Tukiasemien .zip-polut tai ladatut SWEPOS-kansiot (yksi per rivi)...")
-        self.txt_mb_zips.setMaximumHeight(95)
-        il.addWidget(self.txt_mb_zips)
+        self.tbl_mb_stations = QTableWidget(0, 11)
+        self.tbl_mb_stations.setHorizontalHeaderLabels(
+            ["Käytä", "Tukiasema / Paketti", "Radat", "Atmosfääri", "Taajuudet", "Konstell.", "Tila", "Maski (°)", "VMF3", ".atx", "Poista"]
+        )
+        hdr_st = self.tbl_mb_stations.horizontalHeader()
+        hdr_st.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr_st.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        col_widths = {0: 52, 2: 140, 3: 185, 4: 92, 5: 92, 6: 92, 7: 68, 8: 82, 9: 82, 10: 54}
+        for c_i, cw in col_widths.items():
+            self.tbl_mb_stations.setColumnWidth(c_i, cw)
+        self.tbl_mb_stations.verticalHeader().setDefaultSectionSize(32)
+        self.tbl_mb_stations.verticalHeader().setVisible(False)
+        self.tbl_mb_stations.setAlternatingRowColors(True)
+        self.tbl_mb_stations.setMinimumHeight(185)
+        il.addWidget(self.tbl_mb_stations)
 
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
@@ -5843,9 +6086,9 @@ class PpkStudioWindow(QMainWindow):
         cgrid.addWidget(self.btn_mb_copy_llh, 1, 2)
         rl.addLayout(cgrid)
 
-        self.tbl_mb = QTableWidget(0, 10)
+        self.tbl_mb = QTableWidget(0, 11)
         self.tbl_mb.setHorizontalHeaderLabels(
-            ["Asema", "Kantaväli", "Atmosfääri", "FIX-%", "Std 3D (mm)", "Paino (%)", "Lat", "Lon", "H (m)", "Ero E/N/U (mm)"]
+            ["Asema", "Kantaväli", "Atmosfääri", "FIX-%", "Std 3D (mm)", "Paino (%)", "Lat", "Lon", "H (m)", "Ero verkkoon E/N/U (mm)", "Ero roveriin E/N/U (mm)"]
         )
         self.tbl_mb.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.tbl_mb.setAlternatingRowColors(True)
@@ -5940,7 +6183,16 @@ class PpkStudioWindow(QMainWindow):
         self.ed_mb_max_km.setText(str(c.get("mb_swepos_max_km", "100")))
         self.ed_mb_year.setText(str(c.get("mb_ftp_year", c.get("ftp_year", dt.datetime.now(dt.timezone.utc).year))))
         self.ed_mb_doy.setText(str(c.get("mb_ftp_doy", "")))
-        self.txt_mb_zips.setPlainText("\n".join(c.get("mb_base_zips", [])))
+        self._clear_mb_station_rows(save=False)
+        mb_sc = c.get("mb_station_configs")
+        if isinstance(mb_sc, list) and mb_sc:
+            for item in mb_sc:
+                if isinstance(item, dict) and str(item.get("path") or "").strip():
+                    self._add_mb_station_row(item, save=False)
+        else:
+            for p_str in c.get("mb_base_zips", []):
+                if str(p_str).strip():
+                    self._add_mb_station_row({"path": str(p_str).strip(), "enabled": True}, save=False)
         idx_mbw = self.cmb_mb_weight.findText(c.get("mb_weight_mode", "FIX% / (d² · σ²) (Suositeltu)"))
         if idx_mbw >= 0:
             self.cmb_mb_weight.setCurrentIndex(idx_mbw)
@@ -6063,7 +6315,8 @@ class PpkStudioWindow(QMainWindow):
                 "mb_swepos_max_km": self.ed_mb_max_km.text().strip(),
                 "mb_ftp_year": self.ed_mb_year.text().strip(),
                 "mb_ftp_doy": self.ed_mb_doy.text().strip(),
-                "mb_base_zips": [l.strip() for l in self.txt_mb_zips.toPlainText().splitlines() if l.strip()],
+                "mb_station_configs": self._get_mb_station_configs(),
+                "mb_base_zips": [sc["path"] for sc in self._get_mb_station_configs()],
                 "mb_weight_mode": self.cmb_mb_weight.currentText(),
                 "mb_products": self.cmb_mb_products.currentText(),
                 "mb_atmo": self.cmb_mb_atmo.currentText(),
@@ -6336,10 +6589,17 @@ class PpkStudioWindow(QMainWindow):
                 warn_txt = f"  |  ⚠ VAROITUS: Antennia '{chk['ant']}' ei löydy .atx-tiedostosta!"
                 self.lbl_base_summary.setStyleSheet("color: #b91c1c; font-weight: 600;")
             elif chk["status"] == "radome_fallback":
-                warn_txt = f"  |  ⚠ Kupua '{chk['ant']}' ei löydy .atx:stä (käytetään '{chk['matched']}')"
-                self.lbl_base_summary.setStyleSheet("color: #b45309; font-weight: 600;")
+                if "l5" in self.cmb_freq.currentText().lower() and not chk.get("has_g05", True):
+                    warn_txt = f"  |  ⚠ Kupua '{chk['ant']}' ei löydy; mallilta '{chk['matched']}' puuttuu G05 (suositus: l1+l2)"
+                    self.lbl_base_summary.setStyleSheet("color: #b91c1c; font-weight: 600;")
+                else:
+                    warn_txt = f"  |  ⚠ Kupua '{chk['ant']}' ei löydy .atx:stä (käytetään '{chk['matched']}')"
+                    self.lbl_base_summary.setStyleSheet("color: #b45309; font-weight: 600;")
             elif chk["status"] == "no_atx":
                 warn_txt = "  |  ⚠ .atx-tiedostoa ei löydy!"
+                self.lbl_base_summary.setStyleSheet("color: #b91c1c; font-weight: 600;")
+            elif "l5" in self.cmb_freq.currentText().lower() and not chk.get("has_g05", True):
+                warn_txt = f"  |  ⚠ Antennilta '{chk['matched']}' puuttuu G05 (L5/E5a) -> käytä l1+l2!"
                 self.lbl_base_summary.setStyleSheet("color: #b91c1c; font-weight: 600;")
             else:
                 self.lbl_base_summary.setStyleSheet("")
@@ -7433,26 +7693,211 @@ class PpkStudioWindow(QMainWindow):
         if paths:
             self._ingest_mb_zips(paths)
 
-    def _ingest_mb_zips(self, paths: List[str]) -> None:
-        existing = [l.strip() for l in self.txt_mb_zips.toPlainText().splitlines() if l.strip()]
-        seen = set(existing)
-        for p in paths:
-            if p.strip() and p.strip() not in seen:
-                existing.append(p.strip())
-                seen.add(p.strip())
-        self.txt_mb_zips.setPlainText("\n".join(existing))
+    def _add_mb_station_row(self, cfg: Dict[str, Any], save: bool = True) -> None:
+        p_str = str(cfg.get("path") or "").strip()
+        if not p_str:
+            return
+        r = self.tbl_mb_stations.rowCount()
+        self.tbl_mb_stations.insertRow(r)
+
+        chk = QCheckBox()
+        chk.setChecked(bool(cfg.get("enabled", True)))
+        chk.toggled.connect(lambda _c: self._save_ui_to_config())
+        chk_wrap = QWidget()
+        chk_lay = QHBoxLayout(chk_wrap)
+        chk_lay.setContentsMargins(0, 0, 0, 0)
+        chk_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        chk_lay.addWidget(chk)
+        self.tbl_mb_stations.setCellWidget(r, 0, chk_wrap)
+
+        p_obj = pathlib.Path(p_str)
+        name_item = QTableWidgetItem(p_obj.name or p_str)
+        name_item.setToolTip(p_str)
+        name_item.setData(Qt.ItemDataRole.UserRole, p_str)
+        name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        self.tbl_mb_stations.setItem(r, 1, name_item)
+
+        def _mk_cmb(items: List[str], val: str) -> NoWheelComboBox:
+            cmb = NoWheelComboBox()
+            cmb.addItems(items)
+            if val:
+                idx = cmb.findText(val)
+                if idx >= 0:
+                    cmb.setCurrentIndex(idx)
+            cmb.currentTextChanged.connect(lambda _t: self._save_ui_to_config())
+            return cmb
+
+        cmb_prod = _mk_cmb(
+            ["<Oletus>", "Broadcast (vakio)", "Rapid (.sp3 + IONEX, auto)", "Final (.sp3 + IONEX, auto)"],
+            str(cfg.get("products_mode") or ""),
+        )
+        cmb_atmo = _mk_cmb(
+            [
+                "<Oletus>",
+                "Auto-vertailu (valitse paras per asema)",
+                "Iono-free (dual-freq + saas)",
+                "Iono-free + ZTD (dual-freq + est-ztd)",
+                "IONEX (ionex-tec + saas)",
+                "Lyhyt (brdc + saas)",
+                "Auto",
+                "Pitkä (est-stec + est-ztd)",
+            ],
+            str(cfg.get("atmo_mode") or ""),
+        )
+        cmb_freq = _mk_cmb(["<Oletus>", "l1+l2", "l1+l2+l5"], str(cfg.get("frequency") or ""))
+        cmb_sys = _mk_cmb(["<Oletus>", "G,E", "G,E,C", "G,R,E,C", "G", "G,R", "G,R,E"], str(cfg.get("systems") or ""))
+        cmb_pos = _mk_cmb(["<Oletus>", "static", "kinematic"], str(cfg.get("posmode") or ""))
+
+        ed_mask = QLineEdit(str(cfg.get("elev_mask") or ""))
+        ed_mask.setPlaceholderText("oletus")
+        ed_mask.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ed_mask.editingFinished.connect(self._save_ui_to_config)
+
+        vmf_val = cfg.get("use_vmf3")
+        vmf_txt = "Päällä" if vmf_val is True else ("Pois" if vmf_val is False else "")
+        cmb_vmf = _mk_cmb(["<Oletus>", "Päällä", "Pois"], vmf_txt)
+
+        atx_val = cfg.get("use_atx")
+        atx_txt = "Päällä" if atx_val is True else ("Pois" if atx_val is False else "")
+        cmb_atx = _mk_cmb(["<Oletus>", "Päällä", "Pois"], atx_txt)
+
+        btn_del = QPushButton("✕")
+        btn_del.setToolTip("Poista tämä tukiasema listalta")
+        btn_del.clicked.connect(lambda _c=False, b=btn_del: self._remove_mb_station_by_btn(b))
+
+        self.tbl_mb_stations.setCellWidget(r, 2, cmb_prod)
+        self.tbl_mb_stations.setCellWidget(r, 3, cmb_atmo)
+        self.tbl_mb_stations.setCellWidget(r, 4, cmb_freq)
+        self.tbl_mb_stations.setCellWidget(r, 5, cmb_sys)
+        self.tbl_mb_stations.setCellWidget(r, 6, cmb_pos)
+        self.tbl_mb_stations.setCellWidget(r, 7, ed_mask)
+        self.tbl_mb_stations.setCellWidget(r, 8, cmb_vmf)
+        self.tbl_mb_stations.setCellWidget(r, 9, cmb_atx)
+        self.tbl_mb_stations.setCellWidget(r, 10, btn_del)
+
+        if save:
+            self._save_ui_to_config()
+
+    def _remove_mb_station_by_btn(self, btn: QPushButton) -> None:
+        for r in range(self.tbl_mb_stations.rowCount()):
+            if self.tbl_mb_stations.cellWidget(r, 10) is btn:
+                self.tbl_mb_stations.removeRow(r)
+                self._save_ui_to_config()
+                break
+
+    def _clear_mb_station_rows(self, save: bool = True) -> None:
+        self.tbl_mb_stations.setRowCount(0)
+        if save:
+            self._save_ui_to_config()
+
+    def _copy_mb_defaults_to_rows(self) -> None:
+        self.tbl_mb_stations.blockSignals(True)
+        vmf_txt = "Päällä" if self.chk_mb_vmf3.isChecked() else "Pois"
+        atx_txt = "Päällä" if self.chk_mb_use_atx.isChecked() else "Pois"
+        mask_txt = self.ed_mask.text().strip()
+        for r in range(self.tbl_mb_stations.rowCount()):
+            for col, target in [
+                (2, self.cmb_mb_products.currentText()),
+                (3, self.cmb_mb_atmo.currentText()),
+                (4, self.cmb_mb_freq.currentText()),
+                (5, self.cmb_mb_sys.currentText()),
+                (6, self.cmb_mb_posmode.currentText()),
+                (8, vmf_txt),
+                (9, atx_txt),
+            ]:
+                cmb = self.tbl_mb_stations.cellWidget(r, col)
+                if isinstance(cmb, QComboBox):
+                    idx = cmb.findText(target)
+                    if idx >= 0:
+                        cmb.setCurrentIndex(idx)
+            ed_m = self.tbl_mb_stations.cellWidget(r, 7)
+            if isinstance(ed_m, QLineEdit):
+                ed_m.setText(mask_txt)
+        self.tbl_mb_stations.blockSignals(False)
         self._save_ui_to_config()
+
+    def _reset_mb_rows_to_default(self) -> None:
+        for r in range(self.tbl_mb_stations.rowCount()):
+            for col in (2, 3, 4, 5, 6, 8, 9):
+                cmb = self.tbl_mb_stations.cellWidget(r, col)
+                if isinstance(cmb, QComboBox):
+                    cmb.setCurrentIndex(0)
+            ed_m = self.tbl_mb_stations.cellWidget(r, 7)
+            if isinstance(ed_m, QLineEdit):
+                ed_m.clear()
+        self._save_ui_to_config()
+
+    def _get_mb_station_configs(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for r in range(self.tbl_mb_stations.rowCount()):
+            it = self.tbl_mb_stations.item(r, 1)
+            if not it:
+                continue
+            p_str = str(it.data(Qt.ItemDataRole.UserRole) or "").strip()
+            if not p_str:
+                continue
+            chk_wrap = self.tbl_mb_stations.cellWidget(r, 0)
+            chk = chk_wrap.findChild(QCheckBox) if chk_wrap else None
+            enabled = chk.isChecked() if chk else True
+
+            def _cmb_val(col: int) -> str:
+                w = self.tbl_mb_stations.cellWidget(r, col)
+                if isinstance(w, QComboBox):
+                    t = w.currentText().strip()
+                    return "" if t == "<Oletus>" else t
+                return ""
+
+            def _tri(col: int) -> Optional[bool]:
+                t = _cmb_val(col)
+                if t == "Päällä":
+                    return True
+                if t == "Pois":
+                    return False
+                return None
+
+            ed_m = self.tbl_mb_stations.cellWidget(r, 7)
+            mask_val = ed_m.text().strip() if isinstance(ed_m, QLineEdit) else ""
+
+            out.append(
+                {
+                    "path": p_str,
+                    "enabled": enabled,
+                    "products_mode": _cmb_val(2),
+                    "atmo_mode": _cmb_val(3),
+                    "frequency": _cmb_val(4),
+                    "systems": _cmb_val(5),
+                    "posmode": _cmb_val(6),
+                    "elev_mask": mask_val,
+                    "use_vmf3": _tri(8),
+                    "use_atx": _tri(9),
+                }
+            )
+        return out
+
+    def _ingest_mb_zips(self, paths: List[str]) -> None:
+        existing = {sc["path"] for sc in self._get_mb_station_configs()}
+        added = False
+        for p in paths:
+            ps = p.strip()
+            if ps and ps not in existing:
+                self._add_mb_station_row({"path": ps, "enabled": True}, save=False)
+                existing.add(ps)
+                added = True
+        if added:
+            self._save_ui_to_config()
 
     def _on_solve_multibase(self) -> None:
         self._save_ui_to_config()
-        base_zips = [l.strip() for l in self.txt_mb_zips.toPlainText().splitlines() if l.strip()]
-        if not self.ed_mb_rover.text().strip() or not base_zips:
-            QMessageBox.warning(self, APP_TITLE, "Valitse Rover-tiedosto ja vähintään yksi tukiasemapaketti (.zip).")
+        station_configs = self._get_mb_station_configs()
+        enabled_configs = [sc for sc in station_configs if sc.get("enabled", True)]
+        if not self.ed_mb_rover.text().strip() or not enabled_configs:
+            QMessageBox.warning(self, APP_TITLE, "Valitse Rover-tiedosto ja merkitse vähintään yksi tukiasema käyttöön.")
             return
 
         params = {
             "rover_path": self.ed_mb_rover.text().strip(),
-            "base_zips": base_zips,
+            "base_zips": [sc["path"] for sc in enabled_configs],
+            "station_configs": enabled_configs,
             "weight_mode": self.cmb_mb_weight.currentText(),
             "products_mode": self.cmb_mb_products.currentText(),
             "atmo_mode": self.cmb_mb_atmo.currentText(),
@@ -7502,6 +7947,11 @@ class PpkStudioWindow(QMainWindow):
             self.tbl_mb.setRowCount(len(rows))
             for r_idx, r in enumerate(rows):
                 sig3d_mm = math.sqrt(r["sdn_m"] ** 2 + r["sde_m"] ** 2 + r["sdu_m"] ** 2) * 1000.0
+                rov_diff_txt = (
+                    f"{r['rov_de_mm']:+.1f} / {r['rov_dn_mm']:+.1f} / {r['rov_du_mm']:+.1f}"
+                    if r.get("rov_de_mm") is not None
+                    else "-"
+                )
                 vals = [
                     r["station"],
                     self._fmt_baseline(r["baseline_km"]),
@@ -7513,6 +7963,7 @@ class PpkStudioWindow(QMainWindow):
                     f"{r['lon']:.9f}",
                     f"{r['height']:.4f}",
                     f"{r['de_mm']:+.1f} / {r['dn_mm']:+.1f} / {r['du_mm']:+.1f}",
+                    rov_diff_txt,
                 ]
                 for c_idx, txt in enumerate(vals):
                     item = QTableWidgetItem(txt)
