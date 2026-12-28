@@ -1,5 +1,5 @@
 diff --git a/src/options.c b/src/options.c
-index 29d6642f..b352183f 100644
+index 29d6642..b352183 100644
 --- a/src/options.c
 +++ b/src/options.c
 @@ -195,6 +195,7 @@ EXPORT opt_t sysopts[]={
@@ -19,7 +19,7 @@ index 29d6642f..b352183f 100644
      filopt_.trace  [0]='\0';
      elmask_=15.0;
 diff --git a/src/postpos.c b/src/postpos.c
-index c1202ed9..497b3edc 100644
+index c1202ed..497b3ed 100644
 --- a/src/postpos.c
 +++ b/src/postpos.c
 @@ -993,6 +993,70 @@ static void readotl(prcopt_t *popt, const char *file, const sta_t *sta)
@@ -188,7 +188,7 @@ index c1202ed9..497b3edc 100644
          for (i=0;i<MAXINFILE;i++) free(ifile[i]);
      }
 diff --git a/src/rtklib.h b/src/rtklib.h
-index aff1734d..b5b580cf 100644
+index aff1734..b5b580c 100644
 --- a/src/rtklib.h
 +++ b/src/rtklib.h
 @@ -1041,6 +1041,14 @@ typedef struct {        /* SNR mask type */
@@ -224,7 +224,7 @@ index aff1734d..b5b580cf 100644
      char geexe  [MAXSTRPATH]; /* google earth exec file */
      char solstat[MAXSTRPATH]; /* solution statistics file */
 diff --git a/src/rtkpos.c b/src/rtkpos.c
-index d164f7ed..f31c8c1b 100644
+index d164f7e..5ff16f2 100644
 --- a/src/rtkpos.c
 +++ b/src/rtkpos.c
 @@ -49,6 +49,7 @@
@@ -827,43 +827,59 @@ index d164f7ed..f31c8c1b 100644
  
      return nb; /* number of ambiguities */
  }
-@@ -2034,14 +2244,15 @@ static int valpos(rtk_t *rtk, const double *v, const double *R, const int *vflg,
-                   int nv, double thres)
+@@ -2031,20 +2241,24 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+ 
+ /* validation of solution ----------------------------------------------------*/
+ static int valpos(rtk_t *rtk, const double *v, const double *R, const int *vflg,
+-                  int nv, double thres)
++                  int nv, double thres, int strict)
  {
      double fact=thres*thres;
 -    int i,stat=1,sat1,sat2,type,freq;
-+    int i,stat=nv>0,sat1,sat2,type,freq;
++    int i,stat=nv>0,sat1,sat2,type,freq,bad_num;
      char *stype;
  
-     trace(3,"valpos  : nv=%d thres=%.1f\n",nv,thres);
+-    trace(3,"valpos  : nv=%d thres=%.1f\n",nv,thres);
++    trace(3,"valpos  : nv=%d thres=%.1f strict=%d\n",nv,thres,strict);
  
      /* post-fit residual test */
      for (i=0;i<nv;i++) {
 -        if (v[i]*v[i]<=fact*R[i+i*nv]) continue;
-+        if (isfinite(v[i])&&isfinite(R[i+i*nv])&&R[i+i*nv]>0.0&&v[i]*v[i]<=fact*R[i+i*nv]) continue;
-+        stat=0;
++        type=(vflg[i]>> 4)&0xF;
++        /* Allow zero variance only on exact baseline-length constraints (type 3). */
++        bad_num=!isfinite(v[i])||!isfinite(R[i+i*nv])||R[i+i*nv]<0.0||
++                (R[i+i*nv]==0.0&&type!=3);
++        if (!bad_num&&(R[i+i*nv]==0.0||v[i]*v[i]<=fact*R[i+i*nv])) continue;
++        if (bad_num||strict) stat=0;
          sat1=(vflg[i]>>16)&0xFF;
          sat2=(vflg[i]>> 8)&0xFF;
-         type=(vflg[i]>> 4)&0xF;
-@@ -2202,7 +2413,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+-        type=(vflg[i]>> 4)&0xF;
+         freq=vflg[i]&0xF;
+         stype=type==0?"L":(type==1?"P":"C");
+         errmsg(rtk,"large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)\n",
+@@ -2202,8 +2416,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
          /* calc double diff residuals again after kalman filter update for float solution */
          nv=ddres(rtk,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
          
 -        /* validation of float solution, always returns 1, msg to trace file if large residual */
-+        /* validation of float solution by finite, normalized post-fit residuals */
-         if (valpos(rtk,v,R,vflg,nv,4.0)) {
+-        if (valpos(rtk,v,R,vflg,nv,4.0)) {
++        /* validation of float solution: reject empty/non-finite updates, warn on large finite residuals */
++        if (valpos(rtk,v,R,vflg,nv,4.0,0)) {
  
              /* copy states */
-@@ -2246,7 +2457,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+             matcpy(rtk->x,xp,rtk->nx,1);
+@@ -2246,8 +2460,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
                  /* post-fit residuals for fixed solution (xa includes fixed phase biases, rtk->xa does not) */
                  nv=ddres(rtk,obs,dt,xa,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
  
 -                /* validation of fixed solution, always returns valid */
+-                if (valpos(rtk,v,R,vflg,nv,4.0)) {
 +                /* validation of fixed solution by post-fit residuals */
-                 if (valpos(rtk,v,R,vflg,nv,4.0)) {
++                if (valpos(rtk,v,R,vflg,nv,4.0,1)) {
  
                      /* hold integer ambiguity if meet minfix count */
-@@ -2310,7 +2521,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+                     if (++rtk->nfix>=rtk->opt.minfix) {
+@@ -2310,7 +2524,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
      if (stat!=SOLQ_FIX) rtk->nfix=0;
      trace(3,"sol_rr= ");tracemat(3,rtk->sol.rr,1,6,15,3);
      /* save phase measurements */
@@ -874,7 +890,7 @@ index d164f7ed..f31c8c1b 100644
          rtk->ssat[obs[i].sat-1].ph[obs[i].rcv-1][j]=obs[i].L[j];
 diff --git a/src/vmf3_coeffs.h b/src/vmf3_coeffs.h
 new file mode 100644
-index 00000000..2944eae8
+index 0000000..2944eae
 --- /dev/null
 +++ b/src/vmf3_coeffs.h
 @@ -0,0 +1,781 @@

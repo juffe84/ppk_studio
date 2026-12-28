@@ -31,7 +31,7 @@ In standard `demo5`, `pos1-ionoopt=dual-freq` (`IONOOPT_IFLC`) leaves phase-bias
 - **`restamb()`, `holdamb()`, `valpos()`, `relpos()`** (`src/rtkpos.c`):
   - `restamb()` uses the actual `ix[]` pairs selected by `ddidx()` so non-first references reconstruct fixed phase biases accurately.
   - `holdamb()` scales IFLC hold innovations/design rows into narrow-lane cycles (`(f1+f2)/CLIGHT`) matching `varholdamb`, and disables cycle-based GLO/SBAS `icbias` residual shifts under `IONOOPT_IFLC`.
-  - `valpos()` enforces finite residuals, positive variance, and threshold checks rather than unconditionally returning `1`; `relpos()` stores `ph`/`pt` phase history across all `opt->nf` frequencies so second-frequency Doppler slip checks work under `IONOOPT_IFLC`.
+  - `valpos()` rejects empty/non-finite/invalid-variance updates (allowing zero variance only on exact baseline constraints, `type == 3`) and warns on large finite float residuals without stalling the filter, while enforcing the residual threshold on fixed solutions (`strict=1`); `relpos()` stores `ph`/`pt` phase history across all `opt->nf` frequencies so second-frequency Doppler slip checks work under `IONOOPT_IFLC`.
 - **`resamb_LAMBDA()`** (`src/rtkpos.c`):
   - Converts each double-differenced IFLC float ambiguity $y_i$ (m) into narrow-lane cycles using the fixed integer wide-lane $N_{\text{WL},i} = \text{round}(\text{LC}[0]_{\text{ref}} - \text{LC}[0]_j)$:
     $$\lambda_{\text{NL}} = \frac{c}{f_1 + f_2}, \qquad \alpha_{\text{WL}} = \frac{c \, f_2}{f_1^2 - f_2^2}, \qquad y_{\text{NL},i} = \frac{y_i - \alpha_{\text{WL},i} N_{\text{WL},i}}{\lambda_{\text{NL},i}}$$

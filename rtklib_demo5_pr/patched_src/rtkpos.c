@@ -2241,21 +2241,24 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
 
 /* validation of solution ----------------------------------------------------*/
 static int valpos(rtk_t *rtk, const double *v, const double *R, const int *vflg,
-                  int nv, double thres)
+                  int nv, double thres, int strict)
 {
     double fact=thres*thres;
-    int i,stat=nv>0,sat1,sat2,type,freq;
+    int i,stat=nv>0,sat1,sat2,type,freq,bad_num;
     char *stype;
 
-    trace(3,"valpos  : nv=%d thres=%.1f\n",nv,thres);
+    trace(3,"valpos  : nv=%d thres=%.1f strict=%d\n",nv,thres,strict);
 
     /* post-fit residual test */
     for (i=0;i<nv;i++) {
-        if (isfinite(v[i])&&isfinite(R[i+i*nv])&&R[i+i*nv]>0.0&&v[i]*v[i]<=fact*R[i+i*nv]) continue;
-        stat=0;
+        type=(vflg[i]>> 4)&0xF;
+        /* Allow zero variance only on exact baseline-length constraints (type 3). */
+        bad_num=!isfinite(v[i])||!isfinite(R[i+i*nv])||R[i+i*nv]<0.0||
+                (R[i+i*nv]==0.0&&type!=3);
+        if (!bad_num&&(R[i+i*nv]==0.0||v[i]*v[i]<=fact*R[i+i*nv])) continue;
+        if (bad_num||strict) stat=0;
         sat1=(vflg[i]>>16)&0xFF;
         sat2=(vflg[i]>> 8)&0xFF;
-        type=(vflg[i]>> 4)&0xF;
         freq=vflg[i]&0xF;
         stype=type==0?"L":(type==1?"P":"C");
         errmsg(rtk,"large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)\n",
@@ -2413,8 +2416,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
         /* calc double diff residuals again after kalman filter update for float solution */
         nv=ddres(rtk,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
         
-        /* validation of float solution by finite, normalized post-fit residuals */
-        if (valpos(rtk,v,R,vflg,nv,4.0)) {
+        /* validation of float solution: reject empty/non-finite updates, warn on large finite residuals */
+        if (valpos(rtk,v,R,vflg,nv,4.0,0)) {
 
             /* copy states */
             matcpy(rtk->x,xp,rtk->nx,1);
@@ -2458,7 +2461,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
                 nv=ddres(rtk,obs,dt,xa,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
 
                 /* validation of fixed solution by post-fit residuals */
-                if (valpos(rtk,v,R,vflg,nv,4.0)) {
+                if (valpos(rtk,v,R,vflg,nv,4.0,1)) {
 
                     /* hold integer ambiguity if meet minfix count */
                     if (++rtk->nfix>=rtk->opt.minfix) {

@@ -5,9 +5,9 @@ Moderni, käyttöjärjestelmäriippumaton (**Windows / Linux / macOS**) työpöy
 ## Käyttö (valmis paketti — ei vaadi Pythonia)
 Lataa käyttöjärjestelmällesi sopiva paketti [Releases](../../releases)-sivulta, pura ja kaksoisklikkaa `PPKStudio` (`PPKStudio.exe` Windowsissa, `PPKStudio.app` macOS:ssä, `PPKStudio` Linuxissa).
 
-Tai aja suoraan lähdekoodista (`Python 3.8+` ja `PyQt6`):
+Tai aja suoraan lähdekoodista (`Python 3.8+`, `PyQt6` ja `pyproj`):
 ```bash
-pip install PyQt6
+pip install PyQt6 pyproj
 python3 ppk_studio.py
 ```
 

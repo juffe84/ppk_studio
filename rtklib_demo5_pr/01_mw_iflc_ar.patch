@@ -1,5 +1,5 @@
 diff --git a/src/rtkpos.c b/src/rtkpos.c
-index d164f7ed..958524a7 100644
+index d164f7e..308c09c 100644
 --- a/src/rtkpos.c
 +++ b/src/rtkpos.c
 @@ -821,12 +821,42 @@ static void detslp_dop(rtk_t *rtk, const obsd_t *obs, const int *ix, int ns,
@@ -449,43 +449,59 @@ index d164f7ed..958524a7 100644
  
      return nb; /* number of ambiguities */
  }
-@@ -2034,14 +2129,15 @@ static int valpos(rtk_t *rtk, const double *v, const double *R, const int *vflg,
-                   int nv, double thres)
+@@ -2031,20 +2126,24 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+ 
+ /* validation of solution ----------------------------------------------------*/
+ static int valpos(rtk_t *rtk, const double *v, const double *R, const int *vflg,
+-                  int nv, double thres)
++                  int nv, double thres, int strict)
  {
      double fact=thres*thres;
 -    int i,stat=1,sat1,sat2,type,freq;
-+    int i,stat=nv>0,sat1,sat2,type,freq;
++    int i,stat=nv>0,sat1,sat2,type,freq,bad_num;
      char *stype;
  
-     trace(3,"valpos  : nv=%d thres=%.1f\n",nv,thres);
+-    trace(3,"valpos  : nv=%d thres=%.1f\n",nv,thres);
++    trace(3,"valpos  : nv=%d thres=%.1f strict=%d\n",nv,thres,strict);
  
      /* post-fit residual test */
      for (i=0;i<nv;i++) {
 -        if (v[i]*v[i]<=fact*R[i+i*nv]) continue;
-+        if (isfinite(v[i])&&isfinite(R[i+i*nv])&&R[i+i*nv]>0.0&&v[i]*v[i]<=fact*R[i+i*nv]) continue;
-+        stat=0;
++        type=(vflg[i]>> 4)&0xF;
++        /* Allow zero variance only on exact baseline-length constraints (type 3). */
++        bad_num=!isfinite(v[i])||!isfinite(R[i+i*nv])||R[i+i*nv]<0.0||
++                (R[i+i*nv]==0.0&&type!=3);
++        if (!bad_num&&(R[i+i*nv]==0.0||v[i]*v[i]<=fact*R[i+i*nv])) continue;
++        if (bad_num||strict) stat=0;
          sat1=(vflg[i]>>16)&0xFF;
          sat2=(vflg[i]>> 8)&0xFF;
-         type=(vflg[i]>> 4)&0xF;
-@@ -2202,7 +2298,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+-        type=(vflg[i]>> 4)&0xF;
+         freq=vflg[i]&0xF;
+         stype=type==0?"L":(type==1?"P":"C");
+         errmsg(rtk,"large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)\n",
+@@ -2202,8 +2301,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
          /* calc double diff residuals again after kalman filter update for float solution */
          nv=ddres(rtk,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
          
 -        /* validation of float solution, always returns 1, msg to trace file if large residual */
-+        /* validation of float solution by finite, normalized post-fit residuals */
-         if (valpos(rtk,v,R,vflg,nv,4.0)) {
+-        if (valpos(rtk,v,R,vflg,nv,4.0)) {
++        /* validation of float solution: reject empty/non-finite updates, warn on large finite residuals */
++        if (valpos(rtk,v,R,vflg,nv,4.0,0)) {
  
              /* copy states */
-@@ -2246,7 +2342,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+             matcpy(rtk->x,xp,rtk->nx,1);
+@@ -2246,8 +2345,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
                  /* post-fit residuals for fixed solution (xa includes fixed phase biases, rtk->xa does not) */
                  nv=ddres(rtk,obs,dt,xa,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
  
 -                /* validation of fixed solution, always returns valid */
+-                if (valpos(rtk,v,R,vflg,nv,4.0)) {
 +                /* validation of fixed solution by post-fit residuals */
-                 if (valpos(rtk,v,R,vflg,nv,4.0)) {
++                if (valpos(rtk,v,R,vflg,nv,4.0,1)) {
  
                      /* hold integer ambiguity if meet minfix count */
-@@ -2310,7 +2406,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+                     if (++rtk->nfix>=rtk->opt.minfix) {
+@@ -2310,7 +2409,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
      if (stat!=SOLQ_FIX) rtk->nfix=0;
      trace(3,"sol_rr= ");tracemat(3,rtk->sol.rr,1,6,15,3);
      /* save phase measurements */

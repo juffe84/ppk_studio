@@ -334,14 +334,304 @@ def _detect_gps_l2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
 def _detect_local_frame(base_obs: pathlib.Path, base_hdr: Dict[str, Any]) -> Optional[str]:
     name_u = base_obs.name.upper()
     mk = (base_hdr.get("marker_name") or "").strip().upper()
-    if "00SWE" in name_u or "SWEPOS" in name_u or re.match(r"^[A-Z0-9]{4}\.[01]$", mk):
-        return "SWEREF99"
+    agency_u = (base_hdr.get("agency") or "").strip().upper()
+    comments_u = " ".join(base_hdr.get("frame_comments") or []).upper()
+    meta_u = f"{name_u} {mk} {agency_u} {comments_u}"
+
     xyz = base_hdr.get("approx_xyz")
+    lat: Optional[float] = None
+    lon: Optional[float] = None
     if xyz and any(abs(v) > 1.0 for v in xyz):
         lat, lon, _ = ecef_to_llh(*xyz)
-        if 59.5 <= lat <= 70.5 and 19.2 <= lon <= 32.0 and base_obs.suffix.lower() in (".rxo", ".rnx", ".obs"):
+
+    # Explicit global ITRF/IGB coordinates must not be shifted
+    if (
+        any(k in comments_u for k in ("ITRF", "IGB14", "IGB20", "IGS14", "IGS20"))
+        and not any(k in comments_u for k in ("SWEREF", "EUREF", "ETRS"))
+    ):
+        return None
+
+    # Explicit national frame / agency / station-ID matches first (avoids border ambiguity)
+    if (
+        "SWEREF" in comments_u
+        or "SWEREF" in agency_u
+        or "SWEPOS" in meta_u
+        or "00SWE" in name_u
+        or "00SWE" in mk
+        or re.match(r"^[A-Z0-9]{4}\.[01]$", mk)
+    ):
+        return "SWEREF99"
+    if (
+        "EUREF89" in meta_u
+        or "ETRS89-NOR" in meta_u
+        or "ETRS 89-NOR" in meta_u
+        or "CPOS" in meta_u
+        or "SATREF" in meta_u
+        or "KARTVERKET" in meta_u
+        or "00NOR" in name_u
+        or "00NOR" in mk
+    ):
+        # Mainland Norway only; Svalbard (lat > 72) is outside no_kv_NKGETRF14_EPSG7922_2000.tif
+        if lat is not None and lat > 72.0:
+            return None
+        return "EUREF89"
+    if (
+        "EUREF-FIN" in meta_u
+        or "EUREF FIN" in meta_u
+        or "FINPOS" in meta_u
+        or "00FIN" in name_u
+        or "00FIN" in mk
+        or "MML" in agency_u
+        or "NLS" in agency_u
+    ):
+        return "EUREF-FIN"
+    if (
+        "ETRS89-DNK" in meta_u
+        or "TAPAS" in meta_u
+        or "00DNK" in name_u
+        or "00DNK" in mk
+    ):
+        return "ETRS89-DNK"
+
+    # Geographic fallback for renamed files without country/agency metadata
+    if lat is not None and lon is not None:
+        ext = base_obs.suffix.lower()
+        if ext == ".rxo" and 59.5 <= lat <= 70.2 and 19.2 <= lon <= 31.7:
             return "EUREF-FIN"
+        if ext in (".rnx", ".obs"):
+            if (60.0 <= lat <= 68.5 and 21.5 <= lon <= 31.6) or (
+                59.7 <= lat < 60.5 and 19.5 <= lon <= 26.5
+            ):
+                return "EUREF-FIN"
     return None
+
+
+_PROJ_BASE_GRID = "eur_nkg_nkgrf17vel.tif"
+_NKG_FRAME_CRS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
+    "SWEREF99": ("EPSG:4976", "EPSG:9988", ("eur_nkg_nkgrf17vel.tif",)),
+    "EUREF-FIN": ("EPSG:10688", "EPSG:9988", ("eur_nkg_nkgrf17vel.tif",)),
+    "EUREF89": (
+        "EPSG:10873",
+        "EPSG:9988",
+        ("eur_nkg_nkgrf17vel.tif", "no_kv_NKGETRF14_EPSG7922_2000.tif"),
+    ),
+    "ETRS89-DNK": ("EPSG:10890", "EPSG:9988", ("eur_nkg_nkgrf17vel.tif",)),
+}
+_SP3_FRAME_BY_SUFFIX: Dict[str, Tuple[str, str]] = {
+    "20": ("ITRF2020", "EPSG:9988"),
+    "23": ("ITRF2020-u2023", "EPSG:10779"),
+    "14": ("ITRF2014", "EPSG:7789"),
+    "08": ("ITRF2008", "EPSG:5332"),
+    "05": ("ITRF2005", "EPSG:4896"),
+    "00": ("ITRF2000", "EPSG:4919"),
+}
+
+
+def _parse_sp3_header_frame(path: pathlib.Path) -> Optional[str]:
+    """Read coordinate-system token (SP3-a/b/c/d line 1, cols 47-51) from an SP3/EPH file."""
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            line1 = f.readline()
+        if not line1.startswith("#") or len(line1) < 51:
+            return None
+        tok = line1[46:51].strip().upper()
+        return tok or None
+    except Exception:
+        return None
+
+
+def _map_sp3_frame_token(token: Optional[str]) -> Tuple[str, str, bool]:
+    """Map an SP3 frame token (e.g. IGc20, IGb14, ITR20) to (name, EPSG, is_known)."""
+    if not token:
+        return ("ITRF2020", "EPSG:9988", False)
+    m = re.match(r"^(?:IG[A-Z]|ITR|I)(\d{2})$", token)
+    if m and m.group(1) in _SP3_FRAME_BY_SUFFIX:
+        name, epsg = _SP3_FRAME_BY_SUFFIX[m.group(1)]
+        return (name, epsg, True)
+    if token.startswith("WGS"):
+        return ("ITRF2020", "EPSG:9988", True)
+    return ("ITRF2020", "EPSG:9988", False)
+
+
+def _detect_sp3_frame(
+    sp3_paths: List[pathlib.Path],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[str, str, str]:
+    """Inspect .sp3/.eph header(s) and return (sp3_frame_name, target_epsg, raw_token)."""
+    found: List[Tuple[str, str, str, bool, str]] = []
+    for p in sp3_paths:
+        if p.suffix.lower() not in (".sp3", ".eph"):
+            continue
+        tok = _parse_sp3_header_frame(p)
+        name, epsg, known = _map_sp3_frame_token(tok)
+        found.append((p.name, name, epsg, known, tok or "?"))
+    if not found:
+        return ("ITRF2020", "EPSG:9988", "?")
+    unique_frames = {(name, epsg) for _, name, epsg, _, _ in found}
+    if len(unique_frames) > 1 and log_cb:
+        summary = ", ".join(f"{fn}:{tok}->{nm}" for fn, nm, _, _, tok in found)
+        log_cb(f"⚠ [Kehys] SP3-tiedostoilla on eri kehykset ({summary}); käytetään ensimmäistä.")
+    fn0, name0, epsg0, known0, tok0 = found[0]
+    if not known0 and log_cb:
+        log_cb(
+            f"⚠ [Kehys] Tuntematon SP3-kehysmerkintä '{tok0}' ({fn0}) — oletetaan {name0} ({epsg0}). Tarkista manuaalisesti!"
+        )
+    elif tok0.startswith("WGS") and log_cb:
+        log_cb(f"[Kehys] SP3 käyttää kehystä '{tok0}' ({fn0}) — kohdistetaan {name0} ({epsg0}) -kehykseen.")
+    return (name0, epsg0, tok0)
+_PROJ_CDN_BASE = "https://cdn.proj.org/"
+_PROJ_LOCK = threading.Lock()
+_PROJ_DATA_DIRS_ADDED: set = set()
+
+
+def _proj_search_dirs() -> List[pathlib.Path]:
+    dirs: List[pathlib.Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = pathlib.Path(sys.executable).resolve().parent
+        dirs.extend([exe_dir / "bin", exe_dir])
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            dirs.extend([pathlib.Path(meipass) / "bin", pathlib.Path(meipass)])
+    here = pathlib.Path(__file__).resolve().parent
+    dirs.extend(
+        [
+            here / "bin",
+            here.parent / "bin",
+            here,
+            WORK_DIR / "bin",
+            WORK_DIR / "products" / "proj",
+        ]
+    )
+    try:
+        import pyproj  # type: ignore[import-untyped]
+        dirs.append(pathlib.Path(pyproj.datadir.get_data_dir()))
+        dirs.append(pathlib.Path(pyproj.datadir.get_user_data_dir()))
+    except Exception:
+        pass
+    return dirs
+
+
+def find_proj_grid(grid_name: str = _PROJ_BASE_GRID) -> Optional[str]:
+    """Locate a PROJ GeoTIFF grid file in bundled bin/, cache, or pyproj data dirs."""
+    for d in _proj_search_dirs():
+        cand = d / grid_name
+        if cand.is_file() and cand.stat().st_size > 10000:
+            return str(cand)
+    return None
+
+
+def _is_valid_tiff(path: pathlib.Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size < 10000:
+            return False
+        magic = path.read_bytes()[:4]
+        return magic in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+    except Exception:
+        return False
+
+
+def _register_pyproj_dirs(dirs: List[str]) -> None:
+    try:
+        import pyproj  # type: ignore[import-untyped]
+        for d in dirs:
+            if d and d not in _PROJ_DATA_DIRS_ADDED:
+                pyproj.datadir.append_data_dir(d)
+                _PROJ_DATA_DIRS_ADDED.add(d)
+    except Exception:
+        pass
+
+
+def ensure_proj_grids(
+    frame: str,
+    target_epsg: str = "EPSG:9988",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> List[str]:
+    """Ensure all PROJ GeoTIFF grids required for frame <-> target_epsg are present locally, downloading from cdn.proj.org if needed."""
+    spec = _NKG_FRAME_CRS.get(frame)
+    if not spec:
+        return []
+    src, default_dst, static_grids = spec
+    dst = target_epsg or default_dst
+    needed: Dict[str, str] = {g: f"{_PROJ_CDN_BASE}{g}" for g in static_grids}
+
+    found_dirs: List[str] = []
+    with _PROJ_LOCK:
+        # Register any already-present dirs first so PROJ can see existing grids
+        for gname in list(needed.keys()):
+            existing = find_proj_grid(gname)
+            if existing:
+                gd = str(pathlib.Path(existing).parent)
+                if gd not in found_dirs:
+                    found_dirs.append(gd)
+        _register_pyproj_dirs(found_dirs)
+
+        # Also inspect PROJ's own TransformerGroup for any additional open-license grids
+        try:
+            import pyproj  # type: ignore[import-untyped]
+            tg = pyproj.transformer.TransformerGroup(src, dst)
+            for op in tg.unavailable_operations:
+                for gr in op.grids:
+                    if gr.short_name and gr.url and getattr(gr, "open_license", True):
+                        needed.setdefault(gr.short_name, gr.url)
+        except Exception:
+            pass
+
+        cache_dir = WORK_DIR / "products" / "proj"
+        for gname, url in needed.items():
+            existing = find_proj_grid(gname)
+            if existing:
+                gd = str(pathlib.Path(existing).parent)
+                if gd not in found_dirs:
+                    found_dirs.append(gd)
+                continue
+            if not url.startswith("https://"):
+                raise RuntimeError(f"Turvaton PROJ-gridi-URL hylätty ({gname}): {url}")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            dest = cache_dir / gname
+            tmp = cache_dir / f".{gname}.tmp"
+            if log_cb:
+                log_cb(f"[Kehys] Ladataan PROJ-gridiä ({frame}): {gname}...")
+            try:
+                ok = _try_http_download(url, tmp, timeout=60)
+                if not ok or not _is_valid_tiff(tmp):
+                    raise RuntimeError(f"Ladattu tiedosto {gname} ei ole kelvollinen GeoTIFF.")
+                os.replace(str(tmp), str(dest))
+            except Exception as exc:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"PROJ-gridin ({gname}) lataus epäonnistui ({exc})."
+                ) from exc
+            if log_cb:
+                sz_kb = dest.stat().st_size / 1024.0
+                log_cb(f"[Kehys] Ladattu {gname} ({sz_kb:.0f} KB) -> {dest}")
+            gd = str(cache_dir)
+            if gd not in found_dirs:
+                found_dirs.append(gd)
+
+        _register_pyproj_dirs(found_dirs)
+    return found_dirs
+
+
+def find_proj_status() -> Dict[str, Any]:
+    """Detect bundled pyproj engine and NKG2020 velocity grid."""
+    grid = find_proj_grid(_PROJ_BASE_GRID)
+    extra_grids = [
+        g for g in ("no_kv_NKGETRF14_EPSG7922_2000.tif",)
+        if find_proj_grid(g)
+    ]
+    engine: Optional[str] = None
+    try:
+        import pyproj  # type: ignore[import-untyped]
+        _ = pyproj.__version__
+        engine = "pyproj"
+    except Exception:
+        pass
+    return {
+        "ok": bool(engine and grid),
+        "engine": engine,
+        "grid": grid,
+        "extra_grids": extra_grids,
+    }
 
 
 def _transform_xyz_points_nkg(
@@ -349,55 +639,55 @@ def _transform_xyz_points_nkg(
     frame: str,
     to_itrf: bool,
     epoch: float,
+    target_epsg: str = "EPSG:9988",
+    log_cb: Optional[Callable[[str], None]] = None,
 ) -> List[Tuple[float, float, float]]:
-    """Batch-transform ECEF XYZ coordinates between SWEREF99 / EUREF-FIN and ITRF2020 @ epoch via PROJ cs2cs."""
+    """Batch-transform ECEF XYZ coordinates between Nordic frames (SWEREF99 / EUREF-FIN / EUREF89 / ETRS89-DNK) and SP3 ITRF frame @ epoch via pyproj."""
     if not pts:
         return []
-    cs2cs = shutil.which("cs2cs")
-    if not cs2cs:
-        raise FileNotFoundError("PROJ cs2cs -työkalua ei löydy automaattiseen kehysmuunnokseen.")
-    if frame == "SWEREF99":
-        src, dst = ("EPSG:4976", "EPSG:9988") if to_itrf else ("EPSG:9988", "EPSG:4976")
-        lines = [f"{x:.6f} {y:.6f} {z:.6f} {epoch:.6f}" for x, y, z in pts]
-        proc = subprocess.run(
-            [cs2cs, "-f", "%.6f", src, dst],
-            input="\n".join(lines) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        out: List[Tuple[float, float, float]] = []
-        for ln in proc.stdout.splitlines():
-            cols = ln.split()
-            if len(cols) >= 3:
-                out.append((float(cols[0]), float(cols[1]), float(cols[2])))
-        if len(out) != len(pts):
-            raise RuntimeError("cs2cs SWEREF99 <-> ITRF2020 muunnos palautti odottamattoman määrän rivejä.")
-        return out
-    elif frame == "EUREF-FIN":
-        src, dst = ("ESRI:104613", "EPSG:9989") if to_itrf else ("EPSG:9989", "ESRI:104613")
-        lines = []
+    spec = _NKG_FRAME_CRS.get(frame)
+    if not spec:
+        return pts
+    import pyproj  # type: ignore[import-untyped]  # raises ImportError cleanly if absent
+
+    grid_dirs = ensure_proj_grids(frame, target_epsg=target_epsg, log_cb=log_cb)
+    src_local, default_itrf, _ = spec
+    dst_itrf = target_epsg or default_itrf
+    src, dst = (src_local, dst_itrf) if to_itrf else (dst_itrf, src_local)
+
+    def _run_transform() -> List[Tuple[float, float, float]]:
+        tr = pyproj.Transformer.from_crs(src, dst, allow_ballpark=False)
+        res: List[Tuple[float, float, float]] = []
         for x, y, z in pts:
-            lat, lon, h = ecef_to_llh(x, y, z)
-            lines.append(f"{lat:.10f} {lon:.10f} {h:.6f} {epoch:.6f}")
-        proc = subprocess.run(
-            [cs2cs, "-f", "%.10f", src, dst],
-            input="\n".join(lines) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        out = []
-        for ln in proc.stdout.splitlines():
-            cols = ln.split()
-            if len(cols) >= 3:
-                out.append(llh_to_ecef(float(cols[0]), float(cols[1]), float(cols[2])))
-        if len(out) != len(pts):
-            raise RuntimeError("cs2cs EUREF-FIN <-> ITRF2020 muunnos palautti odottamattoman määrän rivejä.")
-        return out
-    return pts
+            nx, ny, nz, _ = tr.transform(x, y, z, epoch)
+            if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(nz)):
+                raise RuntimeError(
+                    f"PROJ-muunnos ({frame} <-> {dst_itrf} @ {epoch:.3f}) palautti virheellisen koordinaatin "
+                    "(asema voi olla gridin kattavuusalueen ulkopuolella)."
+                )
+            res.append((float(nx), float(ny), float(nz)))
+        return res
+
+    # Always run on a fresh thread-local PROJ_CONTEXT so it sees all directories
+    # registered via pyproj.datadir.append_data_dir(), even on worker threads that
+    # touched pyproj earlier or right after a new GeoTIFF grid was downloaded.
+    with _PROJ_LOCK:
+        _register_pyproj_dirs(grid_dirs)
+        result_box: List[List[Tuple[float, float, float]]] = []
+        err_box: List[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                result_box.append(_run_transform())
+            except BaseException as exc:  # pragma: no cover - propagated below
+                err_box.append(exc)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join()
+        if err_box:
+            raise err_box[0]
+        return result_box[0]
 
 
 def apply_enu_offset_to_ecef(
@@ -867,6 +1157,8 @@ def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "path": str(path),
         "marker_name": "",
+        "agency": "",
+        "frame_comments": [],
         "receiver": "",
         "antenna": "",
         "approx_xyz": None,
@@ -887,6 +1179,33 @@ def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
                     info["rinex_type"] = line[20:40].strip()
                 elif label == "MARKER NAME":
                     info["marker_name"] = line[:60].strip()
+                elif label == "OBSERVER / AGENCY":
+                    info["agency"] = line[:60].strip()
+                elif label == "COMMENT":
+                    cm = line[:60].strip()
+                    cu = cm.upper()
+                    if any(
+                        k in cu
+                        for k in (
+                            "SWEREF",
+                            "EUREF",
+                            "ETRS",
+                            "ETRF",
+                            "ITRF",
+                            "IGB14",
+                            "IGB20",
+                            "IGS14",
+                            "IGS20",
+                            "SWEPOS",
+                            "FINPOS",
+                            "CPOS",
+                            "SATREF",
+                            "KARTVERKET",
+                            "TAPAS",
+                            "NKG",
+                        )
+                    ):
+                        info["frame_comments"].append(cm)
                 elif label == "REC # / TYPE / VERS":
                     info["receiver"] = line[20:60].strip()
                 elif label == "ANT # / TYPE":
@@ -2369,22 +2688,43 @@ def _prepare_ppk_inputs(
 
     frame_transform: Optional[Dict[str, Any]] = None
     auto_frame = bool(params.get("auto_frame", True))
-    if sateph_opt == "precise" and auto_frame and shutil.which("cs2cs"):
+    if sateph_opt == "precise" and auto_frame:
         local_frame = _detect_local_frame(base_obs, base_hdr)
         if local_frame:
-            obs_dt = ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)
-            obs_epoch = obs_dt.year + (obs_dt.timetuple().tm_yday - 0.5) / 365.25
-            try:
-                itrf_xyz = _transform_xyz_points_nkg([ref_xyz], local_frame, to_itrf=True, epoch=obs_epoch)[0]
-                de_f, dn_f, du_f = ecef_diff_to_enu(ref_xyz[0], ref_xyz[1], ref_xyz[2], *itrf_xyz)
-                ref_xyz = itrf_xyz
-                frame_transform = {"frame": local_frame, "epoch": obs_epoch}
+            proj_st = find_proj_status()
+            if not proj_st["engine"]:
                 emit(
-                    f"[Kehys] NKG2020 ({local_frame} -> ITRF2020 @ {obs_epoch:.4f}): "
-                    f"tukiasema muunnettu .sp3-kehykseen (dE={de_f:+.3f} m, dN={dn_f:+.3f} m, dU={du_f:+.3f} m)."
+                    f"⚠ [Kehys] pyproj puuttuu — {local_frame} -> SP3-kehysmuunnos ohitettiin! "
+                    f"(Pitkillä kantaväleillä tämä voi aiheuttaa useiden senttien virheen.)"
                 )
-            except Exception as exc:
-                emit(f"⚠ [Kehys] Automaattinen NKG2020-muunnos epäonnistui ({exc}); jatketaan otsikkokehyksessä.")
+            else:
+                sp3_frame, sp3_epsg, sp3_tok = _detect_sp3_frame(nav_list, log_cb=emit)
+                obs_dt = ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)
+                obs_epoch = obs_dt.year + (obs_dt.timetuple().tm_yday - 0.5) / 365.25
+                try:
+                    itrf_xyz = _transform_xyz_points_nkg(
+                        [ref_xyz],
+                        local_frame,
+                        to_itrf=True,
+                        epoch=obs_epoch,
+                        target_epsg=sp3_epsg,
+                        log_cb=emit,
+                    )[0]
+                    de_f, dn_f, du_f = ecef_diff_to_enu(ref_xyz[0], ref_xyz[1], ref_xyz[2], *itrf_xyz)
+                    ref_xyz = itrf_xyz
+                    frame_transform = {
+                        "frame": local_frame,
+                        "target_frame": sp3_frame,
+                        "target_epsg": sp3_epsg,
+                        "sp3_token": sp3_tok,
+                        "epoch": obs_epoch,
+                    }
+                    emit(
+                        f"[Kehys] NKG2020 ({local_frame} -> {sp3_frame} [{sp3_tok}] @ {obs_epoch:.4f}, pyproj): "
+                        f"tukiasema muunnettu .sp3-kehykseen (dE={de_f:+.3f} m, dN={dn_f:+.3f} m, dU={du_f:+.3f} m)."
+                    )
+                except Exception as exc:
+                    emit(f"⚠ [Kehys] Automaattinen NKG2020-muunnos epäonnistui ({exc}); jatketaan otsikkokehyksessä.")
 
     vmf_file: Optional[str] = None
     if use_vmf3:
@@ -2856,8 +3196,14 @@ def run_ppk_job(
     if ft_info:
         fr_name = ft_info["frame"]
         fr_epoch = float(ft_info["epoch"])
+        fr_target = str(ft_info.get("target_frame") or "ITRF2020")
+        fr_epsg = str(ft_info.get("target_epsg") or "EPSG:9988")
         tr_pts = _transform_xyz_points_nkg(
-            [(r["x"], r["y"], r["z"]) for r in xyz_rows], fr_name, to_itrf=False, epoch=fr_epoch
+            [(r["x"], r["y"], r["z"]) for r in xyz_rows],
+            fr_name,
+            to_itrf=False,
+            epoch=fr_epoch,
+            target_epsg=fr_epsg,
         )
         new_raw_lines: List[str] = []
         for row, (nx, ny, nz) in zip(xyz_rows, tr_pts):
@@ -2871,12 +3217,18 @@ def run_ppk_job(
         pos_xyz.write_text("\n".join([*res_headers, *new_raw_lines]) + "\n", encoding="utf-8")
         if chunk_summaries:
             ch_pts = _transform_xyz_points_nkg(
-                [(c["x"], c["y"], c["z"]) for c in chunk_summaries], fr_name, to_itrf=False, epoch=fr_epoch
+                [(c["x"], c["y"], c["z"]) for c in chunk_summaries],
+                fr_name,
+                to_itrf=False,
+                epoch=fr_epoch,
+                target_epsg=fr_epsg,
             )
             for ch, (cx, cy, cz) in zip(chunk_summaries, ch_pts):
                 ch["x"], ch["y"], ch["z"] = cx, cy, cz
-        ref_xyz = _transform_xyz_points_nkg([ref_xyz], fr_name, to_itrf=False, epoch=fr_epoch)[0]
-        emit(f"[Kehys] NKG2020 (ITRF2020 @ {fr_epoch:.4f} -> {fr_name}): tulokset muunnettu takaisin.")
+        ref_xyz = _transform_xyz_points_nkg(
+            [ref_xyz], fr_name, to_itrf=False, epoch=fr_epoch, target_epsg=fr_epsg
+        )[0]
+        emit(f"[Kehys] NKG2020 ({fr_target} @ {fr_epoch:.4f} -> {fr_name}): tulokset muunnettu takaisin.")
 
     _write_llh_pos_from_xyz(pos_llh, xyz_rows, res_headers)
 
@@ -4866,7 +5218,7 @@ class PpkStudioWindow(QMainWindow):
 
         sb_lay.addStretch(1)
 
-        # RTKLIB tools badge block
+        # RTKLIB + PROJ tools badge block
         tools_card = QFrame()
         tools_card.setObjectName("Card")
         tc_lay = QVBoxLayout(tools_card)
@@ -4881,6 +5233,29 @@ class PpkStudioWindow(QMainWindow):
             badge.setObjectName("BadgeOk" if ok else "BadgeWarn" if tool == "str2str" else "BadgeErr")
             row.addWidget(badge)
             tc_lay.addLayout(row)
+        proj_st = find_proj_status()
+        p_row = QHBoxLayout()
+        p_row.addWidget(QLabel("proj / NKG20"))
+        p_badge = QLabel(
+            "OK"
+            if proj_st["ok"]
+            else "Auto-lataus"
+            if proj_st["engine"]
+            else "Puuttuu"
+        )
+        p_badge.setObjectName(
+            "BadgeOk"
+            if proj_st["ok"]
+            else "BadgeWarn"
+            if proj_st["engine"]
+            else "BadgeErr"
+        )
+        extra_txt = ", ".join(proj_st.get("extra_grids") or []) or "ladataan tarvittaessa (NO jne.)"
+        p_badge.setToolTip(
+            f"Moottori: {proj_st['engine'] or 'ei'} | Perusgridi: {proj_st['grid'] or 'ladataan tarvittaessa'} | Lisägridit: {extra_txt}"
+        )
+        p_row.addWidget(p_badge)
+        tc_lay.addLayout(p_row)
         sb_lay.addWidget(tools_card)
 
         btn_work = QPushButton("Avaa työkansio")
