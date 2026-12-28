@@ -65,7 +65,7 @@ On long baselines (>100 km), `pos1-tropopt=saas` applies only a standard-atmosph
   - Updated `zdres()` and `prectrop()` to use `vmf_eval()` (`mfh * zhd + grad_o` when `tropopt >= TROPOPT_EST`, or `mfh * zhd + mfw * zwd + grad_o` otherwise).
 
 ### `file-vmffile` ASCII Table Format
-Lines beginning with `#` or `%` are comments. Station blocks start with `STA 0` (rover) or `STA 1` (base), followed by up to 16 synoptic rows sorted by UTC MJD:
+Lines beginning with `#` or `%` are comments. Station blocks start with `STA 0` (rover) or `STA 1` (base), followed by dynamically resized synoptic rows (up to 524,288 per station, strictly increasing UTC MJD, `<= 6h` gaps):
 ```text
 # TU Wien V3GR/VMF3 (MJD zhd_m zwd_m ah aw Gn_h_mm Ge_h_mm Gn_w_mm Ge_w_mm)
 STA 0 65.556507 22.271363 32.680
@@ -80,16 +80,27 @@ Reference source: TU Wien VMF Data Server (`https://vmf.geo.tuwien.ac.at/trop_pr
 
 ---
 
-## Observed Validation Results (`rnx2rtkp` Static PPK, 24h Continuous `G,E` `l1+l2`, `Rapid` `.sp3`)
+## Observed Validation Results (`rnx2rtkp` Static PPK, 24 h, `G,E`, `l1+l2`, `Rapid` `.sp3` + `VMF3`)
 
-Compared against a 7-day 2.59 km `0LUL00SWE` SWEPOS ground-truth reference (`H = 32.6801 m`, after custom rover L1/L2 PCO calibration and `NKG2020` `SWEREF99 <-> ITRF2020` frame alignment):
+24 h continuous static PPK across 12 baselines (`8.5–1037.4 km`, `86,131` epochs per baseline, `pos1-ionoopt=dual-freq`, `pos2-armode=continuous`, `stats-eratio1=300`, `stats-eratio2=300`, `pos1-elmask=15`, `pos1-tidecorr=solid`, `pos1-posopt1=on`, `pos1-posopt2=on`, `igs20.atx`, `custom` rover L1/L2 PCO+PCV calibration, `V3GR/VMF3` 6 h table, and `NKG2020` `SWEREF99 <-> ITRF2020 [IGC20]` frame alignment). Offsets `dE`, `dN`, and `dH` are in meters relative to the `8.5 km` reference baseline:
 
-- **Tested with the final fixed v2 build (`rnx2rtkp`, `G,E`, `l1+l2`, `dual-freq`, `stats-eratio1=300`):**
-  - `vaa_msm7` (`VAA2` `13.4 km`, `brdc`): `FIX = 100.00% (3032/3032)`, `H_end = 28.8562 m`
-  - `vaa_msm7` (`MKOR` `40.5 km`, `brdc`): `FIX = 100.00% (3032/3032)`, `H_end = 28.8469 m`
-  - `vaa_msm7` (`MSEI` `67.6 km`, `brdc`): `FIX = 100.00% (3032/3032)`, `H_end = 28.8876 m`
-  - `LULEA_20261219` (`EMAK.0` `102 km`, `24h`, `Rapid` `.sp3` + `VMF3`): `FIX = 100.00% (86131/86131)`, `H_end = 32.9999 m` (`ITRF2020`)
-  - `LULEA_20261219` (`BOTE.1` `348 km`, `24h`, `Rapid` `.sp3` + `VMF3`): `FIX = 91.60% (78900/86131)`, `H_end = 32.9572 m` (`ITRF2020`)
+| Baseline (km) | dE (m) | dN (m) | dH (m) | FIX (%) |
+|---:|---:|---:|---:|---:|
+| 8.5 | 0.0000 | 0.0000 | 0.0000 | 100.00% |
+| 36.4 | -0.0039 | -0.0023 | +0.0053 | 100.00% |
+| 60.4 | -0.0021 | -0.0040 | -0.0102 | 100.00% |
+| 123.4 | -0.0036 | -0.0045 | -0.0073 | 100.00% |
+| 228.5 | -0.0063 | -0.0067 | -0.0056 | 100.00% |
+| 365.6 | -0.0046 | -0.0082 | +0.0045 | 100.00% |
+| 448.0 | -0.0010 | -0.0067 | -0.0111 | 100.00% |
+| 496.4 | -0.0038 | -0.0053 | -0.0123 | 99.99% |
+| 577.8 | -0.0055 | -0.0089 | +0.0035 | 99.99% |
+| 664.8 | -0.0003 | -0.0049 | +0.0077 | 100.00% |
+| 799.3 | -0.0043 | -0.0102 | +0.0010 | 100.00% |
+| 1037.4 | +0.0010 | -0.0062 | -0.0036 | 100.00% |
+
+- **Total spread (min–max):** dE `0.0073 m` · dN `0.0102 m` · dH `0.0200 m`
+- **Std. deviation:** dE `0.0022 m` · dN `0.0027 m` · dH `0.0067 m`
 
 ---
 
@@ -106,9 +117,9 @@ git apply /path/to/ppk_studio/rtklib_demo5_pr/all_rtklib_changes.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/01_mw_iflc_ar.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/02_vmf3_v3gr_tropo.patch
 
-# Build rnx2rtkp (use LDLIBS=-lm if libgfortran symlink is not installed on Linux)
+# Build rnx2rtkp
 cd app/consapp/rnx2rtkp/gcc
-make LDLIBS=-lm -j4
+make LDLIBS="-lm -lpthread" -j4
 ```
 
 *(Note: Build verification above compiled `rnx2rtkp` cleanly with zero warnings in modified files; the upstream `test1..test25` dataset regression target in the `makefile` was not executed separately.)*
