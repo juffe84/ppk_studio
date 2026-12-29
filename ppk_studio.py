@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+import zlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QPointF, QRectF, QThread, QTimer, Qt, pyqtSignal
@@ -75,6 +76,8 @@ APP_TITLE = "GNSS PPK Studio"
 WORK_DIR = pathlib.Path.home() / "gnss_ppk_studio"
 CONFIG_PATH = WORK_DIR / "config.json"
 SWEPOS_CACHE_PATH = WORK_DIR / "swepos_stations_cache.json"
+BKG_CACHE_PATH = WORK_DIR / "bkg_stations_cache.json"
+BKG_BASE_URL = "https://igs.bkg.bund.de/root_ftp"
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +111,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_delta_h": True,
     "ppk_auto_frame": True,
     "ppk_use_vmf3": True,
+    "ppk_use_otl": False,
+    "ppk_use_l1l2_avg": False,
     "ppk_extra_dh": "0.0",
     "ppk_atmo": "Auto",
     "ppk_products": "Broadcast (vakio)",
@@ -131,6 +136,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mb_sys": "G,E",
     "mb_posmode": "static",
     "mb_min_fix": "30",
+    "mb_out_frame": "Auto (roverin/lähin kehys)",
 }
 
 
@@ -226,6 +232,64 @@ def _atx_antennas_freqs(atx_path: Optional[str]) -> Dict[str, set[str]]:
 
 def _atx_antennas_set(atx_path: Optional[str]) -> set[str]:
     return set(_atx_antennas_freqs(atx_path).keys())
+
+
+_ATX_PCO_CACHE: Dict[Tuple[str, int], Dict[str, Dict[str, Tuple[float, float, float]]]] = {}
+
+
+def get_antenna_pco_neu_m(ant_type: str, atx_path: Optional[str]) -> Dict[str, Tuple[float, float, float]]:
+    """Return calibrated ANTEX PCO (North, East, Up) in meters per frequency code (e.g. G01, G02)."""
+    norm = " ".join((ant_type or "").split())
+    if not norm or norm == "*" or not atx_path:
+        return {}
+    p = pathlib.Path(atx_path)
+    if not p.is_file():
+        return {}
+    try:
+        key = (str(p), p.stat().st_mtime_ns)
+    except OSError:
+        key = (str(p), 0)
+    if key not in _ATX_PCO_CACHE:
+        pcos: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+        cur_ant: Optional[str] = None
+        cur_freq: Optional[str] = None
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    lbl = line[60:80] if len(line) >= 60 else ""
+                    if "TYPE / SERIAL NO" in lbl:
+                        cur_ant = " ".join(line[:20].split())
+                        pcos.setdefault(cur_ant, {})
+                        cur_freq = None
+                    elif cur_ant and "START OF FREQUENCY" in lbl:
+                        cur_freq = line[:10].strip().upper() or None
+                    elif cur_ant and cur_freq and "NORTH / EAST / UP" in lbl:
+                        parts = line[:30].split()
+                        if len(parts) >= 3:
+                            try:
+                                n_mm, e_mm, u_mm = float(parts[0]), float(parts[1]), float(parts[2])
+                                pcos[cur_ant][cur_freq] = (n_mm / 1000.0, e_mm / 1000.0, u_mm / 1000.0)
+                            except ValueError:
+                                pass
+                    elif "END OF FREQUENCY" in lbl:
+                        cur_freq = None
+                    elif "END OF ANTENNA" in lbl:
+                        cur_ant = None
+                        cur_freq = None
+        except Exception:
+            pass
+        _ATX_PCO_CACHE[key] = pcos
+    pcos_map = _ATX_PCO_CACHE[key]
+    if norm in pcos_map:
+        return pcos_map[norm]
+    model = norm.split()[0]
+    radome_none = f"{model} NONE"
+    if radome_none in pcos_map:
+        return pcos_map[radome_none]
+    for a, fmap in pcos_map.items():
+        if a.startswith(model + " ") or a == model:
+            return fmap
+    return {}
 
 
 def check_antenna_in_atx(ant_type: str, atx_path: Optional[str]) -> Dict[str, Any]:
@@ -344,10 +408,19 @@ def _detect_local_frame(base_obs: pathlib.Path, base_hdr: Dict[str, Any]) -> Opt
     if xyz and any(abs(v) > 1.0 for v in xyz):
         lat, lon, _ = ecef_to_llh(*xyz)
 
-    # Explicit global ITRF/IGB coordinates must not be shifted
+    # Explicit global ITRF/IGB coordinates or non-Nordic country codes / global agencies must not be shifted
     if (
         any(k in comments_u for k in ("ITRF", "IGB14", "IGB20", "IGS14", "IGS20"))
         and not any(k in comments_u for k in ("SWEREF", "EUREF", "ETRS"))
+    ):
+        return None
+    if re.search(r"\b[A-Z0-9]{4}\d{2}(?!SWE|FIN|NOR|DNK)[A-Z]{3}\b", name_u) or re.search(
+        r"00(?!SWE|FIN|NOR|DNK)[A-Z]{3}", name_u
+    ):
+        return None
+    if (
+        any(k in agency_u for k in ("ESA", "ESOC", "JPL", "GFZ", "IAA", "NASA", "CDDIS"))
+        and not any(k in meta_u for k in ("SWEREF", "SWEPOS", "EUREF-FIN", "EUREF FIN", "EUREF89", "ETRS89-DNK"))
     ):
         return None
 
@@ -379,10 +452,12 @@ def _detect_local_frame(base_obs: pathlib.Path, base_hdr: Dict[str, Any]) -> Opt
         "EUREF-FIN" in meta_u
         or "EUREF FIN" in meta_u
         or "FINPOS" in meta_u
+        or "FINNREF" in meta_u
         or "00FIN" in name_u
         or "00FIN" in mk
         or "MML" in agency_u
         or "NLS" in agency_u
+        or re.search(r"\bFGI\b", agency_u)
     ):
         return "EUREF-FIN"
     if (
@@ -399,8 +474,11 @@ def _detect_local_frame(base_obs: pathlib.Path, base_hdr: Dict[str, Any]) -> Opt
         if ext == ".rxo" and 59.5 <= lat <= 70.2 and 19.2 <= lon <= 31.7:
             return "EUREF-FIN"
         if ext in (".rnx", ".obs"):
-            if (60.0 <= lat <= 68.5 and 21.5 <= lon <= 31.6) or (
-                59.7 <= lat < 60.5 and 19.5 <= lon <= 26.5
+            if (
+                (60.0 <= lat < 65.5 and 21.5 <= lon <= 31.6)
+                or (65.5 <= lat <= 68.5 and 24.2 <= lon <= 30.2)
+                or (68.5 < lat <= 69.95 and 26.2 <= lon <= 29.2)
+                or (59.7 <= lat < 60.5 and 19.2 <= lon <= 26.5)
             ):
                 return "EUREF-FIN"
     return None
@@ -971,6 +1049,15 @@ def decompress_crx_text(crx_text: str) -> str:
 
         if is_crx3:
             if ep_line.startswith(">"):
+                ev_flag_str = ep_line[31:32].strip()
+                if ev_flag_str.isdigit() and int(ev_flag_str) >= 2:
+                    n_ev = int(ep_line[32:35].strip() or "0")
+                    out_lines.append(ep_line)
+                    for _ in range(n_ev):
+                        if idx < n_lines:
+                            out_lines.append(lines[idx])
+                            idx += 1
+                    continue
                 epoch_buf = ep_line
                 obs_arcs.clear()
                 flag_bufs.clear()
@@ -980,6 +1067,14 @@ def decompress_crx_text(crx_text: str) -> str:
             n_sats = int(epoch_buf[32:35].strip() or "0")
             sat_str = epoch_buf[41:]
             sats = [sat_str[k : k + 3] for k in range(0, min(len(sat_str), n_sats * 3), 3)]
+
+            if ep_flag >= 2:
+                out_lines.append(epoch_buf[:35])
+                for _ in range(n_sats):
+                    if idx < n_lines:
+                        out_lines.append(lines[idx])
+                        idx += 1
+                continue
 
             clk_str = ""
             if idx < n_lines:
@@ -992,14 +1087,6 @@ def decompress_crx_text(crx_text: str) -> str:
                     else:
                         c_val = clk_arc.step(int(clk_line.strip()))
                     clk_str = f"{c_val / 1e12:15.12f}"
-
-            if ep_flag >= 2:
-                out_lines.append(epoch_buf[:35].ljust(41) + clk_str)
-                for _ in range(n_sats):
-                    if idx < n_lines:
-                        out_lines.append(lines[idx])
-                        idx += 1
-                continue
 
             out_ep = epoch_buf[:35]
             if clk_str:
@@ -1148,6 +1235,303 @@ def prepare_rinex_file(src_path: pathlib.Path, out_dir: pathlib.Path) -> List[pa
         return [rnx_path]
 
     return [src_path]
+
+
+def _parse_rinex3_header_details(path: pathlib.Path) -> Dict[str, Any]:
+    """Read raw RINEX 3.x header metadata, obs type lists, phase shifts, and GLONASS slots."""
+    version = ""
+    raw_lines: List[str] = []
+    obs_types: Dict[str, List[str]] = {}
+    phase_shifts: Dict[Tuple[str, str], List[str]] = {}
+    glo_slots: Dict[str, int] = {}
+    time_sys = "GPS"
+    cur_obs_sys = ""
+    cur_ps_key: Optional[Tuple[str, str]] = None
+    in_header = True
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        while in_header:
+            line = f.readline()
+            if not line:
+                break
+            line = line.rstrip("\r\n")
+            label = line[60:80].strip() if len(line) >= 60 else ""
+            if label == "END OF HEADER":
+                in_header = False
+                break
+            if label == "RINEX VERSION / TYPE":
+                version = line[:9].strip()
+                raw_lines.append(line)
+            elif label == "SYS / # / OBS TYPES":
+                if line[:1].strip():
+                    cur_obs_sys = line[0]
+                    obs_types.setdefault(cur_obs_sys, [])
+                if cur_obs_sys:
+                    obs_types[cur_obs_sys].extend(line[6:60].split())
+            elif label == "SYS / PHASE SHIFT":
+                if line[:1].strip():
+                    key = (line[0], line[2:5].strip())
+                    cur_ps_key = key
+                    phase_shifts.setdefault(key, [line])
+                elif cur_ps_key is not None:
+                    phase_shifts[cur_ps_key].append(line)
+            elif label == "GLONASS SLOT / FRQ #":
+                for slot, frq in re.findall(r"(R\d{2})\s+(-?\d+)", line[:60]):
+                    glo_slots.setdefault(slot, int(frq))
+            elif label == "TIME OF FIRST OBS":
+                ts = line[48:51].strip()
+                if ts:
+                    time_sys = ts
+            elif label == "TIME OF LAST OBS":
+                continue
+            else:
+                raw_lines.append(line)
+    return {
+        "version": version,
+        "raw_lines": raw_lines,
+        "obs_types": obs_types,
+        "phase_shifts": phase_shifts,
+        "glo_slots": glo_slots,
+        "time_sys": time_sys,
+    }
+
+
+def _iter_rinex3_epochs(path: pathlib.Path, out_events: List[List[str]]):
+    """Stream normal epochs from a RINEX 3.x obs file as (key_tuple, hdr_line, sat_lines)."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            if line[60:80].strip() == "END OF HEADER":
+                break
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            line = line.rstrip("\r\n")
+            if not line.startswith(">"):
+                continue
+            try:
+                flag = int(line[31:32].strip())
+                n_sat = int(line[32:35].strip())
+            except ValueError:
+                parts = line[1:].split()
+                if len(parts) < 2:
+                    continue
+                flag = int(parts[-2])
+                n_sat = int(parts[-1])
+            body = [f.readline().rstrip("\r\n") for _ in range(n_sat)]
+            if flag in (0, 1):
+                parts = line[1:].split()
+                if len(parts) < 6:
+                    continue
+                key = (
+                    int(parts[0]),
+                    int(parts[1]),
+                    int(parts[2]),
+                    int(parts[3]),
+                    int(parts[4]),
+                    round(float(parts[5]), 6),
+                )
+                yield key, line, body
+            else:
+                out_events.append([line, *body])
+
+
+def _remap_rinex3_sat_line(line: str, src_idx: List[Optional[int]]) -> str:
+    """Align a RINEX 3.x satellite observation line to the merged observation type order."""
+    sat_id = line[:3]
+    payload = line[3:]
+    n_avail = (len(payload) + 15) // 16
+    chunks: List[str] = []
+    for idx in src_idx:
+        if idx is None or idx >= n_avail:
+            chunks.append("                ")
+        else:
+            seg = payload[idx * 16 : (idx + 1) * 16]
+            chunks.append(seg if len(seg) == 16 else seg.ljust(16))
+    return (sat_id + "".join(chunks)).rstrip()
+
+
+def merge_rinex_obs_files(
+    obs_paths: List[pathlib.Path],
+    out_path: pathlib.Path,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> pathlib.Path:
+    """Merge multiple RINEX 3.x observation files of the same station in O(1) memory."""
+    emit = log_cb or (lambda _m: None)
+    uniq_paths = list(dict.fromkeys(pathlib.Path(p) for p in obs_paths))
+    if len(uniq_paths) <= 1:
+        return uniq_paths[0]
+
+    def _sort_key(p: pathlib.Path) -> Tuple[str, str]:
+        h = parse_rinex_header(p)
+        return (str(h.get("first_obs") or "9999-99-99 99:99:99"), p.name)
+
+    uniq_paths.sort(key=_sort_key)
+    meta_list = [_parse_rinex3_header_details(p) for p in uniq_paths]
+    if any(not m["version"].startswith("3.") for m in meta_list):
+        emit(
+            f"  [VAROITUS] Automaattinen RINEX-yhdistäminen tukee vain RINEX 3.x -muotoa; "
+            f"käytetään tiedostoa {uniq_paths[0].name}."
+        )
+        return uniq_paths[0]
+
+    base_hdr = parse_rinex_header(uniq_paths[0])
+    dh0 = base_hdr.get("delta_hen", [0.0, 0.0, 0.0])
+    for p in uniq_paths[1:]:
+        hp = parse_rinex_header(p)
+        dhp = hp.get("delta_hen", [0.0, 0.0, 0.0])
+        if any(abs(a - b) > 0.001 for a, b in zip(dh0, dhp)):
+            emit(
+                f"  ⚠ [VAROITUS] ANTENNA: DELTA H/E/N eroaa tiedostojen {uniq_paths[0].name} ({dh0}) "
+                f"ja {p.name} ({dhp}) välillä — käytetään ensimmäisen arvoa."
+            )
+
+    union_obs: Dict[str, List[str]] = {}
+    union_ps: Dict[Tuple[str, str], List[str]] = {}
+    union_glo: Dict[str, int] = {}
+    for m in meta_list:
+        for sys_ch, codes in m["obs_types"].items():
+            dst = union_obs.setdefault(sys_ch, [])
+            for code in codes:
+                if code not in dst:
+                    dst.append(code)
+        for key, lines in m["phase_shifts"].items():
+            union_ps.setdefault(key, lines)
+        for slot, frq in m["glo_slots"].items():
+            union_glo.setdefault(slot, frq)
+
+    remap_tables: List[Dict[str, Optional[List[Optional[int]]]]] = []
+    for m in meta_list:
+        tbl: Dict[str, Optional[List[Optional[int]]]] = {}
+        for sys_ch, src_codes in m["obs_types"].items():
+            dst_codes = union_obs[sys_ch]
+            if src_codes == dst_codes:
+                tbl[sys_ch] = None
+            else:
+                pos_map = {c: i for i, c in enumerate(src_codes)}
+                tbl[sys_ch] = [pos_map.get(c) for c in dst_codes]
+        remap_tables.append(tbl)
+
+    def _fmt_hdr(content: str, label: str) -> str:
+        return f"{content:<60s}{label:<20s}\n"
+
+    def _fmt_time_line(key: Tuple[int, int, int, int, int, float], tsys: str, label: str) -> str:
+        y, mo, d, h, mi, sec = key
+        return _fmt_hdr(f"{y:6d}{mo:6d}{d:6d}{h:6d}{mi:6d}{sec:13.7f}     {tsys:<3s}", label)
+
+    time_sys = meta_list[0]["time_sys"] or "GPS"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    header_lines: List[str] = []
+    for ln in meta_list[0]["raw_lines"]:
+        header_lines.append(ln.ljust(80) + "\n" if len(ln) < 80 else ln + "\n")
+    note = f"Merged {len(uniq_paths)} files by GNSS PPK Studio"
+    header_lines.append(_fmt_hdr(note[:60], "COMMENT"))
+    for sys_ch, codes in union_obs.items():
+        for i in range(0, len(codes), 13):
+            chunk = codes[i : i + 13]
+            prefix = f"{sys_ch}  {len(codes):3d}" if i == 0 else "      "
+            header_lines.append(_fmt_hdr(prefix + "".join(f" {c:<3s}" for c in chunk), "SYS / # / OBS TYPES"))
+    if union_glo:
+        items = list(union_glo.items())
+        for i in range(0, len(items), 8):
+            chunk = items[i : i + 8]
+            prefix = f"{len(items):3d}" if i == 0 else "   "
+            header_lines.append(
+                _fmt_hdr(prefix + "".join(f" {sl} {fr:2d}" for sl, fr in chunk), "GLONASS SLOT / FRQ #")
+            )
+    for lines in union_ps.values():
+        for ln in lines:
+            header_lines.append(ln.ljust(80) + "\n" if len(ln) < 80 else ln + "\n")
+
+    placeholder_first = _fmt_time_line((2000, 1, 1, 0, 0, 0.0), time_sys, "TIME OF FIRST OBS")
+    placeholder_last = _fmt_time_line((2000, 1, 1, 0, 0, 0.0), time_sys, "TIME OF LAST OBS")
+
+    events: List[List[str]] = [[] for _ in uniq_paths]
+    iters = [_iter_rinex3_epochs(p, events[i]) for i, p in enumerate(uniq_paths)]
+    cur: List[Optional[Tuple[Tuple[int, int, int, int, int, float], str, List[str]]]] = []
+    for it in iters:
+        cur.append(next(it, None))
+
+    first_key: Optional[Tuple[int, int, int, int, int, float]] = None
+    last_key: Optional[Tuple[int, int, int, int, int, float]] = None
+    n_epochs = 0
+    n_dups = 0
+    first_off = 0
+    last_off = 0
+
+    try:
+        with open(out_path, "w+b") as fout:
+            for ln in header_lines:
+                fout.write(ln.encode("ascii", errors="replace"))
+            first_off = fout.tell()
+            fout.write(placeholder_first.encode("ascii"))
+            last_off = fout.tell()
+            fout.write(placeholder_last.encode("ascii"))
+            fout.write(_fmt_hdr("", "END OF HEADER").encode("ascii"))
+
+            def _flush_events(idx: int) -> None:
+                if events[idx]:
+                    for ev in events[idx]:
+                        for el in ev:
+                            fout.write((el + "\n").encode("ascii", errors="replace"))
+                    events[idx].clear()
+
+            while True:
+                best_key: Optional[Tuple[int, int, int, int, int, float]] = None
+                for item in cur:
+                    if item is not None and (best_key is None or item[0] < best_key):
+                        best_key = item[0]
+                if best_key is None:
+                    break
+                matches = [i for i, item in enumerate(cur) if item is not None and item[0] == best_key]
+                best_idx = max(matches, key=lambda i: len(cur[i][2]))  # type: ignore[index]
+                if len(matches) > 1:
+                    n_dups += len(matches) - 1
+                chosen_key, chosen_hdr, chosen_sats = cur[best_idx]  # type: ignore[misc]
+                rmap = remap_tables[best_idx]
+
+                fout.write((chosen_hdr + "\n").encode("ascii", errors="replace"))
+                for sline in chosen_sats:
+                    if not sline:
+                        continue
+                    idx_map = rmap.get(sline[0])
+                    if idx_map is not None:
+                        sline = _remap_rinex3_sat_line(sline, idx_map)
+                    fout.write((sline + "\n").encode("ascii", errors="replace"))
+
+                if first_key is None:
+                    first_key = chosen_key
+                last_key = chosen_key
+                n_epochs += 1
+
+                for i in matches:
+                    _flush_events(i)
+                    cur[i] = next(iters[i], None)
+
+            if first_key is not None and last_key is not None:
+                fout.seek(first_off)
+                fout.write(_fmt_time_line(first_key, time_sys, "TIME OF FIRST OBS").encode("ascii"))
+                fout.seek(last_off)
+                fout.write(_fmt_time_line(last_key, time_sys, "TIME OF LAST OBS").encode("ascii"))
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        raise
+
+    if n_epochs == 0:
+        out_path.unlink(missing_ok=True)
+        raise RuntimeError(f"RINEX-yhdistäminen epäonnistui: ei epookkeja ({', '.join(p.name for p in uniq_paths)}).")
+
+    dup_txt = f", {n_dups} tuplaepookkia ohitettu" if n_dups else ""
+    emit(
+        f"  [Yhdistetty] {out_path.name}: {len(uniq_paths)} tiedostoa -> {n_epochs} epookkia"
+        f"{dup_txt} ({first_key[0]:04d}-{first_key[1]:02d}-{first_key[2]:02d} "
+        f"{first_key[3]:02d}:{first_key[4]:02d}:{int(first_key[5]):02d} -> "
+        f"{last_key[0]:04d}-{last_key[1]:02d}-{last_key[2]:02d} "
+        f"{last_key[3]:02d}:{last_key[4]:02d}:{int(last_key[5]):02d})"
+    )
+    return out_path
 
 
 # ---------------------------------------------------------------------------
@@ -1793,6 +2177,437 @@ def swepos_download_many(
     return [results[st.strip()] for st in stations if st.strip() in results]
 
 
+# ---------------------------------------------------------------------------
+# BKG (EUREF / IGS) anonymous HTTPS helpers
+# ---------------------------------------------------------------------------
+def _bkg_parse_country_filter(country_filter: str) -> set[str]:
+    tokens = [t.strip().upper() for t in re.split(r"[,;\s]+", country_filter or "") if t.strip()]
+    return {t[:3] for t in tokens if len(t) >= 3 and t not in ("ALL", "KAIKKI", "*")}
+
+
+def _bkg_list_dir_files(network: str, year: int, doy: str) -> Tuple[str, List[str]]:
+    net_u = (network or "EUREF").strip().upper()
+    if net_u not in ("EUREF", "IGS", "MGEX"):
+        net_u = "EUREF"
+    doy_s = f"{int(doy):03d}" if str(doy).strip().isdigit() else str(doy).strip()
+    url = f"{BKG_BASE_URL}/{net_u}/obs/{year}/{doy_s}/"
+    req = urllib.request.Request(url, headers={"User-Agent": "PPK_STUDIO/1.0"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+    files = sorted(set(re.findall(r'href="([^"]+\.(?:rnx|crx)\.gz)"', html)))
+    return url, files
+
+
+def _bkg_peek_header_xyz(url: str) -> Tuple[str, Optional[List[float]]]:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "PPK_STUDIO/1.0", "Range": "bytes=0-16383"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read()
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    txt = dec.decompress(raw).decode("utf-8", errors="ignore")
+    marker = ""
+    xyz: Optional[List[float]] = None
+    for ln in txt.splitlines():
+        lbl = ln[60:80]
+        if "MARKER NAME" in lbl:
+            marker = ln[:60].strip()
+        elif "APPROX POSITION XYZ" in lbl:
+            parts = ln[:60].split()
+            if len(parts) >= 3:
+                try:
+                    xyz = [float(parts[0]), float(parts[1]), float(parts[2])]
+                except ValueError:
+                    xyz = None
+        elif "END OF HEADER" in lbl:
+            break
+    return marker, xyz
+
+
+def bkg_list_stations_sorted(
+    network: str,
+    year: int,
+    doy: str,
+    rover_xyz: Optional[List[float]] = None,
+    country_filter: str = "",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> List[Dict[str, Any]]:
+    """List BKG EUREF/IGS stations for (year, doy), peek missing XYZ via HTTP Range, and sort by distance."""
+    doy_s = f"{int(doy):03d}" if str(doy).strip().isdigit() else str(doy).strip()
+    base_url, files = _bkg_list_dir_files(network, year, doy_s)
+    allow_cc = _bkg_parse_country_filter(country_filter)
+
+    by_station: Dict[str, Dict[str, Any]] = {}
+    for fname in files:
+        m = re.match(r"^([A-Z0-9]{9})_[RS]_\d{11}_01D_(?:30S_MO\.(?:crx|rnx)\.gz|(MN|GN|EN|RN|CN)\.rnx\.gz)$", fname)
+        if not m:
+            continue
+        st_code = m.group(1)
+        cc = st_code[6:9]
+        if allow_cc and cc not in allow_cc:
+            continue
+        entry = by_station.setdefault(
+            st_code,
+            {"station": st_code, "country": cc, "obs_file": "", "nav_files": [], "base_url": base_url, "network": network.upper()},
+        )
+        if "_MO." in fname:
+            if not entry["obs_file"] or (entry["obs_file"].endswith(".crx.gz") and fname.endswith(".rnx.gz")):
+                entry["obs_file"] = fname
+        else:
+            entry["nav_files"].append(fname)
+
+    entries = {k: v for k, v in by_station.items() if v["obs_file"]}
+    if not entries:
+        return []
+
+    cache: Dict[str, Any] = {}
+    try:
+        if BKG_CACHE_PATH.is_file():
+            loaded = json.loads(BKG_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+    except Exception:
+        cache = {}
+
+    missing = [st for st in sorted(entries.keys()) if not (cache.get(st) or {}).get("xyz")]
+    if missing:
+        if log_cb:
+            log_cb(f"Haetaan {len(missing)} BKG-aseman sijaintia (16 KB header-kurkistus)...")
+
+        def _peek_one(st_code: str) -> Tuple[str, str, Optional[List[float]]]:
+            try:
+                mk, xyz = _bkg_peek_header_xyz(base_url + entries[st_code]["obs_file"])
+                return st_code, mk or st_code[:4], xyz
+            except Exception:
+                return st_code, st_code[:4], None
+
+        updated = False
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(missing))) as ex:
+            for st_code, mk, xyz in ex.map(_peek_one, missing):
+                if xyz and any(abs(v) > 1.0 for v in xyz):
+                    cache[st_code] = {"marker": mk, "xyz": xyz}
+                    updated = True
+        if updated:
+            try:
+                WORK_DIR.mkdir(parents=True, exist_ok=True)
+                BKG_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+    has_rov = bool(rover_xyz and any(abs(v) > 1.0 for v in rover_xyz))
+    results: List[Dict[str, Any]] = []
+    for st_code, ent in entries.items():
+        info = cache.get(st_code) or {}
+        xyz = info.get("xyz")
+        mk = info.get("marker") or st_code[:4]
+        dist_km: Optional[float] = None
+        if has_rov and xyz and any(abs(v) > 1.0 for v in xyz):
+            assert rover_xyz is not None
+            dist_km = math.sqrt(sum((rover_xyz[i] - xyz[i]) ** 2 for i in range(3))) / 1000.0
+        results.append(
+            {
+                "station": st_code,
+                "marker": mk,
+                "country": ent["country"],
+                "network": ent["network"],
+                "obs_file": ent["obs_file"],
+                "nav_files": sorted(ent["nav_files"]),
+                "base_url": ent["base_url"],
+                "xyz": xyz,
+                "dist_km": dist_km,
+            }
+        )
+
+    if has_rov:
+        results.sort(key=lambda r: (r["dist_km"] is None, r["dist_km"] if r["dist_km"] is not None else 1e9, r["station"]))
+    else:
+        results.sort(key=lambda r: (r["country"], r["station"]))
+    return results
+
+
+def bkg_download_day(entry: Dict[str, Any], dest_dir: pathlib.Path) -> Dict[str, Any]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    base_url = str(entry["base_url"])
+    obs_fname = str(entry["obs_file"])
+    nav_fnames = list(entry.get("nav_files") or [])
+    mn_navs = [f for f in nav_fnames if "_MN." in f]
+    chosen_navs = mn_navs[:1] if mn_navs else nav_fnames
+    to_get = [obs_fname, *chosen_navs]
+
+    downloaded: List[str] = []
+    obs_files: List[str] = []
+    nav_files: List[str] = []
+    for fname in to_get:
+        local_gz = dest_dir / fname
+        tmp_gz = dest_dir / f".{fname}.tmp"
+        ok = _try_http_download(base_url + fname, tmp_gz, timeout=60)
+        if not ok:
+            tmp_gz.unlink(missing_ok=True)
+            if fname == obs_fname:
+                raise FileNotFoundError(f"BKG-lataus epäonnistui: {base_url}{fname}")
+            continue
+        os.replace(str(tmp_gz), str(local_gz))
+        downloaded.append(str(local_gz))
+        prepared = prepare_rinex_file(local_gz, dest_dir)
+        for p in prepared:
+            if fname == obs_fname:
+                obs_files.append(str(p))
+            else:
+                nav_files.append(str(p))
+    if not obs_files:
+        raise FileNotFoundError(f"Aseman {entry.get('station')} havaintotiedoston purku epäonnistui.")
+    return {
+        "downloaded": downloaded,
+        "obs_files": obs_files,
+        "nav_files": nav_files,
+        "header": parse_rinex_header(pathlib.Path(obs_files[0])),
+    }
+
+
+def bkg_download_many(
+    year: int,
+    doy: str,
+    entries: List[Dict[str, Any]],
+    base_dest: Optional[pathlib.Path] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> List[str]:
+    """Download multiple BKG EUREF/IGS stations for (year, doy) in parallel, reusing local cache."""
+    doy_s = f"{int(doy):03d}" if str(doy).strip().isdigit() else str(doy).strip()
+    root = base_dest or (WORK_DIR / "bkg")
+    results: Dict[str, str] = {}
+    to_fetch: List[Tuple[Dict[str, Any], pathlib.Path]] = []
+
+    for ent in entries:
+        st_code = str(ent.get("station") or "").strip()
+        if not st_code:
+            continue
+        dest_dir = root / f"{year}_{doy_s}_{st_code}"
+        if dest_dir.is_dir():
+            has_obs = any(dest_dir.glob(f"{st_code}*_MO.rnx")) or any(
+                p.suffix.lower() in (".rnx", ".obs", ".rxo") and not is_nav_file(p)
+                for p in dest_dir.iterdir()
+            )
+            has_nav = any(p.is_file() and is_nav_file(p) and not p.name.endswith(".gz") for p in dest_dir.iterdir())
+            if has_obs and has_nav:
+                results[st_code] = str(dest_dir)
+                if log_cb:
+                    log_cb(f"Välimuistista: {st_code} ({dest_dir.name})")
+                continue
+        to_fetch.append((ent, dest_dir))
+
+    if to_fetch:
+        if log_cb:
+            log_cb(f"Ladataan {len(to_fetch)} BKG-asemaa ({year}/{doy_s})...")
+
+        def _one(item: Tuple[Dict[str, Any], pathlib.Path]) -> Tuple[str, str]:
+            ent, ddir = item
+            bkg_download_day(ent, ddir)
+            return str(ent["station"]), str(ddir)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
+            futs = [ex.submit(_one, item) for item in to_fetch]
+            for fut in concurrent.futures.as_completed(futs):
+                st_code, ddir_str = fut.result()
+                results[st_code] = ddir_str
+                if log_cb:
+                    log_cb(f"Ladattu: {st_code} -> {ddir_str}")
+    return [results[str(e["station"]).strip()] for e in entries if str(e.get("station") or "").strip() in results]
+
+
+_BKG_SNX_LOCK = threading.Lock()
+
+
+def _gps_week_from_date(year: int, doy: int) -> int:
+    d_obj = dt.date(year, 1, 1) + dt.timedelta(days=doy - 1)
+    gps_epoch = dt.date(1980, 1, 6)
+    return (d_obj - gps_epoch).days // 7
+
+
+def bkg_fetch_epn_snx_coords(
+    year: int,
+    doy: int,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Tuple[float, float, float]]:
+    """Download and cache official daily EPN combined SINEX (ITRF2020 @ obs day) coordinates from BKG."""
+    doy_s = f"{int(doy):03d}"
+    cache_dir = WORK_DIR / "products" / "bkg_snx"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_json = cache_dir / f"{year}_{doy_s}_epn_coords.json"
+
+    with _BKG_SNX_LOCK:
+        if cache_json.is_file():
+            try:
+                raw_c = json.loads(cache_json.read_text(encoding="utf-8"))
+                if isinstance(raw_c, dict) and raw_c:
+                    return {k: (float(v[0]), float(v[1]), float(v[2])) for k, v in raw_c.items()}
+            except Exception:
+                pass
+
+        gps_wk = _gps_week_from_date(year, int(doy))
+        yd = f"{year}{doy_s}"
+        candidates = [
+            f"{BKG_BASE_URL}/EUREF/products/{gps_wk}/EUR0OPSFIN_{yd}0000_01D_01D_SOL.SNX.gz",
+            f"{BKG_BASE_URL}/EUREF/products/{gps_wk}/EUR0OPSRAP_{yd}0000_01D_01D_SOL.SNX.gz",
+        ]
+        snx_bytes: Optional[bytes] = None
+        used_name = ""
+        for url in candidates:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "PPK_STUDIO/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    snx_bytes = resp.read()
+                used_name = url.rsplit("/", 1)[-1]
+                break
+            except Exception:
+                continue
+
+        if not snx_bytes:
+            return {}
+
+        if log_cb:
+            log_cb(f"[Kehys] Ladattu virallinen EPN-koordinaattitiedosto: {used_name} ({len(snx_bytes)/1024:.0f} KB)")
+
+        txt = gzip.decompress(snx_bytes).decode("utf-8", errors="ignore")
+        in_est = False
+        parsed: Dict[str, Dict[str, float]] = {}
+        for ln in txt.splitlines():
+            if ln.startswith("+SOLUTION/ESTIMATE"):
+                in_est = True
+                continue
+            if ln.startswith("-SOLUTION/ESTIMATE"):
+                break
+            if not in_est or ln.startswith("*"):
+                continue
+            parts = ln.split()
+            if len(parts) >= 9 and parts[1] in ("STAX", "STAY", "STAZ"):
+                st4 = parts[2].upper()
+                try:
+                    parsed.setdefault(st4, {})[parts[1]] = float(parts[8])
+                except ValueError:
+                    continue
+
+        coords: Dict[str, List[float]] = {
+            st: [d["STAX"], d["STAY"], d["STAZ"]]
+            for st, d in parsed.items()
+            if "STAX" in d and "STAY" in d and "STAZ" in d
+        }
+        if coords:
+            try:
+                tmp_json = cache_dir / f".{year}_{doy_s}_epn_coords.tmp"
+                tmp_json.write_text(json.dumps(coords), encoding="utf-8")
+                os.replace(str(tmp_json), str(cache_json))
+            except Exception:
+                pass
+        return {k: (v[0], v[1], v[2]) for k, v in coords.items()}
+
+
+def _detect_nordic_frame_from_xyz(xyz: Optional[List[float]]) -> Optional[str]:
+    """Best-effort Nordic national frame guess from approximate ECEF XYZ (used only when no base station supplies one)."""
+    if not xyz or not any(abs(v) > 1.0 for v in xyz):
+        return None
+    lat, lon, _ = ecef_to_llh(*xyz)
+    if (
+        (60.0 <= lat < 65.5 and 21.5 <= lon <= 31.6)
+        or (65.5 <= lat <= 68.5 and 24.2 <= lon <= 30.2)
+        or (68.5 < lat <= 69.95 and 26.2 <= lon <= 29.2)
+        or (59.7 <= lat < 60.5 and 19.2 <= lon <= 26.5)
+    ):
+        return "EUREF-FIN"
+    if 55.3 <= lat <= 69.1 and 11.1 <= lon <= 24.15:
+        if lat < 58.9 and lon < 11.5:
+            return None
+        return "SWEREF99"
+    if 57.9 <= lat <= 71.2 and 4.5 <= lon <= 31.2:
+        if lat <= 72.0:
+            return "EUREF89"
+    if 54.5 <= lat <= 57.8 and 8.0 <= lon <= 15.2:
+        return "ETRS89-DNK"
+    return None
+
+
+_NGL_IGS20_LOCK = threading.Lock()
+
+
+def ngl_fetch_igs20_coord(
+    st4: str,
+    obs_epoch: float,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[Tuple[float, float, float]]:
+    """Fetch recent IGS20 (ITRF2020) daily time-series tail from Nevada Geodetic Lab and linearly fit to obs_epoch."""
+    st4_u = (st4 or "").strip().upper()[:4]
+    if len(st4_u) != 4:
+        return None
+    cache_dir = WORK_DIR / "products" / "ngl_igs20"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_json = cache_dir / f"{st4_u}.json"
+
+    rows: List[List[float]] = []
+    with _NGL_IGS20_LOCK:
+        if cache_json.is_file():
+            try:
+                cached = json.loads(cache_json.read_text(encoding="utf-8"))
+                if isinstance(cached, list) and len(cached) >= 10:
+                    t_max_c = max(float(r[0]) for r in cached)
+                    if abs(obs_epoch - t_max_c) <= 2.0:
+                        rows = cached
+            except Exception:
+                rows = []
+
+        if not rows:
+            url = f"https://geodesy.unr.edu/gps_timeseries/IGS20/txyz/{st4_u}.txyz2"
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "PPK_STUDIO/1.0", "Range": "bytes=-65536"},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+            parsed: List[List[float]] = []
+            for ln in body.splitlines():
+                ps = ln.split()
+                if len(ps) >= 6 and ps[0].upper() == st4_u:
+                    try:
+                        parsed.append([float(ps[2]), float(ps[3]), float(ps[4]), float(ps[5])])
+                    except ValueError:
+                        continue
+            if len(parsed) < 10:
+                return None
+            rows = parsed
+            try:
+                tmp_json = cache_dir / f".{st4_u}.tmp"
+                tmp_json.write_text(json.dumps(rows), encoding="utf-8")
+                os.replace(str(tmp_json), str(cache_json))
+            except Exception:
+                pass
+
+    t_last = max(r[0] for r in rows)
+    # Reject dead/stale stations whose time series ends more than 2 years away from obs_epoch
+    if abs(obs_epoch - t_last) > 2.0:
+        if log_cb:
+            log_cb(f"⚠ [Kehys] NGL IGS20 ({st4_u}) päättyy {t_last:.2f} (> 2 v päässä {obs_epoch:.2f}) — ohitetaan.")
+        return None
+
+    recent = [r for r in rows if t_last - 1.5 <= r[0] <= t_last]
+    if len(recent) < 10:
+        recent = rows[-min(len(rows), 200):]
+
+    def _fit_axis(idx: int) -> float:
+        vals = sorted(r[idx] for r in recent)
+        med = vals[len(vals) // 2]
+        inliers = [r for r in recent if abs(r[idx] - med) <= 0.05]
+        use = inliers if len(inliers) >= 10 else recent
+        n = len(use)
+        tm = sum(r[0] for r in use) / n
+        ym = sum(r[idx] for r in use) / n
+        den = sum((r[0] - tm) ** 2 for r in use)
+        if den < 1e-6:
+            return ym
+        slope = sum((r[0] - tm) * (r[idx] - ym) for r in use) / den
+        return ym + slope * (obs_epoch - tm)
+
+    return (_fit_axis(1), _fit_axis(2), _fit_axis(3))
+
+
 def _unpack_product_file(local_path: pathlib.Path, dest_dir: pathlib.Path) -> pathlib.Path:
     """Decompress .gz product files (.SP3.gz / .INX.gz) and return the plain file path."""
     if local_path.suffix.lower() == ".gz":
@@ -2193,6 +3008,201 @@ def write_vmf3_station_file(
 
 
 # ---------------------------------------------------------------------------
+# Ocean Tide Loading (OTL / FES2014b via EPNCB BLQ)
+# ---------------------------------------------------------------------------
+_OTL_BLQ_URL = "https://epncb.oma.be/pub/station/general/EPN_FES2014b.BLQ"
+_OTL_LOCK = threading.Lock()
+_OTL_CACHE: Optional[Dict[str, Tuple[float, float, List[str], List[List[float]]]]] = None
+
+
+def _ensure_epn_blq(
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Tuple[float, float, List[str], List[List[float]]]]:
+    """Download/cache EPNCB EPN_FES2014b.BLQ and parse station harmonic blocks."""
+    global _OTL_CACHE
+    with _OTL_LOCK:
+        if _OTL_CACHE is not None:
+            return _OTL_CACHE
+        otl_dir = WORK_DIR / "products" / "otl"
+        otl_dir.mkdir(parents=True, exist_ok=True)
+        blq_path = otl_dir / "EPN_FES2014b.BLQ"
+        need_dl = not blq_path.is_file() or blq_path.stat().st_size < 10000
+        if not need_dl:
+            age_days = (dt.datetime.now().timestamp() - blq_path.stat().st_mtime) / 86400.0
+            need_dl = age_days > 90.0
+        if need_dl:
+            try:
+                if log_cb:
+                    log_cb("[OTL] Ladataan EPNCB EPN_FES2014b.BLQ...")
+                req = urllib.request.Request(_OTL_BLQ_URL, headers={"User-Agent": "GNSS-PPK-Studio/1.0"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    raw = resp.read()
+                if len(raw) < 10000:
+                    raise RuntimeError("Ladattu BLQ-tiedosto on odottamattoman pieni.")
+                blq_path.write_bytes(raw)
+            except Exception as exc:
+                if not blq_path.is_file():
+                    raise RuntimeError(f"EPN_FES2014b.BLQ-lataus epäonnistui: {exc}") from exc
+                if log_cb:
+                    log_cb(f"⚠ [OTL] Päivitys epäonnistui ({exc}), käytetään välimuistin BLQ-tiedostoa.")
+
+        text = blq_path.read_text(encoding="ascii", errors="ignore")
+        lines = text.splitlines()
+        db: Dict[str, Tuple[float, float, List[str], List[List[float]]]] = {}
+        i = 0
+        while i < len(lines):
+            s = lines[i].strip()
+            if s and not s.startswith("$$") and len(s) <= 16 and re.match(r"^[A-Z0-9]{4}", s):
+                st_code = s[:4].upper()
+                j = i + 1
+                ll: Optional[Tuple[float, float]] = None
+                num_lines: List[str] = []
+                while j < len(lines) and len(num_lines) < 6:
+                    ls = lines[j].strip()
+                    if ls.startswith("$$"):
+                        m = re.search(r"lon/lat:\s*([-\d.]+)\s+([-\d.]+)", ls)
+                        if m:
+                            ll = (float(m.group(2)), float(m.group(1)))
+                    elif ls and not ls.startswith("$$"):
+                        num_lines.append(lines[j])
+                    j += 1
+                if len(num_lines) == 6 and ll is not None:
+                    try:
+                        mat = [[float(v) for v in nl.split()] for nl in num_lines]
+                        if all(len(row) == 11 for row in mat):
+                            db.setdefault(st_code, (ll[0], ll[1], num_lines, mat))
+                    except ValueError:
+                        pass
+                i = j
+            else:
+                i += 1
+        if not db:
+            raise RuntimeError("EPN_FES2014b.BLQ ei sisältänyt yhtään kelvollista asemalohkoa.")
+        _OTL_CACHE = db
+        return db
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _build_otl_station_block(
+    sta_name: str,
+    lat_d: float,
+    lon_d: float,
+    db: Dict[str, Tuple[float, float, List[str], List[List[float]]]],
+) -> Tuple[Optional[List[str]], str]:
+    """Return (6 BLQ numeric lines, description) for exact or IDW-interpolated FES2014b OTL."""
+    dists = sorted(
+        ((_haversine_km(lat_d, lon_d, v[0], v[1]), code, v) for code, v in db.items()),
+        key=lambda x: x[0],
+    )
+    d0, code0, (_, _, raw0, _) = dists[0]
+    if d0 <= 5.0:
+        return list(raw0), f"{code0} (tarkka, {d0:.1f} km, M2={float(raw0[0].split()[0])*1000:.2f} mm)"
+    near = [item for item in dists[:4] if item[0] <= 500.0]
+    if not near:
+        return None, f"ei EPN-asemaa 500 km sisällä (lähin {code0} {d0:.0f} km)"
+
+    # Complex phasor IDW interpolation (avoids +-180 deg phase wrap artifacts)
+    weights = [1.0 / (max(item[0], 0.5) ** 2) for item in near]
+    w_sum = sum(weights)
+    amp_rows: List[List[float]] = []
+    ph_rows: List[List[float]] = []
+    for comp in range(3):
+        a_row: List[float] = []
+        p_row: List[float] = []
+        for col in range(11):
+            re_v = 0.0
+            im_v = 0.0
+            for w, (_, _, (_, _, _, mat)) in zip(weights, near):
+                amp = mat[comp][col]
+                rad = math.radians(mat[comp + 3][col])
+                re_v += w * amp * math.cos(rad)
+                im_v += w * amp * math.sin(rad)
+            re_v /= w_sum
+            im_v /= w_sum
+            a_row.append(math.hypot(re_v, im_v))
+            p_row.append(math.degrees(math.atan2(im_v, re_v)))
+        amp_rows.append(a_row)
+        ph_rows.append(p_row)
+
+    def _fmt_amp(a: float) -> str:
+        if a < 1.0:
+            return f" {f'{a:.5f}'[1:]:>6s}"
+        return f"{a:7.5f}"
+
+    out_lines = ["".join(_fmt_amp(a) for a in row) for row in amp_rows]
+    out_lines += ["".join(f"{ph:7.1f}" for ph in row) for row in ph_rows]
+    used_names = ",".join(item[1] for item in near)
+    return out_lines, f"interp({used_names}, lähin {d0:.1f} km, M2={amp_rows[0][0]*1000:.2f} mm)"
+
+
+def write_otl_blq_file(
+    out_path: pathlib.Path,
+    rover_name: str,
+    rover_xyz: Tuple[float, float, float],
+    base_name: str,
+    base_xyz: Tuple[float, float, float],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """Generate a 2-station RTKLIB BLQ file from EPNCB EPN_FES2014b.BLQ."""
+    try:
+        db = _ensure_epn_blq(log_cb=log_cb)
+        entries: List[Tuple[str, str, List[str], str]] = []
+        seen: set[str] = set()
+        for role, name, xyz in (("Rover", rover_name, rover_xyz), ("Base", base_name, base_xyz)):
+            st_lbl = (name or "").strip()[:16]
+            if not st_lbl:
+                if log_cb:
+                    log_cb(f"⚠ [OTL] {role}-aseman MARKER NAME puuttuu -> OTL ohitetaan tälle asemalle.")
+                continue
+            if st_lbl.upper() in seen:
+                continue
+            if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz) or math.sqrt(sum(v * v for v in xyz)) < 3.0e6:
+                continue
+            lat_d, lon_d, _ = ecef_to_llh(*xyz)
+            num_lines, desc = _build_otl_station_block(st_lbl, lat_d, lon_d, db)
+            if num_lines is None:
+                if log_cb:
+                    log_cb(f"⚠ [OTL] {role} '{st_lbl}': {desc} (OTL=0).")
+                continue
+            entries.append((role, st_lbl, num_lines, desc))
+            seen.add(st_lbl.upper())
+
+        if not entries:
+            if log_cb:
+                log_cb("⚠ [OTL] Yhdellekään asemalle ei saatu BLQ-parametreja -> käytetään pelkkää solid-vuorovettä.")
+            return None
+
+        lines = [
+            "$$ Ocean loading displacement (FES2014b via EPNCB)",
+            "$$ COLUMN ORDER:  M2  S2  N2  K2  K1  O1  P1  Q1  MF  MM SSA",
+            "$$ END HEADER",
+            "$$",
+        ]
+        summary_parts: List[str] = []
+        for role, st_lbl, num_lines, desc in entries:
+            lines.append(f"  {st_lbl}")
+            lines.extend(num_lines)
+            lines.append("$$")
+            summary_parts.append(f"{role} {st_lbl}={desc}")
+        out_path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        if log_cb:
+            log_cb(f"[OTL] FES2014b BLQ valmis: {' | '.join(summary_parts)}")
+        return str(out_path)
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"⚠ [OTL] Merivuorovesikorjausta ei voitu käyttää ({exc}) -> käytetään pelkkää solid-vuorovettä.")
+        return None
+
+
+# ---------------------------------------------------------------------------
 # PPK Solver (convbin + rnx2rtkp)
 # ---------------------------------------------------------------------------
 def _run_stream_proc(
@@ -2416,6 +3426,25 @@ def _prepare_ppk_inputs(
         nav_list = cached_nav
         emit(f"Käytetään valmiiksi purettuja RINEX-tiedostoja ({rover_obs.name}).")
         rover_hdr = parse_rinex_header(rover_obs)
+        if len(base_obs_list) > 1:
+            hdrs_b = [parse_rinex_header(p) for p in base_obs_list]
+            mks_b = {(h.get("marker_name") or "").strip().upper() for h in hdrs_b}
+            xyz0 = hdrs_b[0].get("approx_xyz")
+            same_pos = all(
+                xyz0 is not None
+                and h.get("approx_xyz") is not None
+                and math.dist(xyz0, h["approx_xyz"]) < 100.0
+                for h in hdrs_b[1:]
+            )
+            if len(mks_b) == 1 and "" not in mks_b and same_pos:
+                safe_mk = re.sub(r"[^A-Za-z0-9._-]+", "_", hdrs_b[0]["marker_name"]).strip("_") or "base"
+                m_tag = re.search(r"([A-Z0-9]{4}\d{2}(?:SWE|FIN|NOR|DNK))", base_obs_list[0].name.upper())
+                m_stem = m_tag.group(1) if m_tag else safe_mk
+                m_ext = base_obs_list[0].suffix.lower()
+                if m_ext not in (".rxo", ".rnx", ".obs"):
+                    m_ext = ".rnx"
+                merged_b = merge_rinex_obs_files(base_obs_list, job_dir / "base" / f"{m_stem}_merged{m_ext}", log_cb=emit)
+                base_obs_list = [merged_b]
         base_obs = base_obs_list[0]
         base_hdr = parse_rinex_header(base_obs)
     else:
@@ -2471,6 +3500,25 @@ def _prepare_ppk_inputs(
         if not base_obs_list:
             raise ValueError("Tukiaseman havaintotiedostoa (.obs/.rnx/.rxo/.rtcm3) ei löytynyt.")
 
+        if len(base_obs_list) > 1:
+            hdrs_b = [parse_rinex_header(p) for p in base_obs_list]
+            mks_b = {(h.get("marker_name") or "").strip().upper() for h in hdrs_b}
+            xyz0 = hdrs_b[0].get("approx_xyz")
+            same_pos = all(
+                xyz0 is not None
+                and h.get("approx_xyz") is not None
+                and math.dist(xyz0, h["approx_xyz"]) < 100.0
+                for h in hdrs_b[1:]
+            )
+            if len(mks_b) == 1 and "" not in mks_b and same_pos:
+                safe_mk = re.sub(r"[^A-Za-z0-9._-]+", "_", hdrs_b[0]["marker_name"]).strip("_") or "base"
+                m_tag = re.search(r"([A-Z0-9]{4}\d{2}(?:SWE|FIN|NOR|DNK))", base_obs_list[0].name.upper())
+                m_stem = m_tag.group(1) if m_tag else safe_mk
+                m_ext = base_obs_list[0].suffix.lower()
+                if m_ext not in (".rxo", ".rnx", ".obs"):
+                    m_ext = ".rnx"
+                merged_b = merge_rinex_obs_files(base_obs_list, job_dir / "base" / f"{m_stem}_merged{m_ext}", log_cb=emit)
+                base_obs_list = [merged_b]
         base_obs = base_obs_list[0]
         base_hdr = parse_rinex_header(base_obs)
         emit(
@@ -2624,13 +3672,16 @@ def _prepare_ppk_inputs(
     systems = str(params.get("systems") or "G,E")
     elev_mask = str(params.get("elev_mask") or "15")
     use_vmf3 = bool(params.get("use_vmf3", False))
+    use_otl = bool(params.get("use_otl", False))
+    use_l1l2_avg = bool(params.get("use_l1l2_avg", False))
 
     atx_log_label = "pois (valinnainen)" if not use_atx else (pathlib.Path(atx_path).name if atx_path else "ei")
     sat_atx_label = pathlib.Path(sat_atx_path).name if sat_atx_path else "ei"
     vmf_log_label = "+VMF3(V3GR)" if use_vmf3 else ""
+    otl_log_label = "+OTL(FES2014b)" if use_otl else ""
     emit(
         f"Asetukset: kantaväli={baseline_km:.2f} km · kesto={dur_s/60.0:.1f} min · "
-        f"mode={pos_opt} · sys={systems} · freq={freq_opt} · sateph={sateph_opt} · {ionoopt}+{tropopt}{vmf_log_label} · "
+        f"mode={pos_opt} · sys={systems} · freq={freq_opt} · sateph={sateph_opt} · {ionoopt}+{tropopt}{vmf_log_label}{otl_log_label} · "
         f"mask={elev_mask}° · ATX={atx_log_label} (PCV={'on' if use_atx else 'off'}, SAT={sat_atx_label})"
     )
 
@@ -2689,7 +3740,60 @@ def _prepare_ppk_inputs(
     frame_transform: Optional[Dict[str, Any]] = None
     auto_frame = bool(params.get("auto_frame", True))
     if sateph_opt == "precise" and auto_frame:
-        local_frame = _detect_local_frame(base_obs, base_hdr)
+        sp3_frame, sp3_epsg, sp3_tok = _detect_sp3_frame(nav_list, log_cb=emit)
+        obs_dt = ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)
+        obs_epoch = obs_dt.year + (obs_dt.timetuple().tm_yday - 0.5) / 365.25
+
+        # Prefer official daily EPN combined SINEX (ITRF2020 @ obs day) for BKG stations
+        # instead of RINEX APPROX POSITION XYZ (which can be decades stale across Europe).
+        used_epn_snx = False
+        in_bkg_dir = any(p.name.lower() == "bkg" for p in base_obs.parents)
+        in_swepos_dir = any(p.name.lower() == "swepos" for p in base_obs.parents)
+        is_swepos_hdr = (not in_bkg_dir) and (
+            "SWEPOS" in str(base_hdr.get("agency") or "").upper()
+            or "SWEREF" in " ".join(base_hdr.get("frame_comments") or []).upper()
+        )
+        is_bkg_obs = in_bkg_dir or (
+            not in_swepos_dir
+            and not is_swepos_hdr
+            and bool(re.match(r"^[A-Z0-9]{9}_[RS]_\d{11}_01D_", base_obs.name.upper()))
+        )
+        if is_bkg_obs and sp3_epsg == "EPSG:9988":
+            st4 = (base_obs.name[:4] or str(base_hdr.get("marker_name") or "")[:4]).strip().upper()
+            try:
+                snx_map = bkg_fetch_epn_snx_coords(obs_dt.year, obs_dt.timetuple().tm_yday, log_cb=emit)
+                snx_xyz = snx_map.get(st4)
+                coord_src = "EPN_SNX"
+                coord_label = f"EPN SINEX ({st4} -> {sp3_frame} @ {obs_dt.strftime('%Y-%m-%d')})"
+                if not snx_xyz:
+                    ngl_xyz = ngl_fetch_igs20_coord(st4, obs_epoch, log_cb=emit)
+                    if ngl_xyz:
+                        snx_xyz = ngl_xyz
+                        coord_src = "NGL_IGS20"
+                        coord_label = f"NGL IGS20 ({st4} -> {sp3_frame} @ {obs_epoch:.3f})"
+                if snx_xyz:
+                    de_h = float(base_hdr["delta_hen"][1]) if use_delta_h else 0.0
+                    dn_h = float(base_hdr["delta_hen"][2]) if use_delta_h else 0.0
+                    new_ref = apply_enu_offset_to_ecef(snx_xyz[0], snx_xyz[1], snx_xyz[2], de_h, dn_h, total_dh)
+                    de_s, dn_s, du_s = ecef_diff_to_enu(ref_xyz[0], ref_xyz[1], ref_xyz[2], *new_ref)
+                    ref_xyz = new_ref
+                    frame_transform = {
+                        "frame": sp3_frame,
+                        "target_frame": sp3_frame,
+                        "target_epsg": sp3_epsg,
+                        "sp3_token": sp3_tok,
+                        "epoch": obs_epoch,
+                        "source": coord_src,
+                    }
+                    used_epn_snx = True
+                    emit(
+                        f"[Kehys] {coord_label}: "
+                        f"tarkka koordinaatti haettu (korjaus RINEX-otsikosta dE={de_s:+.3f} m, dN={dn_s:+.3f} m, dU={du_s:+.3f} m)."
+                    )
+            except Exception as exc:
+                emit(f"⚠ [Kehys] Tarkka koordinaattihaku epäonnistui ({exc}); jatketaan normaalilla kehystunnistuksella.")
+
+        local_frame = None if used_epn_snx else _detect_local_frame(base_obs, base_hdr)
         if local_frame:
             proj_st = find_proj_status()
             if not proj_st["engine"]:
@@ -2698,9 +3802,6 @@ def _prepare_ppk_inputs(
                     f"(Pitkillä kantaväleillä tämä voi aiheuttaa useiden senttien virheen.)"
                 )
             else:
-                sp3_frame, sp3_epsg, sp3_tok = _detect_sp3_frame(nav_list, log_cb=emit)
-                obs_dt = ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)
-                obs_epoch = obs_dt.year + (obs_dt.timetuple().tm_yday - 0.5) / 365.25
                 try:
                     itrf_xyz = _transform_xyz_points_nkg(
                         [ref_xyz],
@@ -2747,6 +3848,25 @@ def _prepare_ppk_inputs(
                 ref_xyz, log_cb=emit,
             )
 
+    blq_file: Optional[str] = None
+    if use_otl:
+        r_xyz_o = rover_hdr.get("approx_xyz")
+        r_ok = (
+            r_xyz_o is not None
+            and len(r_xyz_o) == 3
+            and all(math.isfinite(v) for v in r_xyz_o)
+            and math.sqrt(sum(v * v for v in r_xyz_o)) >= 3.0e6
+        )
+        r_xyz_use = (float(r_xyz_o[0]), float(r_xyz_o[1]), float(r_xyz_o[2])) if r_ok else (0.0, 0.0, 0.0)
+        blq_file = write_otl_blq_file(
+            job_dir / "otl.blq",
+            str(rover_hdr.get("marker_name") or ""),
+            r_xyz_use,
+            str(base_hdr.get("marker_name") or ""),
+            ref_xyz,
+            log_cb=emit,
+        )
+
     rov_rnxopt = _detect_gps_l2_rnxopt(rover_obs)
     base_rnxopt = _detect_gps_l2_rnxopt(base_obs)
     if rov_rnxopt:
@@ -2761,7 +3881,7 @@ def _prepare_ppk_inputs(
         "pos1-soltype       =combined",
         f"pos1-elmask        ={elev_mask}",
         "pos1-dynamics      =off",
-        "pos1-tidecorr      =solid",
+        f"pos1-tidecorr      ={'solid+otl' if blq_file else 'solid'}",
         f"pos1-ionoopt       ={ionoopt}",
         f"pos1-tropopt       ={tropopt}",
         f"pos1-sateph        ={sateph_opt}",
@@ -2826,6 +3946,7 @@ def _prepare_ppk_inputs(
         f"file-satantfile    ={sat_atx_path or ''}",
         f"file-rcvantfile    ={atx_path or ''}",
         f"file-vmffile       ={vmf_file or ''}",
+        f"file-blqfile       ={blq_file or ''}",
     ]
     conf_path.write_text("\n".join(conf_lines) + "\n", encoding="utf-8")
 
@@ -2863,6 +3984,7 @@ def _prepare_ppk_inputs(
         "tropopt": tropopt,
         "posmode": pos_opt,
         "vmf_used": bool(vmf_file),
+        "otl_used": bool(blq_file),
         "atx_path": atx_path,
         "sat_atx_path": sat_atx_path,
         "common_args": common_args,
@@ -3193,7 +4315,7 @@ def run_ppk_job(
         )
 
     ft_info = prep.get("frame_transform")
-    if ft_info:
+    if ft_info and ft_info.get("frame") != ft_info.get("target_frame"):
         fr_name = ft_info["frame"]
         fr_epoch = float(ft_info["epoch"])
         fr_target = str(ft_info.get("target_frame") or "ITRF2020")
@@ -3342,6 +4464,47 @@ def run_ppk_job(
             us.append(abs(du_m) * 1000.0)
         spread_mm = {"e_mm": round(max(es), 2), "n_mm": round(max(ns), 2), "u_mm": round(max(us), 2)}
 
+    l1l2_avg_shift_mm = 0.0
+    if bool(params.get("use_l1l2_avg", False)):
+        rover_ant_raw = re.sub(r"[\s\"]+", " ", str(rover_hdr.get("antenna") or "")).strip()
+        freq_used = str(params.get("frequency") or "l1+l2").strip().lower()
+        pco_map = get_antenna_pco_neu_m(rover_ant_raw, atx_path) if atx_path else {}
+        if "G01" in pco_map and "G02" in pco_map:
+            g01_u = pco_map["G01"][2]
+            g02_u = pco_map["G02"][2]
+            du_m = 0.5 * (g01_u + g02_u)
+            if abs(du_m) >= 1e-6:
+                sol_xyz = list(apply_enu_offset_to_ecef(sol_xyz[0], sol_xyz[1], sol_xyz[2], 0.0, 0.0, du_m))
+                sol_lat, sol_lon, sol_h = ecef_to_llh(sol_xyz[0], sol_xyz[1], sol_xyz[2])
+                l1l2_avg_shift_mm = round(du_m * 1000.0, 2)
+                emit(
+                    f"[L1/L2-keskiarvo] Rover '{rover_ant_raw}' ({pathlib.Path(atx_path).name}): "
+                    f"korkeutta siirretty {l1l2_avg_shift_mm:+.2f} mm "
+                    f"(G01={g01_u*1000:+.2f}, G02={g02_u*1000:+.2f} mm) -> H={sol_h:.4f} m "
+                    f"(raaka .pos jää alkuperäiseksi)."
+                )
+            else:
+                emit(
+                    f"ℹ [L1/L2-keskiarvo] Roverin '{rover_ant_raw}' G01/G02-keskiarvo on 0.00 mm -> lisäsiirtoa ei tehty."
+                )
+        elif ionoopt == "dual-freq":
+            emit(
+                "⚠ [L1/L2-keskiarvo] VAROITUS: Ilman roverin G01/G02-kalibrointia ÄLÄ käytä dual-freq-tilaa "
+                "— korkeus voi heittää ~+40 mm! Käytä lyhyellä välillä brdc-tilaa tai kytke custom .atx päälle. "
+                "Lisäsiirtoa ei tehty."
+            )
+        elif freq_used == "l1":
+            emit(
+                "⚠ [L1/L2-keskiarvo] Huom: taajuus on pelkkä 'l1' (ei l1+l2) eikä roverilla ole G01/G02-kalibrointia "
+                "-> tulos on L1-korkeus, ei L1+L2-keskiarvo. Lisäsiirtoa ei tehty."
+            )
+        else:
+            extra_len = " (⚠ pitkällä kantavälillä suositus on dual-freq + custom .atx)" if baseline_km >= 15.0 else ""
+            emit(
+                f"ℹ [L1/L2-keskiarvo] Ilman roverin G01/G02-kalibrointia ({ionoopt}) tulos on jo kalibroimaton "
+                f"L1+L2-keskiarvo -> lisäsiirtoa ei tehty.{extra_len}"
+            )
+
     enu_diff_mm = None
     if rover_hdr.get("approx_xyz") and any(abs(v) > 1.0 for v in rover_hdr["approx_xyz"]):
         rx, ry, rz = rover_hdr["approx_xyz"]
@@ -3373,6 +4536,9 @@ def run_ppk_job(
         "ionoopt": ionoopt,
         "tropopt": tropopt,
         "vmf_used": prep.get("vmf_used", False),
+        "otl_used": prep.get("otl_used", False),
+        "l1l2_avg_shift_mm": l1l2_avg_shift_mm,
+        "frame_transform": ft_info,
         "baseline_km": round(baseline_km, 2),
         "workers_used": n_workers,
         "elapsed_s": total_elapsed,
@@ -3948,9 +5114,36 @@ def run_multibase_network_job(
     rover_hdr = parse_rinex_header(rover_obs)
     emit(f"Rover valmis: {rover_obs.name} ({rover_hdr.get('first_obs') or '?'} -> {rover_hdr.get('last_obs') or '?'})")
 
-    # Unpack all base packages first and group observation files by station marker_name
-    station_groups: List[Tuple[str, str, List[str], List[str], Dict[str, Any]]] = []
+    # Unpack all base packages first and group observation files by station marker_name ACROSS all packages
+    # (e.g. combining 12h MML ekku.zip + tokku.zip into one continuous 24h arc per station).
+    grouped_entries: List[Dict[str, Any]] = []
     global_navs: List[str] = []
+    _ovr_keys = (
+        "products_mode",
+        "atmo_mode",
+        "frequency",
+        "systems",
+        "posmode",
+        "elev_mask",
+        "extra_delta_h",
+        "use_vmf3",
+        "use_otl",
+        "use_atx",
+    )
+
+    def _dedup_nav_keep_largest(paths: List[str]) -> List[str]:
+        by_name: Dict[str, Tuple[int, str]] = {}
+        for ps in paths:
+            pp = pathlib.Path(ps)
+            try:
+                sz = pp.stat().st_size if pp.is_file() else 0
+            except OSError:
+                sz = 0
+            prev = by_name.get(pp.name)
+            if prev is None or sz > prev[0]:
+                by_name[pp.name] = (sz, ps)
+        return [v[1] for v in by_name.values()]
+
     for idx, st_cfg in enumerate(station_cfgs, start=1):
         zp = pathlib.Path(st_cfg["path"]).expanduser()
         if zp.is_dir():
@@ -3988,13 +5181,74 @@ def run_multibase_network_job(
         if not obs_list:
             emit(f"  [OHITETAAN] Lähteestä {zp.name} ei löytynyt havaintotiedostoa.")
             continue
-        by_marker: Dict[str, List[str]] = {}
         for op in obs_list:
             hdr = parse_rinex_header(op)
             mk = (hdr.get("marker_name") or op.stem[:4] or zp.stem).strip()
-            by_marker.setdefault(mk, []).append(str(op))
-        for mk, o_files in by_marker.items():
-            station_groups.append((mk, zp.name, o_files, nav_list, st_cfg))
+            mk_u = mk.upper()
+            xyz = hdr.get("approx_xyz")
+            target: Optional[Dict[str, Any]] = None
+            for grp in grouped_entries:
+                if grp["mk_u"] != mk_u:
+                    continue
+                g_xyz = grp["xyz"]
+                if xyz is not None and g_xyz is not None:
+                    if math.dist(xyz, g_xyz) >= 100.0:
+                        continue
+                target = grp
+                break
+            if target is None:
+                grouped_entries.append(
+                    {
+                        "mk": mk,
+                        "mk_u": mk_u,
+                        "xyz": xyz,
+                        "sources": [zp.name],
+                        "obs_files": [str(op)],
+                        "nav_files": list(nav_list),
+                        "cfg": dict(st_cfg),
+                    }
+                )
+            else:
+                if str(op) not in target["obs_files"]:
+                    target["obs_files"].append(str(op))
+                if zp.name not in target["sources"]:
+                    target["sources"].append(zp.name)
+                if target["xyz"] is None and xyz is not None:
+                    target["xyz"] = xyz
+                target["nav_files"].extend(nav_list)
+                for ok in _ovr_keys:
+                    cur_v = target["cfg"].get(ok)
+                    new_v = st_cfg.get(ok)
+                    if (cur_v is None or str(cur_v).strip() == "") and new_v is not None and str(new_v).strip() != "":
+                        target["cfg"][ok] = new_v
+
+    station_groups: List[Tuple[str, str, List[str], List[str], Dict[str, Any]]] = []
+    for g_idx, grp in enumerate(grouped_entries, start=1):
+        mk = grp["mk"]
+        o_files: List[str] = grp["obs_files"]
+        src_label = " + ".join(grp["sources"])
+        n_files = _dedup_nav_keep_largest(grp["nav_files"])
+        if len(o_files) > 1:
+            safe_mk = re.sub(r"[^A-Za-z0-9._-]+", "_", mk).strip("_") or f"sta{g_idx}"
+            first_p = pathlib.Path(o_files[0])
+            m_tag = re.search(r"([A-Z0-9]{4}\d{2}(?:SWE|FIN|NOR|DNK))", first_p.name.upper())
+            m_stem = m_tag.group(1) if m_tag else safe_mk
+            m_ext = first_p.suffix.lower()
+            if m_ext not in (".rxo", ".rnx", ".obs"):
+                m_ext = ".rnx"
+            all_bkg = all(
+                any(pt.name.lower() == "bkg" for pt in pathlib.Path(p).parents)
+                or bool(re.match(r"^[A-Z0-9]{9}_[RS]_\d{11}_01D_", pathlib.Path(p).name.upper()))
+                for p in o_files
+            )
+            merge_dir = net_dir / "bases" / "merged" / ("bkg" if all_bkg else "")
+            merged_obs = merge_rinex_obs_files(
+                [pathlib.Path(p) for p in o_files],
+                merge_dir / f"{m_stem}_merged{m_ext}",
+                log_cb=emit,
+            )
+            o_files = [str(merged_obs)]
+        station_groups.append((mk, src_label, o_files, n_files, grp["cfg"]))
 
     atmo_req = str(params.get("atmo_mode") or "Auto-vertailu (valitse paras per asema)")
     products_req = str(params.get("products_mode") or "Broadcast (vakio)")
@@ -4007,10 +5261,13 @@ def run_multibase_network_job(
     min_fix = float(params.get("min_fix_pct") or 30.0)
 
     use_vmf3 = bool(params.get("use_vmf3", False))
+    use_otl = bool(params.get("use_otl", False))
+    use_l1l2_avg = bool(params.get("use_l1l2_avg", False))
     all_prod_modes = [products_req] + [str(sc.get("products_mode") or "") for sc in station_cfgs]
     need_rapid = any(m.startswith("Rapid") for m in all_prod_modes if m)
     need_final = any(m.startswith("Final") for m in all_prod_modes if m)
     need_any_vmf3 = use_vmf3 or any(sc.get("use_vmf3") is True for sc in station_cfgs)
+    need_any_otl = use_otl or any(sc.get("use_otl") is True for sc in station_cfgs)
 
     # Pre-download Rapid/Final SP3 + IONEX once if either global or any station needs them
     products_by_tag: Dict[str, List[str]] = {"rapid": [], "final": []}
@@ -4040,6 +5297,12 @@ def run_multibase_network_job(
         except Exception as exc:
             emit(f"⚠ [VMF3] Esilataus epäonnistui ({exc}) -> yritetään aseman laskennassa tai Saastamoisella.")
 
+    if need_any_otl:
+        try:
+            _ensure_epn_blq(log_cb=emit)
+        except Exception as exc:
+            emit(f"⚠ [OTL] Esilataus epäonnistui ({exc}) -> jatketaan pelkällä solid-vuorovedellä.")
+
     def _sig3d(sol_d: Dict[str, Any]) -> float:
         return math.sqrt(sol_d["sdn_m"] ** 2 + sol_d["sde_m"] ** 2 + sol_d["sdu_m"] ** 2)
 
@@ -4068,6 +5331,7 @@ def run_multibase_network_job(
         st_pos = (str(st_cfg.get("posmode") or "").strip() or pos_req).lower()
         st_mask = str(st_cfg.get("elev_mask") or "").strip() or mask_req
         st_vmf3 = st_cfg["use_vmf3"] if st_cfg.get("use_vmf3") is not None else use_vmf3
+        st_otl = st_cfg["use_otl"] if st_cfg.get("use_otl") is not None else use_otl
         st_atx = st_cfg["use_atx"] if st_cfg.get("use_atx") is not None else use_atx_req
         st_dh_raw = str(st_cfg.get("extra_delta_h") or "").strip()
         st_dh = float(st_dh_raw) if st_dh_raw else dh_req
@@ -4081,7 +5345,7 @@ def run_multibase_network_job(
         emit(
             f"--- [{s_idx}/{len(station_groups)}] Käynnistetään tukiasema: {st_name} "
             f"({len(obs_files)} obs, sys={st_sys}, freq={st_freq}, mask={st_mask}°, mode={st_pos}, "
-            f"vmf3={'on' if st_vmf3 else 'off'}, atx={'on' if st_atx else 'off'}, ytimet={per_station_cores}) ---"
+            f"vmf3={'on' if st_vmf3 else 'off'}, otl={'on' if st_otl else 'off'}, atx={'on' if st_atx else 'off'}, ytimet={per_station_cores}) ---"
         )
         base_ppk = {
             "job_dir": str(sta_job_dir),
@@ -4102,6 +5366,8 @@ def run_multibase_network_job(
             "use_atx": st_atx,
             "atx_path": params.get("atx_path") or "",
             "use_vmf3": st_vmf3,
+            "use_otl": st_otl,
+            "use_l1l2_avg": use_l1l2_avg,
         }
         sta_cb = (lambda line, _n=st_name: emit(f"[{_n}] {line}")) if parallel_stations > 1 else cb
         try:
@@ -4147,17 +5413,25 @@ def run_multibase_network_job(
                 res = run_ppk_job(dict(base_ppk, atmo_mode=st_atmo), log_cb=sta_cb)
                 atmo_note = f"{res['ionoopt']}+{'vmf3' if res.get('vmf_used') else res['tropopt']}"
 
+            if res.get("otl_used"):
+                atmo_note = f"{atmo_note}+otl"
+            l12_mm = float(res.get("l1l2_avg_shift_mm") or 0.0)
+            if abs(l12_mm) > 0.0:
+                atmo_note = f"{atmo_note}+L12ka({l12_mm:+.1f}mm)"
+
             sol = res["solution"]
+            ft = res.get("frame_transform")
             param_note = f"{st_freq} · {st_sys} · {atmo_note}"
             emit(
                 f"✓ [{st_name}] Valmis ({res['baseline_km']:.1f} km): FIX={res['fix_pct']:.2f}% | "
                 f"H={sol['height']:.4f} m | {param_note}"
             )
-            return s_idx, {
+            row_dict = {
                 "station": st_name,
                 "source": src_name,
                 "baseline_km": res["baseline_km"],
                 "atmo_used": param_note,
+                "frame": str(ft["frame"]) if ft else "",
                 "fix_pct": res["fix_pct"],
                 "fix_epochs": res["fix_epochs"],
                 "total_epochs": res["total_epochs"],
@@ -4174,6 +5448,7 @@ def run_multibase_network_job(
                 "ns": sol["ns"],
                 "job_dir": res["job_dir"],
             }
+            return s_idx, (row_dict, ft)
         except Exception as exc:
             emit(f"  [VIRHE] Asema {st_name} epäonnistui: {exc}")
             return None
@@ -4196,7 +5471,8 @@ def run_multibase_network_job(
             if item is not None:
                 indexed_rows.append(item)
     indexed_rows.sort(key=lambda it: it[0])
-    rows: List[Dict[str, Any]] = [it[1] for it in indexed_rows]
+    rows: List[Dict[str, Any]] = [it[1][0] for it in indexed_rows]
+    ft_by_row: Dict[int, Optional[Dict[str, Any]]] = {id(it[1][0]): it[1][1] for it in indexed_rows}
 
     if not rows:
         raise RuntimeError("Yhtään tukiasemalaskentaa ei onnistunut.")
@@ -4212,6 +5488,84 @@ def run_multibase_network_job(
 
     raw_weights = {id(r): _compute_multibase_weight(r, weight_mode) for r in accepted}
     w_sum = sum(raw_weights.values()) or float(len(accepted))
+
+    # Harmonize mixed frames (and optionally output into user-selected or rover's Nordic frame)
+    # before computing weighted coordinates, spreads, summary diffs, and rover header diff.
+    out_frame_pref = str(params.get("output_frame") or "Auto (roverin/lähin kehys)").strip()
+    explicit_ref = out_frame_pref if out_frame_pref in ("SWEREF99", "EUREF-FIN", "EUREF89", "ETRS89-DNK", "ITRF2020") else ""
+    frame_used = ""
+    ft_rows = [r for r in rows if ft_by_row.get(id(r))]
+    distinct_frames = {str(ft_by_row[id(r)]["frame"]) for r in ft_rows}  # type: ignore[index]
+    nordic_frames = {f for f in distinct_frames if f in _NKG_FRAME_CRS}
+
+    ref_frame = ""
+    if explicit_ref:
+        ref_frame = explicit_ref
+    elif nordic_frames:
+        acc_nordic = [r for r in accepted if ft_by_row.get(id(r)) and str(ft_by_row[id(r)]["frame"]) in _NKG_FRAME_CRS]  # type: ignore[index]
+        pick_pool = acc_nordic if acc_nordic else [r for r in ft_rows if str(ft_by_row[id(r)]["frame"]) in _NKG_FRAME_CRS]  # type: ignore[index]
+        ref_row = max(pick_pool, key=lambda r: raw_weights.get(id(r), 0.0)) if acc_nordic else min(pick_pool, key=lambda r: r["baseline_km"])
+        ref_frame = str(ft_by_row[id(ref_row)]["frame"])  # type: ignore[index]
+    elif distinct_frames:
+        rover_fr = _detect_nordic_frame_from_xyz(rover_hdr.get("approx_xyz"))
+        if rover_fr:
+            ref_frame = rover_fr
+        else:
+            ref_frame = next(iter(distinct_frames))
+
+    if ref_frame:
+        frame_used = ref_frame
+        need_harmonize = bool(explicit_ref) or len(distinct_frames) > 1 or any(f != ref_frame for f in distinct_frames)
+        if need_harmonize and ft_rows:
+            converted_names: List[str] = []
+            unconverted_names: List[str] = []
+            for r in rows:
+                ft = ft_by_row.get(id(r))
+                if not ft:
+                    unconverted_names.append(r["station"])
+                    continue
+                src_fr = str(ft["frame"])
+                if src_fr == ref_frame:
+                    continue
+                fr_epoch = float(ft["epoch"])
+                fr_epsg = str(ft.get("target_epsg") or "EPSG:9988")
+                fr_target = str(ft.get("target_frame") or "ITRF2020")
+                if src_fr == fr_target:
+                    itrf_pt = (r["x"], r["y"], r["z"])
+                else:
+                    itrf_pt = _transform_xyz_points_nkg(
+                        [(r["x"], r["y"], r["z"])],
+                        src_fr,
+                        to_itrf=True,
+                        epoch=fr_epoch,
+                        target_epsg=fr_epsg,
+                        log_cb=emit,
+                    )[0]
+                if ref_frame == fr_target:
+                    ref_pt = itrf_pt
+                else:
+                    ref_pt = _transform_xyz_points_nkg(
+                        [itrf_pt],
+                        ref_frame,
+                        to_itrf=False,
+                        epoch=fr_epoch,
+                        target_epsg=fr_epsg,
+                        log_cb=emit,
+                    )[0]
+                r["x"], r["y"], r["z"] = ref_pt
+                r["lat"], r["lon"], r["height"] = ecef_to_llh(*ref_pt)
+                r["frame"] = f"{src_fr}->{ref_frame}"
+                converted_names.append(f"{r['station']}({src_fr})")
+            if converted_names:
+                emit(
+                    f"[Kehys] Yhdenmukaistettu tulostuskehykseen {ref_frame}: "
+                    + ", ".join(converted_names)
+                )
+            if unconverted_names:
+                emit(
+                    f"⚠ [Kehys] Asemilla {', '.join(unconverted_names)} ei ollut tunnistettua kehysmuunnosta — "
+                    f"jätettiin alkuperäiseen kehykseensä."
+                )
 
     wx = sum(r["x"] * (raw_weights[id(r)] / w_sum) for r in accepted)
     wy = sum(r["y"] * (raw_weights[id(r)] / w_sum) for r in accepted)
@@ -4275,6 +5629,7 @@ def run_multibase_network_job(
         "used_fallback": used_fallback,
         "accepted_count": len(accepted),
         "total_count": len(rows),
+        "frame_used": frame_used,
         "weighted_fix_pct": weighted_fix,
         "spread_mm": {"e": spread_e, "n": spread_n, "u": spread_u},
         "solution": {
@@ -5496,6 +6851,63 @@ class PpkStudioWindow(QMainWindow):
         mmll.addLayout(z_btns)
         mb_src_tabs.addTab(tab_mb_mml, "Suomi — MML .zip / RINEX")
 
+        tab_mb_bkg = QWidget()
+        bkl = QVBoxLayout(tab_mb_bkg)
+        bkl.setContentsMargins(6, 10, 6, 6)
+        bkl.setSpacing(8)
+        bk_top = QHBoxLayout()
+        self.cmb_mb_bkg_net = NoWheelComboBox()
+        self.cmb_mb_bkg_net.addItems(["EUREF", "IGS"])
+        self.cmb_mb_bkg_net.setFixedWidth(84)
+        self.ed_mb_bkg_cc = QLineEdit("NOR,FIN,SWE,DNK")
+        self.ed_mb_bkg_cc.setFixedWidth(165)
+        self.ed_mb_bkg_cc.setPlaceholderText("kaikki")
+        self.ed_mb_bkg_cc.setToolTip("Pilkuilla erotetut 3-kirjaimiset maakoodit (esim. NOR,FIN,SWE,DNK,EST,ISL) tai tyhjä = kaikki")
+        self.ed_mb_bkg_min_km = QLineEdit("0")
+        self.ed_mb_bkg_min_km.setFixedWidth(58)
+        self.ed_mb_bkg_max_km = QLineEdit("800")
+        self.ed_mb_bkg_max_km.setFixedWidth(64)
+        self.ed_mb_bkg_year = QLineEdit(str(dt.datetime.now(dt.timezone.utc).year))
+        self.ed_mb_bkg_year.setFixedWidth(64)
+        self.ed_mb_bkg_doy = QLineEdit()
+        self.ed_mb_bkg_doy.setFixedWidth(54)
+        self.ed_mb_bkg_doy.setPlaceholderText("auto")
+        self.btn_mb_bkg_list = QPushButton("🔍 Hae && lajittele")
+        self.btn_mb_bkg_list.setToolTip("Hakee BKG:n (igs.bkg.bund.de) ilmaiset EUREF/IGS-asemat ilman kirjautumista ja lajittelee ne etäisyyden mukaan")
+        self.btn_mb_bkg_list.clicked.connect(self._on_mb_bkg_stations)
+        self.btn_mb_bkg_range = QPushButton("☑ Valitse väli (km)")
+        self.btn_mb_bkg_range.clicked.connect(self._apply_mb_bkg_range)
+        self.btn_mb_bkg_none = QPushButton("Tyhjennä valinta")
+        self.btn_mb_bkg_none.clicked.connect(self._clear_mb_bkg_selection)
+        bk_top.addLayout(self._field("Verkko", self.cmb_mb_bkg_net))
+        bk_top.addLayout(self._field("Maat", self.ed_mb_bkg_cc))
+        bk_top.addLayout(self._field("Min km", self.ed_mb_bkg_min_km))
+        bk_top.addLayout(self._field("Max km", self.ed_mb_bkg_max_km))
+        bk_top.addLayout(self._field("Vuosi", self.ed_mb_bkg_year))
+        bk_top.addLayout(self._field("DOY", self.ed_mb_bkg_doy))
+        bk_top.addWidget(self.btn_mb_bkg_list)
+        bk_top.addWidget(self.btn_mb_bkg_range)
+        bk_top.addWidget(self.btn_mb_bkg_none)
+        bk_top.addStretch(1)
+        bkl.addLayout(bk_top)
+
+        self.lst_mb_bkg = QListWidget()
+        self.lst_mb_bkg.setMaximumHeight(135)
+        self.lst_mb_bkg.itemChanged.connect(self._update_mb_bkg_status)
+        bkl.addWidget(self.lst_mb_bkg)
+
+        bk_bot = QHBoxLayout()
+        self.btn_mb_bkg_dl = QPushButton("⬇ Lataa valitut BKG-asemat listaan")
+        self.btn_mb_bkg_dl.setObjectName("PrimaryBtn")
+        self.btn_mb_bkg_dl.clicked.connect(self._on_mb_bkg_download)
+        self.lbl_mb_bkg_status = QLabel("Ilmainen HTTPS (ei tunnuksia): hae EUREF/IGS-asemat useasta maasta kerralla ja lataa listaan.")
+        self.lbl_mb_bkg_status.setObjectName("Muted")
+        self.lbl_mb_bkg_status.setWordWrap(True)
+        bk_bot.addWidget(self.btn_mb_bkg_dl)
+        bk_bot.addWidget(self.lbl_mb_bkg_status, 1)
+        bkl.addLayout(bk_bot)
+        mb_src_tabs.addTab(tab_mb_bkg, "Eurooppa — BKG EUREF / IGS (ilmainen)")
+
         il.addWidget(mb_src_tabs)
 
         list_hdr = QHBoxLayout()
@@ -5568,6 +6980,17 @@ class PpkStudioWindow(QMainWindow):
         self.cmb_mb_posmode = NoWheelComboBox()
         self.cmb_mb_posmode.addItems(["static", "kinematic"])
         self.ed_mb_min_fix = QLineEdit("30")
+        self.cmb_mb_out_frame = NoWheelComboBox()
+        self.cmb_mb_out_frame.addItems(
+            [
+                "Auto (roverin/lähin kehys)",
+                "SWEREF99",
+                "EUREF-FIN",
+                "EUREF89",
+                "ETRS89-DNK",
+                "ITRF2020",
+            ]
+        )
         self.ed_mb_tr = QLineEdit()
         self.ed_mb_tr.setPlaceholderText("auto nimestä YYYYMMDD tai YYYY/MM/DD HH:MM:SS")
         opt_row.addLayout(self._field("Painotusmenetelmä", self.cmb_mb_weight))
@@ -5576,6 +6999,7 @@ class PpkStudioWindow(QMainWindow):
         opt_row.addLayout(self._field("Taajuudet", self.cmb_mb_freq))
         opt_row.addLayout(self._field("Konstellaatiot", self.cmb_mb_sys))
         opt_row.addLayout(self._field("Tila", self.cmb_mb_posmode))
+        opt_row.addLayout(self._field("Tulostuskehys", self.cmb_mb_out_frame))
         opt_row.addLayout(self._field("Min FIX-%", self.ed_mb_min_fix))
         opt_row.addLayout(self._field("RTCM3-aika (-tr)", self.ed_mb_tr))
         il.addLayout(opt_row)
@@ -5624,8 +7048,30 @@ class PpkStudioWindow(QMainWindow):
         )
         self.chk_mb_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
         mb_opt2_row.addWidget(self.chk_mb_vmf3)
+        self.chk_mb_otl = QCheckBox("Käytä merivuorovesikorjausta (OTL / FES2014b)")
+        self.chk_mb_otl.setToolTip(
+            "Valinnainen: lataa EPNCB EPN_FES2014b.BLQ-kertoimet ja ottaa käyttöön solid+otl-vuorovesikorjauksen. Hyödyllinen rannikko- ja Pohjois-Suomen asemilla (esim. KILP, KEV2, TRO1). Euroopan ulkopuolella OTL=0."
+        )
+        self.chk_mb_otl.toggled.connect(lambda c: self._on_toggle_otl(c))
+        mb_opt2_row.addWidget(self.chk_mb_otl)
         mb_opt2_row.addStretch(1)
         il.addLayout(mb_opt2_row)
+
+        mb_l1l2_row = QHBoxLayout()
+        self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
+        self.chk_mb_l1l2_avg.setToolTip(
+            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin (.atx:stä, esim. −12.90 mm custom_rover.atx:stä) "
+            "vieraita L1+L2-rovereita varten.\n"
+            "• ÄLÄ käytä dual-freq-tilaa ilman antennikalibrointia (~+40 mm korkeusvirhe).\n"
+            "• Lyhyellä (< 15 km) brdc-ajolla ilman kalibrointia tulos on jo L1+L2-keskiarvo, jolloin ohjelma ei tee lisäsiirtoa."
+        )
+        self.chk_mb_l1l2_avg.toggled.connect(lambda c: self._on_toggle_l1l2_avg(c))
+        self.lbl_mb_l1l2_hint = QLabel("")
+        self.lbl_mb_l1l2_hint.setWordWrap(True)
+        self.lbl_mb_l1l2_hint.setVisible(False)
+        mb_l1l2_row.addWidget(self.chk_mb_l1l2_avg)
+        mb_l1l2_row.addWidget(self.lbl_mb_l1l2_hint, 1)
+        il.addLayout(mb_l1l2_row)
 
         act_row = QHBoxLayout()
         self.btn_mb_solve = QPushButton("▶ Laske verkkopainotus (kaikki tukiasemat)")
@@ -5906,8 +7352,30 @@ class PpkStudioWindow(QMainWindow):
         chk_row.addWidget(self.chk_delta_h)
         chk_row.addWidget(self.chk_auto_frame)
         chk_row.addWidget(self.chk_vmf3)
+        self.chk_otl = QCheckBox("Merivuorovesi (OTL / FES2014b)")
+        self.chk_otl.setToolTip(
+            "Valinnainen: lataa EPNCB EPN_FES2014b.BLQ-kertoimet ja ottaa käyttöön solid+otl-vuorovesikorjauksen (tarkka EPN-asemille, interpoloitu lähimmistä 500 km sisällä)."
+        )
+        self.chk_otl.toggled.connect(lambda c: self._on_toggle_otl(c))
+        chk_row.addWidget(self.chk_otl)
         chk_row.addStretch(1)
         rl.addLayout(chk_row)
+
+        l1l2_row = QHBoxLayout()
+        self.chk_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
+        self.chk_l1l2_avg.setToolTip(
+            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin (.atx:stä, esim. −12.90 mm custom_rover.atx:stä) "
+            "vieraita L1+L2-rovereita varten.\n"
+            "• ÄLÄ käytä dual-freq-tilaa ilman antennikalibrointia (~+40 mm korkeusvirhe).\n"
+            "• Lyhyellä (< 15 km) brdc-ajolla ilman kalibrointia tulos on jo L1+L2-keskiarvo, jolloin ohjelma ei tee lisäsiirtoa."
+        )
+        self.chk_l1l2_avg.toggled.connect(lambda c: self._on_toggle_l1l2_avg(c))
+        self.lbl_l1l2_hint = QLabel("")
+        self.lbl_l1l2_hint.setWordWrap(True)
+        self.lbl_l1l2_hint.setVisible(False)
+        l1l2_row.addWidget(self.chk_l1l2_avg)
+        l1l2_row.addWidget(self.lbl_l1l2_hint, 1)
+        rl.addLayout(l1l2_row)
 
         atx_row = QHBoxLayout()
         self.chk_use_atx = QCheckBox("Käytä antennikalibrointia (.atx)")
@@ -6275,6 +7743,63 @@ class PpkStudioWindow(QMainWindow):
         mmll.addLayout(z_btns)
         mb_src_tabs.addTab(tab_mb_mml, "Suomi — MML .zip / RINEX")
 
+        tab_mb_bkg = QWidget()
+        bkl = QVBoxLayout(tab_mb_bkg)
+        bkl.setContentsMargins(6, 10, 6, 6)
+        bkl.setSpacing(8)
+        bk_top = QHBoxLayout()
+        self.cmb_mb_bkg_net = NoWheelComboBox()
+        self.cmb_mb_bkg_net.addItems(["EUREF", "IGS"])
+        self.cmb_mb_bkg_net.setFixedWidth(84)
+        self.ed_mb_bkg_cc = QLineEdit("NOR,FIN,SWE,DNK")
+        self.ed_mb_bkg_cc.setFixedWidth(165)
+        self.ed_mb_bkg_cc.setPlaceholderText("kaikki")
+        self.ed_mb_bkg_cc.setToolTip("Pilkuilla erotetut 3-kirjaimiset maakoodit (esim. NOR,FIN,SWE,DNK,EST,ISL) tai tyhjä = kaikki")
+        self.ed_mb_bkg_min_km = QLineEdit("0")
+        self.ed_mb_bkg_min_km.setFixedWidth(58)
+        self.ed_mb_bkg_max_km = QLineEdit("800")
+        self.ed_mb_bkg_max_km.setFixedWidth(64)
+        self.ed_mb_bkg_year = QLineEdit(str(dt.datetime.now(dt.timezone.utc).year))
+        self.ed_mb_bkg_year.setFixedWidth(64)
+        self.ed_mb_bkg_doy = QLineEdit()
+        self.ed_mb_bkg_doy.setFixedWidth(54)
+        self.ed_mb_bkg_doy.setPlaceholderText("auto")
+        self.btn_mb_bkg_list = QPushButton("🔍 Hae && lajittele")
+        self.btn_mb_bkg_list.setToolTip("Hakee BKG:n (igs.bkg.bund.de) ilmaiset EUREF/IGS-asemat ilman kirjautumista ja lajittelee ne etäisyyden mukaan")
+        self.btn_mb_bkg_list.clicked.connect(self._on_mb_bkg_stations)
+        self.btn_mb_bkg_range = QPushButton("☑ Valitse väli (km)")
+        self.btn_mb_bkg_range.clicked.connect(self._apply_mb_bkg_range)
+        self.btn_mb_bkg_none = QPushButton("Tyhjennä valinta")
+        self.btn_mb_bkg_none.clicked.connect(self._clear_mb_bkg_selection)
+        bk_top.addLayout(self._field("Verkko", self.cmb_mb_bkg_net))
+        bk_top.addLayout(self._field("Maat", self.ed_mb_bkg_cc))
+        bk_top.addLayout(self._field("Min km", self.ed_mb_bkg_min_km))
+        bk_top.addLayout(self._field("Max km", self.ed_mb_bkg_max_km))
+        bk_top.addLayout(self._field("Vuosi", self.ed_mb_bkg_year))
+        bk_top.addLayout(self._field("DOY", self.ed_mb_bkg_doy))
+        bk_top.addWidget(self.btn_mb_bkg_list)
+        bk_top.addWidget(self.btn_mb_bkg_range)
+        bk_top.addWidget(self.btn_mb_bkg_none)
+        bk_top.addStretch(1)
+        bkl.addLayout(bk_top)
+
+        self.lst_mb_bkg = QListWidget()
+        self.lst_mb_bkg.setMaximumHeight(135)
+        self.lst_mb_bkg.itemChanged.connect(self._update_mb_bkg_status)
+        bkl.addWidget(self.lst_mb_bkg)
+
+        bk_bot = QHBoxLayout()
+        self.btn_mb_bkg_dl = QPushButton("⬇ Lataa valitut BKG-asemat listaan")
+        self.btn_mb_bkg_dl.setObjectName("PrimaryBtn")
+        self.btn_mb_bkg_dl.clicked.connect(self._on_mb_bkg_download)
+        self.lbl_mb_bkg_status = QLabel("Ilmainen HTTPS (ei tunnuksia): hae EUREF/IGS-asemat useasta maasta kerralla ja lataa listaan.")
+        self.lbl_mb_bkg_status.setObjectName("Muted")
+        self.lbl_mb_bkg_status.setWordWrap(True)
+        bk_bot.addWidget(self.btn_mb_bkg_dl)
+        bk_bot.addWidget(self.lbl_mb_bkg_status, 1)
+        bkl.addLayout(bk_bot)
+        mb_src_tabs.addTab(tab_mb_bkg, "Eurooppa — BKG EUREF / IGS (ilmainen)")
+
         il.addWidget(mb_src_tabs)
 
         list_hdr = QHBoxLayout()
@@ -6347,6 +7872,17 @@ class PpkStudioWindow(QMainWindow):
         self.cmb_mb_posmode = NoWheelComboBox()
         self.cmb_mb_posmode.addItems(["static", "kinematic"])
         self.ed_mb_min_fix = QLineEdit("30")
+        self.cmb_mb_out_frame = NoWheelComboBox()
+        self.cmb_mb_out_frame.addItems(
+            [
+                "Auto (roverin/lähin kehys)",
+                "SWEREF99",
+                "EUREF-FIN",
+                "EUREF89",
+                "ETRS89-DNK",
+                "ITRF2020",
+            ]
+        )
         self.ed_mb_tr = QLineEdit()
         self.ed_mb_tr.setPlaceholderText("auto nimestä YYYYMMDD tai YYYY/MM/DD HH:MM:SS")
         opt_row.addLayout(self._field("Painotusmenetelmä", self.cmb_mb_weight))
@@ -6355,6 +7891,7 @@ class PpkStudioWindow(QMainWindow):
         opt_row.addLayout(self._field("Taajuudet", self.cmb_mb_freq))
         opt_row.addLayout(self._field("Konstellaatiot", self.cmb_mb_sys))
         opt_row.addLayout(self._field("Tila", self.cmb_mb_posmode))
+        opt_row.addLayout(self._field("Tulostuskehys", self.cmb_mb_out_frame))
         opt_row.addLayout(self._field("Min FIX-%", self.ed_mb_min_fix))
         opt_row.addLayout(self._field("RTCM3-aika (-tr)", self.ed_mb_tr))
         il.addLayout(opt_row)
@@ -6403,8 +7940,30 @@ class PpkStudioWindow(QMainWindow):
         )
         self.chk_mb_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
         mb_opt2_row.addWidget(self.chk_mb_vmf3)
+        self.chk_mb_otl = QCheckBox("Käytä merivuorovesikorjausta (OTL / FES2014b)")
+        self.chk_mb_otl.setToolTip(
+            "Valinnainen: lataa EPNCB EPN_FES2014b.BLQ-kertoimet ja ottaa käyttöön solid+otl-vuorovesikorjauksen. Hyödyllinen rannikko- ja Pohjois-Suomen asemilla (esim. KILP, KEV2, TRO1). Euroopan ulkopuolella OTL=0."
+        )
+        self.chk_mb_otl.toggled.connect(lambda c: self._on_toggle_otl(c))
+        mb_opt2_row.addWidget(self.chk_mb_otl)
         mb_opt2_row.addStretch(1)
         il.addLayout(mb_opt2_row)
+
+        mb_l1l2_row = QHBoxLayout()
+        self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
+        self.chk_mb_l1l2_avg.setToolTip(
+            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin (.atx:stä, esim. −12.90 mm custom_rover.atx:stä) "
+            "vieraita L1+L2-rovereita varten.\n"
+            "• ÄLÄ käytä dual-freq-tilaa ilman antennikalibrointia (~+40 mm korkeusvirhe).\n"
+            "• Lyhyellä (< 15 km) brdc-ajolla ilman kalibrointia tulos on jo L1+L2-keskiarvo, jolloin ohjelma ei tee lisäsiirtoa."
+        )
+        self.chk_mb_l1l2_avg.toggled.connect(lambda c: self._on_toggle_l1l2_avg(c))
+        self.lbl_mb_l1l2_hint = QLabel("")
+        self.lbl_mb_l1l2_hint.setWordWrap(True)
+        self.lbl_mb_l1l2_hint.setVisible(False)
+        mb_l1l2_row.addWidget(self.chk_mb_l1l2_avg)
+        mb_l1l2_row.addWidget(self.lbl_mb_l1l2_hint, 1)
+        il.addLayout(mb_l1l2_row)
 
         act_row = QHBoxLayout()
         self.btn_mb_solve = QPushButton("▶ Laske verkkopainotus (kaikki tukiasemat)")
@@ -6551,6 +8110,8 @@ class PpkStudioWindow(QMainWindow):
         self.chk_delta_h.setChecked(bool(c.get("ppk_delta_h", True)))
         self.chk_auto_frame.setChecked(bool(c.get("ppk_auto_frame", True)))
         self._set_vmf3_state(bool(c.get("ppk_use_vmf3", True)))
+        self._set_otl_state(bool(c.get("ppk_use_otl", False)))
+        self._set_l1l2_avg_state(bool(c.get("ppk_use_l1l2_avg", False)))
         self._set_atx_state(bool(c.get("ppk_use_atx", True)), c.get("ppk_atx_path", ""))
 
         self.ed_mb_rover.setText(c.get("mb_rover_path", ""))
@@ -6587,6 +8148,9 @@ class PpkStudioWindow(QMainWindow):
         if idx_mbp >= 0:
             self.cmb_mb_posmode.setCurrentIndex(idx_mbp)
         self.ed_mb_min_fix.setText(str(c.get("mb_min_fix", "30")))
+        idx_mbfr = self.cmb_mb_out_frame.findText(c.get("mb_out_frame", "Auto (roverin/lähin kehys)"))
+        if idx_mbfr >= 0:
+            self.cmb_mb_out_frame.setCurrentIndex(idx_mbfr)
 
         if c.get("base_paths"):
             bp = pathlib.Path(c["base_paths"][0])
@@ -6618,6 +8182,7 @@ class PpkStudioWindow(QMainWindow):
             self.lbl_atmo_help.setText(self._atmo_short_help(self.cmb_atmo.currentText()))
         if hasattr(self, "lbl_mb_atmo_help"):
             self.lbl_mb_atmo_help.setText(self._atmo_short_help(self.cmb_mb_atmo.currentText()))
+        self._update_l1l2_hints()
 
     def _show_atmo_help_dialog(self) -> None:
         txt = (
@@ -6683,6 +8248,8 @@ class PpkStudioWindow(QMainWindow):
                 "ppk_delta_h": self.chk_delta_h.isChecked(),
                 "ppk_auto_frame": self.chk_auto_frame.isChecked(),
                 "ppk_use_vmf3": self.chk_vmf3.isChecked(),
+                "ppk_use_otl": self.chk_otl.isChecked(),
+                "ppk_use_l1l2_avg": self.chk_l1l2_avg.isChecked(),
                 "ppk_use_atx": self.chk_use_atx.isChecked(),
                 "ppk_atx_path": self.ed_atx_path.text().strip(),
                 "mb_rover_path": self.ed_mb_rover.text().strip(),
@@ -6699,6 +8266,7 @@ class PpkStudioWindow(QMainWindow):
                 "mb_sys": self.cmb_mb_sys.currentText(),
                 "mb_posmode": self.cmb_mb_posmode.currentText(),
                 "mb_min_fix": self.ed_mb_min_fix.text().strip(),
+                "mb_out_frame": self.cmb_mb_out_frame.currentText(),
             }
         )
         save_config(self.cfg)
@@ -7248,6 +8816,8 @@ class PpkStudioWindow(QMainWindow):
             "apply_delta_h": self.chk_delta_h.isChecked(),
             "auto_frame": self.chk_auto_frame.isChecked(),
             "use_vmf3": self.chk_vmf3.isChecked(),
+            "use_otl": self.chk_otl.isChecked(),
+            "use_l1l2_avg": self.chk_l1l2_avg.isChecked(),
             "use_atx": self.chk_use_atx.isChecked(),
             "atx_path": self.ed_atx_path.text().strip() if self.chk_use_atx.isChecked() else "",
         }
@@ -7268,6 +8838,8 @@ class PpkStudioWindow(QMainWindow):
             p["apply_delta_h"],
             p.get("auto_frame", True),
             p.get("use_vmf3", True),
+            p.get("use_otl", False),
+            p.get("use_l1l2_avg", False),
             p.get("use_atx", True),
             p["atx_path"],
         )
@@ -7281,6 +8853,66 @@ class PpkStudioWindow(QMainWindow):
     def _on_toggle_vmf3(self, checked: bool) -> None:
         self._set_vmf3_state(checked)
         self._save_ui_to_config()
+
+    def _set_otl_state(self, use_otl: bool) -> None:
+        for chk in (self.chk_otl, self.chk_mb_otl):
+            chk.blockSignals(True)
+            chk.setChecked(use_otl)
+            chk.blockSignals(False)
+
+    def _on_toggle_otl(self, checked: bool) -> None:
+        self._set_otl_state(checked)
+        self._save_ui_to_config()
+
+    def _set_l1l2_avg_state(self, enabled: bool) -> None:
+        for chk in (self.chk_l1l2_avg, self.chk_mb_l1l2_avg):
+            chk.blockSignals(True)
+            chk.setChecked(enabled)
+            chk.blockSignals(False)
+        self._update_l1l2_hints()
+
+    def _on_toggle_l1l2_avg(self, checked: bool) -> None:
+        self._set_l1l2_avg_state(checked)
+        self._save_ui_to_config()
+
+    def _update_l1l2_hints(self) -> None:
+        if not hasattr(self, "chk_l1l2_avg") or not hasattr(self, "lbl_l1l2_hint"):
+            return
+        enabled = self.chk_l1l2_avg.isChecked()
+        pairs = [(self.lbl_l1l2_hint, self.cmb_atmo)]
+        if hasattr(self, "lbl_mb_l1l2_hint") and hasattr(self, "cmb_mb_atmo"):
+            pairs.append((self.lbl_mb_l1l2_hint, self.cmb_mb_atmo))
+        if not enabled:
+            for lbl, _ in pairs:
+                lbl.setVisible(False)
+                lbl.setText("")
+            return
+
+        use_atx = self.chk_use_atx.isChecked()
+        atx_raw = self.ed_atx_path.text().strip()
+        atx_file = atx_raw if (use_atx and atx_raw and pathlib.Path(atx_raw).expanduser().is_file()) else (find_antenna_atx(None) if use_atx else None)
+        rov_ant = re.sub(r"[\s\"]+", " ", str((self.rover_hdr or {}).get("antenna") or "")).strip() if hasattr(self, "rover_hdr") else ""
+        if not rov_ant or rov_ant == "*":
+            rov_ant = "ADVNULLANTENNA"
+        pco_map = get_antenna_pco_neu_m(rov_ant, atx_file) if atx_file else {}
+        has_g12 = "G01" in pco_map and "G02" in pco_map
+        atx_name = pathlib.Path(atx_file).name if atx_file else "-"
+
+        for lbl, cmb in pairs:
+            atmo_txt = cmb.currentText()
+            if has_g12:
+                du_mm = 0.5 * (pco_map["G01"][2] + pco_map["G02"][2]) * 1000.0
+                lbl.setText(f"ℹ Automaattinen korkeussiirto: {du_mm:+.2f} mm ({rov_ant} / {atx_name})")
+                lbl.setObjectName("BadgeOk")
+            elif "Iono-free" in atmo_txt or "dual-freq" in atmo_txt or "Auto" in atmo_txt:
+                lbl.setText("⚠ Älä käytä dual-freq-tilaa ilman antennikalibrointia (~+40 mm virhe)! Käytä brdc (lyhyt < 15 km) tai valitse custom .atx.")
+                lbl.setObjectName("BadgeWarn")
+            else:
+                lbl.setText("ℹ Ilman kalibrointia (brdc) tulos on jo L1+L2-keskiarvo — lisäsiirtoa ei tehdä (vain < 15 km).")
+                lbl.setObjectName("BadgeMuted")
+            lbl.style().unpolish(lbl)
+            lbl.style().polish(lbl)
+            lbl.setVisible(True)
 
     def _set_atx_state(self, use_atx: bool, custom_path: str) -> None:
         for chk in (self.chk_use_atx, self.chk_mb_use_atx):
@@ -7334,6 +8966,7 @@ class PpkStudioWindow(QMainWindow):
             lbl.setToolTip(badge_tip)
             lbl.style().unpolish(lbl)
             lbl.style().polish(lbl)
+        self._update_l1l2_hints()
 
     def _on_toggle_atx(self, checked: bool, from_mb: bool = False) -> None:
         cur_path = (self.ed_mb_atx_path if from_mb else self.ed_atx_path).text().strip()
@@ -8058,6 +9691,172 @@ class PpkStudioWindow(QMainWindow):
             on_log=self.lbl_mb_swepos_status.setText,
         )
 
+    def _mb_bkg_bounds(self) -> Tuple[float, float]:
+        try:
+            lo = float(self.ed_mb_bkg_min_km.text().strip().replace(",", ".") or "0")
+        except ValueError:
+            lo = 0.0
+        try:
+            hi = float(self.ed_mb_bkg_max_km.text().strip().replace(",", ".") or "800")
+        except ValueError:
+            hi = 800.0
+        return (lo, hi) if lo <= hi else (hi, lo)
+
+    def _update_mb_bkg_status(self, _item: Optional[QListWidgetItem] = None) -> None:
+        checked: List[str] = []
+        for i in range(self.lst_mb_bkg.count()):
+            it = self.lst_mb_bkg.item(i)
+            if it and it.checkState() == Qt.CheckState.Checked:
+                data = it.data(Qt.ItemDataRole.UserRole) or {}
+                checked.append(str(data.get("station") or ""))
+        if not self.lst_mb_bkg.count():
+            return
+        preview = ", ".join(checked[:6]) + ("..." if len(checked) > 6 else "")
+        self.lbl_mb_bkg_status.setText(
+            f"Valittuna {len(checked)} / {self.lst_mb_bkg.count()} BKG-asemaa"
+            + (f": {preview}" if checked else ".")
+        )
+
+    def _apply_mb_bkg_range(self) -> None:
+        lo, hi = self._mb_bkg_bounds()
+        self.lst_mb_bkg.blockSignals(True)
+        for i in range(self.lst_mb_bkg.count()):
+            it = self.lst_mb_bkg.item(i)
+            if not it:
+                continue
+            data = it.data(Qt.ItemDataRole.UserRole) or {}
+            d_km = data.get("dist_km")
+            in_range = d_km is not None and (lo <= float(d_km) <= hi)
+            it.setCheckState(Qt.CheckState.Checked if in_range else Qt.CheckState.Unchecked)
+        self.lst_mb_bkg.blockSignals(False)
+        self._update_mb_bkg_status()
+
+    def _clear_mb_bkg_selection(self) -> None:
+        self.lst_mb_bkg.blockSignals(True)
+        for i in range(self.lst_mb_bkg.count()):
+            it = self.lst_mb_bkg.item(i)
+            if it:
+                it.setCheckState(Qt.CheckState.Unchecked)
+        self.lst_mb_bkg.blockSignals(False)
+        self._update_mb_bkg_status()
+
+    def _on_mb_bkg_stations(self) -> None:
+        net = self.cmb_mb_bkg_net.currentText().strip() or "EUREF"
+        cc_filter = self.ed_mb_bkg_cc.text().strip()
+        rover_path_str = self.ed_mb_rover.text().strip() or self.ed_rover_path.text().strip()
+        tr_hint = self.ed_mb_tr.text().strip() or self.ed_tr.text().strip()
+        if not tr_hint and rover_path_str:
+            m_d = re.search(r"(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", pathlib.Path(rover_path_str).stem)
+            if m_d:
+                tr_hint = f"{m_d.group(1)}/{m_d.group(2)}/{m_d.group(3)} 12:00:00"
+        doy = self.ed_mb_bkg_doy.text().strip()
+        try:
+            year = int(self.ed_mb_bkg_year.text().strip() or dt.datetime.now(dt.timezone.utc).year)
+        except Exception:
+            year = dt.datetime.now(dt.timezone.utc).year
+
+        self.btn_mb_bkg_list.setEnabled(False)
+        self.lbl_mb_bkg_status.setText(f"Haetaan BKG {net} -asemia (igs.bkg.bund.de)...")
+
+        def _work(emit: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+            r_xyz: Optional[List[float]] = None
+            inferred_dt: Optional[dt.datetime] = None
+            if rover_path_str and pathlib.Path(rover_path_str).expanduser().is_file():
+                rp = pathlib.Path(rover_path_str).expanduser()
+                if emit:
+                    emit("Luetaan Roverin sijainti etäisyyksien laskemiseksi...")
+                hdr = inspect_gnss_file(rp, tr_hint)
+                r_xyz = hdr.get("approx_xyz")
+                if hdr.get("first_obs"):
+                    try:
+                        t1 = dt.datetime.strptime(hdr["first_obs"], "%Y-%m-%d %H:%M:%S")
+                        t2_str = hdr.get("last_obs")
+                        t2 = dt.datetime.strptime(t2_str, "%Y-%m-%d %H:%M:%S") if t2_str else t1
+                        inferred_dt = t1 + (t2 - t1) / 2 if t2 >= t1 else t1
+                    except Exception:
+                        pass
+            use_year = year
+            use_doy = doy
+            if not use_doy:
+                tdt = inferred_dt or (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1))
+                use_year = tdt.year
+                use_doy = f"{tdt.timetuple().tm_yday:03d}"
+            else:
+                use_doy = f"{int(use_doy):03d}" if use_doy.isdigit() else use_doy
+            rows = bkg_list_stations_sorted(net, use_year, use_doy, r_xyz, country_filter=cc_filter, log_cb=emit)
+            return {"year": use_year, "doy": use_doy, "network": net, "rows": rows}
+
+        def _ok(res: Dict[str, Any]) -> None:
+            self.btn_mb_bkg_list.setEnabled(True)
+            self.ed_mb_bkg_year.setText(str(res["year"]))
+            self.ed_mb_bkg_doy.setText(res["doy"])
+            lo, hi = self._mb_bkg_bounds()
+            self.lst_mb_bkg.blockSignals(True)
+            self.lst_mb_bkg.clear()
+            for r in res["rows"]:
+                d_km = r["dist_km"]
+                d_str = f" ({d_km:.1f} km)" if d_km is not None else ""
+                item = QListWidgetItem(f"{r['station']} · {r['marker']} [{r['country']}]{d_str}")
+                item.setData(Qt.ItemDataRole.UserRole, r)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                in_range = d_km is not None and (lo <= float(d_km) <= hi)
+                item.setCheckState(Qt.CheckState.Checked if in_range else Qt.CheckState.Unchecked)
+                self.lst_mb_bkg.addItem(item)
+            self.lst_mb_bkg.blockSignals(False)
+            if not res["rows"]:
+                self.lbl_mb_bkg_status.setText(
+                    f"Ei asemia ({res['network']} {res['year']}/{res['doy']}, maat='{cc_filter or 'kaikki'}')."
+                )
+            else:
+                self._update_mb_bkg_status()
+
+        def _err(msg: str) -> None:
+            self.btn_mb_bkg_list.setEnabled(True)
+            self.lbl_mb_bkg_status.setText(f"BKG-virhe: {msg}")
+            QMessageBox.warning(self, APP_TITLE, f"BKG-asemien haku epäonnistui:\n{msg}")
+
+        self._run_bg(_work, _ok, _err, on_log=self.lbl_mb_bkg_status.setText)
+
+    def _on_mb_bkg_download(self) -> None:
+        selected: List[Dict[str, Any]] = []
+        for i in range(self.lst_mb_bkg.count()):
+            it = self.lst_mb_bkg.item(i)
+            if it and it.checkState() == Qt.CheckState.Checked:
+                data = it.data(Qt.ItemDataRole.UserRole) or {}
+                if data.get("station") and data.get("obs_file"):
+                    selected.append(data)
+        if not selected:
+            QMessageBox.warning(self, APP_TITLE, "Valitse ensin vähintään yksi BKG-asema listasta.")
+            return
+        doy = self.ed_mb_bkg_doy.text().strip()
+        if not doy:
+            QMessageBox.warning(self, APP_TITLE, "Syötä DOY tai hae asemat ensin.")
+            return
+        year = int(self.ed_mb_bkg_year.text().strip() or dt.datetime.now(dt.timezone.utc).year)
+
+        self.btn_mb_bkg_dl.setEnabled(False)
+        self.mb_pbar.setVisible(True)
+        self.lbl_mb_bkg_status.setText(f"Ladataan {len(selected)} BKG-asemaa (DOY {doy})...")
+
+        def _ok(dirs: List[str]) -> None:
+            self.btn_mb_bkg_dl.setEnabled(True)
+            self.mb_pbar.setVisible(False)
+            self._ingest_mb_zips(dirs)
+            self.lbl_mb_bkg_status.setText(f"✓ Lisätty {len(dirs)} BKG-asemaa laskentalistaan (DOY {doy}).")
+
+        def _err(msg: str) -> None:
+            self.btn_mb_bkg_dl.setEnabled(True)
+            self.mb_pbar.setVisible(False)
+            self.lbl_mb_bkg_status.setText(f"BKG-latausvirhe: {msg}")
+            QMessageBox.critical(self, APP_TITLE, f"BKG-lataus epäonnistui:\n{msg}")
+
+        self._run_bg(
+            lambda emit=None: bkg_download_many(year, doy, selected, log_cb=emit),
+            _ok,
+            _err,
+            on_log=self.lbl_mb_bkg_status.setText,
+        )
+
     def _pick_mb_zips(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
             self,
@@ -8286,7 +10085,10 @@ class PpkStudioWindow(QMainWindow):
             "extra_delta_h": float(self.ed_extra_dh.text().strip() or 0.0),
             "apply_delta_h": self.chk_delta_h.isChecked(),
             "auto_frame": self.chk_auto_frame.isChecked(),
+            "output_frame": self.cmb_mb_out_frame.currentText(),
             "use_vmf3": self.chk_mb_vmf3.isChecked(),
+            "use_otl": self.chk_mb_otl.isChecked(),
+            "use_l1l2_avg": self.chk_mb_l1l2_avg.isChecked(),
             "use_atx": self.chk_mb_use_atx.isChecked(),
             "atx_path": self.ed_mb_atx_path.text().strip() if self.chk_mb_use_atx.isChecked() else "",
         }
