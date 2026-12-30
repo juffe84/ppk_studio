@@ -992,7 +992,7 @@ class AntennaCalibrationWindow(QMainWindow):
             if zero_g05:
                 g05_pcv = [0.0] * 19
 
-            emit("=== Vaihe 3/3: Tarkistusajo PCO + puhtailla NOAZI PCV -käyrillä ===")
+            emit("=== Vaihe 3/4: PCO:n uudelleensovitus NOAZI PCV -käyrien kanssa (estää tuplalaskennan) ===")
             d3, r3 = cal.run_all_days(
                 lambda w: write_antex_f82(
                     w / "cal.atx", (0.0, 0.0, 0.0), g02, g05,
@@ -1004,16 +1004,36 @@ class AntennaCalibrationWindow(QMainWindow):
                 collect_residuals=True,
                 rover_ant=rover_ant,
             )
-            s3 = cal.summarize(d3, r3)
+            cal.summarize(d3, r3)
+            _, deltas3 = cal._warn_or_format_convergence(d3, g02, None, g05, None)
+            if "G02" in deltas3:
+                g02 = cal._add_pco(g02, deltas3["G02"])
+            if "G05" in deltas3:
+                g05 = cal._add_pco(g05, deltas3["G05"])
+
+            emit(f"=== Vaihe 4/4: Loppuvarmistus (G02={[round(x,2) for x in g02]}, G05={[round(x,2) for x in g05]} + NOAZI PCV) ===")
+            d4, r4 = cal.run_all_days(
+                lambda w: write_antex_f82(
+                    w / "cal.atx", (0.0, 0.0, 0.0), g02, g05,
+                    g01_pcv, g02_pcv, g05_pcv, rover_ant_type=rover_ant,
+                ),
+                logs_dir=logs_dir,
+                swepos_dir=swepos_dir,
+                base_station=station,
+                collect_residuals=True,
+                rover_ant=rover_ant,
+            )
+            s4 = cal.summarize(d4, r4)
+            cal._warn_or_format_convergence(d4, g02, None, g05, None)
             return {
                 "g02": g02,
                 "g05": g05,
                 "g01_pcv": g01_pcv,
                 "g02_pcv": g02_pcv,
                 "g05_pcv": g05_pcv,
-                "daily": d3,
-                "stats": s3,
-                "res": res_agg_to_dict(r3),
+                "daily": d4,
+                "stats": s4,
+                "res": res_agg_to_dict(r4),
             }
 
         def done(res: Dict[str, Any]) -> None:
@@ -1025,7 +1045,7 @@ class AntennaCalibrationWindow(QMainWindow):
             self._res_stage = "pcv_applied" if res["res"] else "none"
             self._update_pcv_views()
             self._update_tables_from_results(res["daily"], res["stats"])
-            self._append_log("Täysi 3-vaiheinen kalibrointi valmis! Tarkista tulokset ja paina 'Tallenna .atx'.")
+            self._append_log("Täysi 4-vaiheinen kalibrointi valmis (PCO uudelleensovitettu NOAZI:n kanssa)! Tarkista konvergenssi lokista ja paina 'Tallenna .atx'.")
 
         self._start_worker(task, done)
 

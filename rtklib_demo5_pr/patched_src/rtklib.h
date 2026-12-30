@@ -632,6 +632,9 @@ typedef struct {        /* antenna parameter type */
     double off[NFREQ][ 3]; /* phase center offset e/n/u or x/y/z (m) */
     double var[NFREQ][19]; /* phase center variation (m) */
                         /* el=90,85,...,0 or nadir=0,1,2,3,... (deg) */
+    double off_gal[NFREQ][ 3]; /* Galileo receiver PCO e/n/u (m) */
+    double var_gal[NFREQ][19]; /* Galileo receiver PCV (m) */
+    uint8_t has_gal[NFREQ];    /* bit0: off_gal valid, bit1: var_gal valid */
 } pcv_t;
 
 typedef struct {        /* antenna parameters type */
@@ -1612,6 +1615,8 @@ EXPORT pcv_t *searchpcv(int sat, const char *type, gtime_t time,
                         const pcvs_t *pcvs);
 EXPORT void antmodel(const pcv_t *pcv, const double *del, const double *azel,
                      int opt, double *dant);
+EXPORT void antmodel_sys(const pcv_t *pcv, const double *del, const double *azel,
+                         int opt, int sys, double *dant);
 EXPORT void antmodel_s(const pcv_t *pcv, double nadir, double *dant);
 EXPORT void free_pcvs(pcvs_t *pcvs);
 

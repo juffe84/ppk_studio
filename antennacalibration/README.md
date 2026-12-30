@@ -24,18 +24,24 @@ python3 -u antennacalibration/calibrate_antenna.py \
   --pcv-json pass2.json --pcv-scale -1.0 \
   --res --out-json pass3.json
 
+# Automaattinen 4-vaiheinen kalibrointi (suositeltu: VMF3 + erilliset G/E-käyrät + automaattinen PCO-uudelleensovitus NOAZI:n kanssa)
+python3 -u antennacalibration/calibrate_antenna.py \
+  --base-station 0BEN00SWE --vmf3 --split-ge --auto-converge \
+  --out-json cal_final.json --write-atx ~/gnss_ppk_studio/custom_rover.atx
+
+# Tai vaiheittain (tärkeää: Pass 3:n jälkeen PCO on aina sovitettava uudelleen lopullisen NOAZI:n kanssa,
+# jotta PCO + NOAZI eivät tuplalaske! Käytä --apply-residual-json pass3.json):
+python3 -u antennacalibration/calibrate_antenna.py \
+  --g02 -2.75 1.13 -24.23 \
+  --pcv-json pass2.json --pcv-scale -1.0 \
+  --apply-residual-json pass3.json \
+  --write-atx ~/gnss_ppk_studio/custom_rover.atx
+
 # 4. G05 (L5/E5a) PCO -kalibrointi kolmea G05-kalibroitua asemaa vastaan
 python3 -u antennacalibration/calibrate_g05.py \
   --g02 -2.48 1.26 -24.27 \
   --pcv-json pass2.json --refine-json pass3.json
 
-# 5. Kirjoita valmis IGS20-pohjainen .atx
-python3 -u antennacalibration/calibrate_antenna.py \
-  --g02 -2.48 1.26 -24.27 \
-  --g05 -4.68 -1.97 -25.44 \
-  --pcv-json pass2.json --refine-json pass3.json --pcv-scale -1.0 \
-  --write-atx ~/gnss_ppk_studio/custom_rover.atx
-
-# 6. Verifiointi lyhyellä ja pitkällä kantavälillä
+# 5. Verifiointi lyhyellä ja pitkällä kantavälillä (vaadi |IF - L1| <= 1.5 mm)
 python3 -u antennacalibration/verify_calibration.py --atx ~/gnss_ppk_studio/custom_rover.atx
 ```

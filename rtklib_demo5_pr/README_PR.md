@@ -1,12 +1,13 @@
 # RTKLIB `demo5` Upstream Patch Package
 
-This directory contains clean, verified `git diff` patches generated against `rtklibexplorer/RTKLIB` (`main` / `demo5`, base commit `c89aadd8`), adding two modular capabilities for long-baseline PPK processing:
+This directory contains clean, verified `git diff` patches generated against `rtklibexplorer/RTKLIB` (`main` / `demo5`, base commit `c89aadd8`), adding three modular capabilities for long-baseline and multi-GNSS PPK processing:
 
 1. **`01_mw_iflc_ar.patch`** — Melbourne–Wübbena Wide-Lane (`L5`) + Narrow-Lane (`L3`) Integer Ambiguity Resolution for `IONOOPT_IFLC` (`pos1-ionoopt=dual-freq`).
 2. **`02_vmf3_v3gr_tropo.patch`** — External station-specific TU Wien `VMF3 / V3GR` Numerical Weather Model troposphere table support (`file-vmffile`), including true degree/order-12 `VMF3` spherical-harmonic mapping (`src/vmf3_coeffs.h`), dynamic table storage/validation, and Chen & Herring (1997) N/E gradients.
-3. **`all_rtklib_changes.patch`** — Combined diff of both features across `src/`.
+3. **`03_galileo_rec_antex.patch`** — Galileo receiver ANTEX PCO/PCV support (`E01`, `E07`→E5b slot 1, `E05`, `E06`→slot 3 when `NFREQ >= 4`) via `antmodel_sys()` with clean fallback to GPS `G01/G02/G05`.
+4. **`all_rtklib_changes.patch`** — Combined diff of all three features across `src/`.
 
-All three patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02`) via `git apply --check`.
+All patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02` → `03`) via `git apply --check`.
 
 ---
 
@@ -80,6 +81,22 @@ Reference source: TU Wien VMF Data Server (`https://vmf.geo.tuwien.ac.at/trop_pr
 
 ---
 
+## Patch 3: Galileo Receiver ANTEX PCO/PCV Support (`03_galileo_rec_antex.patch`)
+
+**Modified files:** `src/rtklib.h`, `src/rtkcmn.c`, `src/rtkpos.c`, `src/ppp.c`
+
+### Problem Addressed
+In standard `demo5`, `readantex()` skips non-GPS receiver frequency blocks (`if (!pcv.sat && buff[3] != 'G') continue;`), forcing Galileo `E1/E5b/E5a/E6` observations on both rover and reference antennas to reuse GPS `G01/G02/G05` PCO/PCV values. On multi-GNSS choke-ring/survey antennas where `E07` differs from `G02` (or custom-calibrated antennas), this introduces systematic Galileo vs. GPS height biases (~4–7 mm on `E5b` / `E12` combinations).
+
+### Implementation Summary
+- **`src/rtklib.h`**: Added `off_gal[NFREQ][3]`, `var_gal[NFREQ][19]`, and `has_gal[NFREQ]` (`bit0`: PCO valid, `bit1`: PCV valid) to `pcv_t`, plus exported `antmodel_sys()`.
+- **`src/rtkcmn.c`**:
+  - Extended `readantex()` to parse Galileo receiver blocks (`buff[3] == 'E'`), mapping `E01`→slot `0`, `E07` (E5b)→slot `1`, `E05` (E5a)→slot `2`, and `E06`→slot `3` (when `NFREQ >= 4`), resetting `freq`/`is_gal` at each `START OF ANTENNA`, `START OF FREQUENCY`, and `END OF FREQUENCY`.
+  - Added `antmodel_sys(pcv, del, azel, opt, sys, dant)` selecting `off_gal`/`var_gal` per frequency when `sys == SYS_GAL` and the corresponding bit is set, otherwise falling back cleanly to GPS `off`/`var`. Kept `antmodel()` as a backwards-compatible wrapper (`sys = 0`).
+- **`src/rtkpos.c` & `src/ppp.c`**: Switched receiver antenna model calls in `zdres()` and `ppp_res()` to `antmodel_sys()`.
+
+---
+
 ## Observed Validation Results (`rnx2rtkp` Static PPK, 24 h, `G,E`, `l1+l2`, `Rapid` `.sp3` + `VMF3`)
 
 24 h continuous static PPK across 12 baselines (`8.5–1037.4 km`, `86,131` epochs per baseline, `pos1-ionoopt=dual-freq`, `pos2-armode=continuous`, `stats-eratio1=300`, `stats-eratio2=300`, `pos1-elmask=15`, `pos1-tidecorr=solid`, `pos1-posopt1=on`, `pos1-posopt2=on`, `igs20.atx`, `custom` rover L1/L2 PCO+PCV calibration, `V3GR/VMF3` 6 h table, and `NKG2020` `SWEREF99 <-> ITRF2020 [IGC20]` frame alignment). Offsets `dE`, `dN`, and `dH` are in meters relative to the `8.5 km` reference baseline:
@@ -113,9 +130,10 @@ cd RTKLIB
 # Apply either combined:
 git apply /path/to/ppk_studio/rtklib_demo5_pr/all_rtklib_changes.patch
 
-# Or individually as two separate PRs:
+# Or individually as three separate PRs (apply in order):
 git apply /path/to/ppk_studio/rtklib_demo5_pr/01_mw_iflc_ar.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/02_vmf3_v3gr_tropo.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/03_galileo_rec_antex.patch
 
 # Build rnx2rtkp
 cd app/consapp/rnx2rtkp/gcc

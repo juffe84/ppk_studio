@@ -61,8 +61,10 @@ jobs:
             if git -C rtklib_src apply --check "$PATCH_DIR/01_mw_iflc_ar.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/01_mw_iflc_ar.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/02_vmf3_v3gr_tropo.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/02_vmf3_v3gr_tropo.patch"; then
-              echo "Applied 01 + 02 patches cleanly onto latest upstream HEAD."
+               git -C rtklib_src apply "$PATCH_DIR/02_vmf3_v3gr_tropo.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/03_galileo_rec_antex.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/03_galileo_rec_antex.patch"; then
+              echo "Applied 01 + 02 + 03 patches cleanly onto latest upstream HEAD."
             else
               echo "::warning::Patches conflicted with latest upstream HEAD; falling back to pinned $BASE_SHA..."
               rm -rf rtklib_src
@@ -74,8 +76,10 @@ jobs:
             if git -C rtklib_src apply --check "$PATCH_DIR/01_mw_iflc_ar.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/01_mw_iflc_ar.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/02_vmf3_v3gr_tropo.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/02_vmf3_v3gr_tropo.patch"; then
-              echo "Applied 01 + 02 patches cleanly onto pinned $BASE_SHA."
+               git -C rtklib_src apply "$PATCH_DIR/02_vmf3_v3gr_tropo.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/03_galileo_rec_antex.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/03_galileo_rec_antex.patch"; then
+              echo "Applied 01 + 02 + 03 patches cleanly onto pinned $BASE_SHA."
             else
               echo "::warning::Patch application failed on pinned $BASE_SHA; using vendored patched_src backup files..."
               git -C rtklib_src checkout -- .
@@ -88,6 +92,8 @@ jobs:
           grep -q "vmf3_bc" rtklib_src/src/rtkpos.c
           grep -q "IONOOPT_IFLC" rtklib_src/src/rtkpos.c
           grep -q "int strict" rtklib_src/src/rtkpos.c
+          grep -q "antmodel_sys" rtklib_src/src/rtkcmn.c
+          grep -q "antmodel_sys" rtklib_src/src/rtkpos.c
           test -f rtklib_src/src/vmf3_coeffs.h
 
       - name: Build RTKLIB binaries (Linux)

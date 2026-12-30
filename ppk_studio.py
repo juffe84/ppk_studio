@@ -112,6 +112,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_auto_frame": True,
     "ppk_use_vmf3": True,
     "ppk_use_otl": False,
+    "ppk_use_spole": False,
+    "ppk_use_iono2": False,
+    "ppk_use_phw": False,
     "ppk_use_l1l2_avg": False,
     "ppk_extra_dh": "0.0",
     "ppk_atmo": "Auto",
@@ -904,6 +907,7 @@ IGS20_ATX_URL = "https://files.igs.org/pub/station/general/igs20.atx"
 def ensure_igs20_atx(
     log_cb: Optional[Callable[[str], None]] = None,
     download: bool = True,
+    err_out: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Locate or download official IGS20 ANTEX calibration file matching CODE IGS20 orbits."""
     ant_dir = WORK_DIR / "ant"
@@ -933,6 +937,8 @@ def ensure_igs20_atx(
         tmp.replace(target)
         return str(target)
     except Exception as exc:
+        if err_out is not None:
+            err_out.append(str(exc))
         if tmp.exists():
             try:
                 tmp.unlink()
@@ -2975,6 +2981,7 @@ def write_vmf3_station_file(
     rover_xyz: Tuple[float, float, float],
     base_xyz: Tuple[float, float, float],
     log_cb: Optional[Callable[[str], None]] = None,
+    err_out: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Generate station-specific V3GR table (vmf_trop.dat) for RTKLIB rnx2rtkp."""
     try:
@@ -3002,6 +3009,8 @@ def write_vmf3_station_file(
             )
         return str(out_path)
     except Exception as exc:
+        if err_out is not None:
+            err_out.append(str(exc))
         if log_cb:
             log_cb(f"⚠ [VMF3] Säämallia ei voitu käyttää ({exc}) -> käytetään Saastamoista.")
         return None
@@ -3150,10 +3159,16 @@ def write_otl_blq_file(
     base_name: str,
     base_xyz: Tuple[float, float, float],
     log_cb: Optional[Callable[[str], None]] = None,
+    dl_err_out: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Generate a 2-station RTKLIB BLQ file from EPNCB EPN_FES2014b.BLQ."""
     try:
-        db = _ensure_epn_blq(log_cb=log_cb)
+        try:
+            db = _ensure_epn_blq(log_cb=log_cb)
+        except Exception as exc:
+            if dl_err_out is not None:
+                dl_err_out.append(str(exc))
+            raise
         entries: List[Tuple[str, str, List[str], str]] = []
         seen: set[str] = set()
         for role, name, xyz in (("Rover", rover_name, rover_xyz), ("Base", base_name, base_xyz)):
@@ -3174,6 +3189,15 @@ def write_otl_blq_file(
                 continue
             entries.append((role, st_lbl, num_lines, desc))
             seen.add(st_lbl.upper())
+
+        if len(entries) < 2 and rover_name.strip().upper() != base_name.strip().upper():
+            if log_cb:
+                got = entries[0][0] if entries else "ei kumpikaan"
+                log_cb(
+                    f"⚠ [OTL] Toispuoleinen OTL ohitettu (BLQ löytyi vain: {got}) — "
+                    f"toisen pään ollessa > 500 km EPN-verkosta toispuoleinen OTL voi lisätä ~10 mm virhettä -> käytetään solid-vuorovettä."
+                )
+            return None
 
         if not entries:
             if log_cb:
@@ -3200,6 +3224,799 @@ def write_otl_blq_file(
         if log_cb:
             log_cb(f"⚠ [OTL] Merivuorovesikorjausta ei voitu käyttää ({exc}) -> käytetään pelkkää solid-vuorovettä.")
         return None
+
+
+_ERP_LOCK = threading.Lock()
+_C_LIGHT = 299792458.0
+_RE_GEOMAG = 6371200.0
+_IONO_K2 = 1.1283266849404272e12  # e^3 / (16 * pi^3 * m_e^2 * eps_0) [m^3 / (T * s^3)]
+# IGRF-14 epoch 2025.0 dipole Gauss coefficients (nT)
+_IGRF_G10_NT = -29350.0
+_IGRF_G11_NT = -1410.3
+_IGRF_H11_NT = 4545.5
+_EPOCH_2000 = dt.datetime(2000, 1, 1, 0, 0, 0)
+_GPST_UTC_LEAP_S = 18.0
+
+
+def download_erp_file(
+    target_date: dt.date,
+    mode: str = "Rapid",
+    log_cb: Optional[Callable[[str], None]] = None,
+    err_out: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Download and cache IGS Rapid/Final ERP file (Earth Rotation Parameters) for pole tide."""
+    is_final = mode.strip().lower().startswith("final")
+    tag = "final" if is_final else "rapid"
+    yyyyddd = f"{target_date.year}{target_date.timetuple().tm_yday:03d}"
+    gps_week = (target_date - dt.date(1980, 1, 6)).days // 7
+
+    with _ERP_LOCK:
+        for check_tag in ([tag, "rapid"] if is_final else [tag, "final"]):
+            d_chk = WORK_DIR / "products" / f"{yyyyddd}_{check_tag}"
+            if d_chk.is_dir():
+                cached = sorted(
+                    p for p in d_chk.iterdir()
+                    if p.is_file() and p.name.upper().endswith(".ERP") and p.stat().st_size > 150
+                )
+                if cached:
+                    if log_cb:
+                        log_cb(f"[ERP] Käytetään välimuistia: {cached[0].name}")
+                    return str(cached[0])
+
+        dest_dir = WORK_DIR / "products" / f"{yyyyddd}_{tag}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        # Note: CODE/GFZ Rapid ERPs are not always published on BKG; IGS0OPSRAP is reliable.
+        cands = (
+            [
+                f"IGS0OPSFIN_{yyyyddd}0000_07D_01D_ERP.ERP.gz",
+                f"COD0OPSFIN_{yyyyddd}0000_01D_01D_ERP.ERP.gz",
+                f"IGS0OPSRAP_{yyyyddd}0000_01D_01D_ERP.ERP.gz",
+            ]
+            if is_final
+            else [
+                f"IGS0OPSRAP_{yyyyddd}0000_01D_01D_ERP.ERP.gz",
+                f"IGS0OPSFIN_{yyyyddd}0000_07D_01D_ERP.ERP.gz",
+            ]
+        )
+        got: Optional[pathlib.Path] = None
+        for fname in cands:
+            cand_p = dest_dir / fname
+            if _try_http_download(f"https://igs.bkg.bund.de/root_ftp/IGS/products/{gps_week}/{fname}", cand_p, timeout=20):
+                got = cand_p
+                break
+        if not got:
+            got = _try_ftp_download("igs.ign.fr", f"/pub/igs/products/{gps_week}", cands, dest_dir, timeout=20)
+        if not got:
+            msg_e = f"ERP-tiedostoa ei löytynyt päivälle {target_date.isoformat()}."
+            if err_out is not None:
+                err_out.append(msg_e)
+            if log_cb:
+                log_cb(f"⚠ [ERP] {msg_e[:-1]} -> pole tide (spole) ohitetaan.")
+            return None
+        erp_out = _unpack_product_file(got, dest_dir)
+        if erp_out.is_file() and erp_out.stat().st_size > 150:
+            if log_cb:
+                log_cb(f"[ERP] Ladattu napavuorovesiparametrit: {erp_out.name}")
+            return str(erp_out)
+        if err_out is not None:
+            err_out.append(f"Purettu ERP-tiedosto ({erp_out.name}) puuttuu tai on liian pieni.")
+        return None
+
+
+def _dt_to_s2000(t: dt.datetime) -> float:
+    return (t.replace(tzinfo=None) - _EPOCH_2000).total_seconds()
+
+
+def _parse_sp3_orbits(sp3_paths: List[pathlib.Path]) -> Dict[str, Any]:
+    """Parse SP3 satellite coordinates (meters, ECEF) into time-sorted arrays per PRN."""
+    raw: Dict[str, Dict[float, Tuple[float, float, float]]] = {}
+    for sp in sp3_paths:
+        if not sp.is_file():
+            continue
+        cur_t: Optional[float] = None
+        with open(sp, "r", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                if line.startswith("*"):
+                    parts = line[1:].split()
+                    if len(parts) >= 6:
+                        try:
+                            yy, mo, dd, hh, mi = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+                            sec = float(parts[5])
+                            cur_t = _dt_to_s2000(dt.datetime(yy, mo, dd, hh, mi) + dt.timedelta(seconds=sec))
+                        except ValueError:
+                            cur_t = None
+                elif line.startswith("P") and cur_t is not None and len(line) >= 46:
+                    sat = line[1:4].strip().upper()
+                    if len(sat) == 3 and sat[0] in ("G", "E", "C", "R", "J"):
+                        try:
+                            x_km = float(line[4:18])
+                            y_km = float(line[18:32])
+                            z_km = float(line[32:46])
+                        except ValueError:
+                            continue
+                        if abs(x_km) < 900000.0 and abs(y_km) < 900000.0 and abs(z_km) < 900000.0:
+                            raw.setdefault(sat, {})[cur_t] = (x_km * 1000.0, y_km * 1000.0, z_km * 1000.0)
+    orbits: Dict[str, Tuple[List[float], List[Tuple[float, float, float]]]] = {}
+    for sat, mp in raw.items():
+        ts = sorted(mp.keys())
+        orbits[sat] = (ts, [mp[t] for t in ts])
+    return orbits
+
+
+def _sp3_interp_pos(
+    orbits: Dict[str, Tuple[List[float], List[Tuple[float, float, float]]]],
+    sat: str,
+    t_s: float,
+) -> Optional[Tuple[float, float, float]]:
+    """Order-5 Lagrange interpolation of SP3 satellite ECEF position (meters)."""
+    entry = orbits.get(sat)
+    if not entry:
+        return None
+    ts, pts = entry
+    n = len(ts)
+    if n < 2 or t_s < ts[0] - 900.0 or t_s > ts[-1] + 900.0:
+        return None
+    # Binary search closest index
+    lo, hi = 0, n - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if ts[mid] < t_s:
+            lo = mid + 1
+        else:
+            hi = mid
+    k = min(6, n)
+    start = max(0, min(lo - k // 2, n - k))
+    tx = ts[start : start + k]
+    px = pts[start : start + k]
+    if tx[-1] - tx[0] > 3600.0 * k:
+        return None
+    rx = ry = rz = 0.0
+    for i in range(k):
+        ti = tx[i]
+        li = 1.0
+        for j in range(k):
+            if i != j:
+                denom = ti - tx[j]
+                if denom == 0.0:
+                    return None
+                li *= (t_s - tx[j]) / denom
+        xi, yi, zi = px[i]
+        rx += li * xi
+        ry += li * yi
+        rz += li * zi
+    return (rx, ry, rz)
+
+
+def _parse_ionex_gim(inx_paths: List[pathlib.Path]) -> Optional[Dict[str, Any]]:
+    """Parse IONEX VTEC maps into a fast bilinear/linear interpolator."""
+    maps_by_t: Dict[float, List[List[Optional[float]]]] = {}
+    h_ion_m = 450000.0
+    lat1 = lat2 = dlat = lon1 = lon2 = dlon = 0.0
+    exp_val = -1
+    have_grid = False
+
+    for ip in inx_paths:
+        if not ip.is_file():
+            continue
+        with open(ip, "r", encoding="ascii", errors="ignore") as f:
+            in_hdr = True
+            in_tec = False
+            cur_t: Optional[float] = None
+            cur_rows: Dict[float, List[Optional[float]]] = {}
+            cur_lat: Optional[float] = None
+            row_vals: List[Optional[float]] = []
+            scale = 10.0 ** exp_val
+            n_lon = 0
+            for line in f:
+                lbl = line[60:80].strip() if len(line) >= 60 else ""
+                if in_hdr:
+                    if lbl == "EXPONENT":
+                        try:
+                            exp_val = int(line[:6].strip())
+                            scale = 10.0 ** exp_val
+                        except ValueError:
+                            pass
+                    elif lbl == "HGT1 / HGT2 / DHGT":
+                        try:
+                            h_ion_m = float(line[2:8].strip()) * 1000.0
+                        except ValueError:
+                            pass
+                    elif lbl == "LAT1 / LAT2 / DLAT":
+                        try:
+                            lat1 = float(line[2:8].strip())
+                            lat2 = float(line[8:14].strip())
+                            dlat = float(line[14:20].strip())
+                            have_grid = True
+                        except ValueError:
+                            pass
+                    elif lbl == "LON1 / LON2 / DLON":
+                        try:
+                            lon1 = float(line[2:8].strip())
+                            lon2 = float(line[8:14].strip())
+                            dlon = float(line[14:20].strip())
+                            n_lon = int(round((lon2 - lon1) / dlon)) + 1 if dlon != 0.0 else 0
+                        except ValueError:
+                            pass
+                    elif lbl == "END OF HEADER":
+                        in_hdr = False
+                else:
+                    if lbl == "START OF TEC MAP":
+                        in_tec = True
+                        cur_t = None
+                        cur_rows = {}
+                        cur_lat = None
+                        row_vals = []
+                    elif lbl == "END OF TEC MAP":
+                        if in_tec and cur_t is not None and cur_rows and have_grid and dlat != 0.0:
+                            n_lat = int(round((lat2 - lat1) / dlat)) + 1
+                            grid: List[List[Optional[float]]] = []
+                            ok_map = True
+                            for idx in range(n_lat):
+                                key_lat = round(lat1 + idx * dlat, 3)
+                                rv = cur_rows.get(key_lat)
+                                if rv is None or len(rv) < n_lon:
+                                    ok_map = False
+                                    break
+                                grid.append(rv[:n_lon])
+                            if ok_map:
+                                maps_by_t[cur_t] = grid
+                        in_tec = False
+                    elif in_tec and lbl == "EPOCH OF CURRENT MAP":
+                        toks = line[:60].split()
+                        if len(toks) >= 6:
+                            try:
+                                cur_t = _dt_to_s2000(
+                                    dt.datetime(
+                                        int(toks[0]), int(toks[1]), int(toks[2]),
+                                        int(toks[3]), int(toks[4]), int(float(toks[5])),
+                                    )
+                                )
+                            except ValueError:
+                                cur_t = None
+                    elif in_tec and lbl == "LAT/LON1/LON2/DLON/H":
+                        if cur_lat is not None and row_vals:
+                            cur_rows[cur_lat] = row_vals
+                        try:
+                            cur_lat = round(float(line[2:8].strip()), 3)
+                            row_vals = []
+                        except ValueError:
+                            cur_lat = None
+                            row_vals = []
+                    elif in_tec and cur_lat is not None:
+                        s = line.rstrip("\r\n")
+                        for pos in range(0, min(len(s), 80), 5):
+                            tok = s[pos : pos + 5].strip()
+                            if not tok:
+                                continue
+                            try:
+                                iv = int(tok)
+                                row_vals.append(None if iv == 9999 else iv * scale)
+                            except ValueError:
+                                pass
+                        if n_lon > 0 and len(row_vals) >= n_lon:
+                            cur_rows[cur_lat] = row_vals[:n_lon]
+                            cur_lat = None
+                            row_vals = []
+    if not maps_by_t or not have_grid or dlat == 0.0 or dlon == 0.0:
+        return None
+    times = sorted(maps_by_t.keys())
+    return {
+        "h_ion_m": h_ion_m,
+        "lat1": lat1,
+        "lat2": lat2,
+        "dlat": dlat,
+        "lon1": lon1,
+        "lon2": lon2,
+        "dlon": dlon,
+        "times": times,
+        "maps": [maps_by_t[t] for t in times],
+    }
+
+
+def _ionex_vtec(gim: Dict[str, Any], t_s: float, lat_deg: float, lon_deg: float) -> Optional[float]:
+    """Interpolate VTEC (in TECU) bilinearly in space and linearly in time."""
+    times = gim["times"]
+    if t_s < times[0] - 3600.0 or t_s > times[-1] + 3600.0:
+        return None
+    lon = lon_deg
+    while lon < gim["lon1"]:
+        lon += 360.0
+    while lon > gim["lon2"]:
+        lon -= 360.0
+
+    def _bilerp(grid: List[List[Optional[float]]]) -> Optional[float]:
+        n_lat = len(grid)
+        n_lon = len(grid[0])
+        fi = (lat_deg - gim["lat1"]) / gim["dlat"]
+        fj = (lon - gim["lon1"]) / gim["dlon"]
+        fi = max(0.0, min(float(n_lat - 1), fi))
+        fj = max(0.0, min(float(n_lon - 1), fj))
+        i0 = min(int(math.floor(fi)), n_lat - 2)
+        j0 = min(int(math.floor(fj)), n_lon - 2)
+        di = fi - i0
+        dj = fj - j0
+        v00 = grid[i0][j0]
+        v01 = grid[i0][j0 + 1]
+        v10 = grid[i0 + 1][j0]
+        v11 = grid[i0 + 1][j0 + 1]
+        if None in (v00, v01, v10, v11):
+            return None
+        v0 = v00 * (1.0 - dj) + v01 * dj
+        v1 = v10 * (1.0 - dj) + v11 * dj
+        return max(0.0, v0 * (1.0 - di) + v1 * di)
+
+    if len(times) == 1 or t_s <= times[0]:
+        return _bilerp(gim["maps"][0])
+    if t_s >= times[-1]:
+        return _bilerp(gim["maps"][-1])
+    lo, hi = 0, len(times) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if times[mid] <= t_s:
+            lo = mid
+        else:
+            hi = mid
+    va = _bilerp(gim["maps"][lo])
+    vb = _bilerp(gim["maps"][hi])
+    if va is None or vb is None:
+        return va if va is not None else vb
+    wt = (t_s - times[lo]) / (times[hi] - times[lo])
+    return va * (1.0 - wt) + vb * wt
+
+
+def _igrf14_dipole_ecef_t(lat_deg: float, lon_deg: float, r_m: float) -> Tuple[float, float, float]:
+    """Return geomagnetic induction B (Tesla) in ECEF using IGRF-14 (2025.0) tilted dipole."""
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    theta = math.pi * 0.5 - lat  # colatitude
+    st, ct = math.sin(theta), math.cos(theta)
+    sl, cl = math.sin(lon), math.cos(lon)
+    fac = (_RE_GEOMAG / r_m) ** 3 * 1e-9  # nT -> T
+    gl = _IGRF_G11_NT * cl + _IGRF_H11_NT * sl
+    b_r = 2.0 * fac * (_IGRF_G10_NT * ct + gl * st)      # Up
+    b_th = fac * (_IGRF_G10_NT * st - gl * ct)           # South
+    b_n = -b_th                                          # North
+    b_e = fac * (_IGRF_G11_NT * sl - _IGRF_H11_NT * cl)  # East
+    # ENU -> ECEF at (lat, lon)
+    sin_lat, cos_lat = math.sin(lat), math.cos(lat)
+    bx = -sl * b_e - sin_lat * cl * b_n + cos_lat * cl * b_r
+    by = cl * b_e - sin_lat * sl * b_n + cos_lat * sl * b_r
+    bz = cos_lat * b_n + sin_lat * b_r
+    return bx, by, bz
+
+
+def _sun_ecef_unit(t_gpst_s2000: float) -> Tuple[float, float, float]:
+    """Low-precision solar ECEF unit vector (~0.01 deg accuracy, Meeus + GMST)."""
+    t_utc_s = t_gpst_s2000 - _GPST_UTC_LEAP_S
+    jd = 2451544.5 + t_utc_s / 86400.0
+    d = jd - 2451545.0
+    g = math.radians((357.529 + 0.98560028 * d) % 360.0)
+    q = (280.459 + 0.98564736 * d) % 360.0
+    lon_ecl = math.radians((q + 1.915 * math.sin(g) + 0.020 * math.sin(2.0 * g)) % 360.0)
+    eps = math.radians(23.439 - 0.00000036 * d)
+    sx_eci = math.cos(lon_ecl)
+    sy_eci = math.cos(eps) * math.sin(lon_ecl)
+    sz_eci = math.sin(eps) * math.sin(lon_ecl)
+    gmst = math.radians((280.46061837 + 360.98564736629 * d) % 360.0)
+    cg, sg = math.cos(gmst), math.sin(gmst)
+    sx = cg * sx_eci + sg * sy_eci
+    sy = -sg * sx_eci + cg * sy_eci
+    sz = sz_eci
+    n = math.sqrt(sx * sx + sy * sy + sz * sz) or 1.0
+    return sx / n, sy / n, sz / n
+
+
+def _rinex_obs_freq_hz(sys_ch: str, obs_code: str, glo_slots: Dict[str, int]) -> Optional[float]:
+    """Return carrier frequency (Hz) for a RINEX 3.x L/C/P observation code."""
+    if len(obs_code) < 2:
+        return None
+    band = obs_code[1]
+    if sys_ch in ("G", "J"):
+        return {"1": 1575.42e6, "2": 1227.60e6, "5": 1176.45e6, "6": 1278.75e6}.get(band)
+    if sys_ch == "E":
+        return {"1": 1575.42e6, "5": 1176.45e6, "7": 1207.14e6, "8": 1191.795e6, "6": 1278.75e6}.get(band)
+    if sys_ch == "C":
+        return {
+            "2": 1561.098e6,
+            "1": 1575.42e6,
+            "5": 1176.45e6,
+            "7": 1207.14e6,
+            "8": 1191.795e6,
+            "6": 1268.52e6,
+        }.get(band)
+    if sys_ch == "R":
+        if band == "3":
+            return 1202.025e6
+        if band == "1":
+            slot = glo_slots.get(sys_ch)
+            return None if slot is None else (1602.0 + slot * 0.5625) * 1e6
+        if band == "2":
+            slot = glo_slots.get(sys_ch)
+            return None if slot is None else (1246.0 + slot * 0.4375) * 1e6
+    return None
+
+
+def _vdot(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _vcross(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _vnorm(a: Tuple[float, float, float]) -> Optional[Tuple[float, float, float]]:
+    n = math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    if n < 1e-12:
+        return None
+    return (a[0] / n, a[1] / n, a[2] / n)
+
+
+def apply_rinex3_ho_corrections(
+    obs_in: pathlib.Path,
+    obs_out: pathlib.Path,
+    rx_xyz: Tuple[float, float, float],
+    sp3_orbits: Dict[str, Tuple[List[float], List[Tuple[float, float, float]]]],
+    gim: Optional[Dict[str, Any]],
+    use_iono2: bool = False,
+    use_phw: bool = False,
+    log_cb: Optional[Callable[[str], None]] = None,
+    label: str = "",
+) -> Dict[str, Any]:
+    """Stream-apply 2nd-order ionospheric (I2) and/or Wu et al. (1993) phase windup corrections to RINEX 3.x obs.
+
+    Physics (verified from Appleton-Hartree for IEEE RHCP and Wu et al. 1993):
+      - I2: I2_m(f) = K2 * (B_IPP . k_sat_to_rx) * STEC / f^3
+        Phase L_f has -I2_m(f) -> corrected L_f = L_f + I2_m(f) * f / c [cycles]
+        Code  C_f has +2*I2_m(f) -> corrected C_f = C_f - 2 * I2_m(f) [m]
+      - Phase windup (cycles, identical on all carrier bands):
+        L_f_corr = L_f - phw_cyc (continuous tracking across epochs, reset on >300s gap).
+    """
+    res = {
+        "applied_iono2": False,
+        "applied_phw": False,
+        "epochs": 0,
+        "max_i2_l1_mm": 0.0,
+        "mean_i2_l1_mm": 0.0,
+        "max_abs_phw_cyc": 0.0,
+    }
+    do_i2 = bool(use_iono2 and sp3_orbits and gim is not None)
+    do_phw = bool(use_phw and sp3_orbits)
+    if not (do_i2 or do_phw):
+        return res
+
+    rx_x, rx_y, rx_z = rx_xyz
+    rx_r = math.sqrt(rx_x * rx_x + rx_y * rx_y + rx_z * rx_z)
+    if rx_r < 3.0e6:
+        if log_cb:
+            log_cb(f"⚠ [HO {label}] Aseman koordinaatti puuttuu -> korjaukset ohitetaan.")
+        return res
+    lat_deg, lon_deg, _ = ecef_to_llh(rx_x, rx_y, rx_z)
+    lat_r, lon_r = math.radians(lat_deg), math.radians(lon_deg)
+    slat, clat = math.sin(lat_r), math.cos(lat_r)
+    slon, clon = math.sin(lon_r), math.cos(lon_r)
+    u_east = (-slon, clon, 0.0)
+    u_north = (-slat * clon, -slat * slon, clat)
+    u_up = (clat * clon, clat * slon, slat)
+    xr_vec = u_north
+    yr_vec = (-u_east[0], -u_east[1], -u_east[2])
+    h_ion_m = gim["h_ion_m"] if gim else 450000.0
+    r_ion = _RE_GEOMAG + h_ion_m
+
+    # Parse RINEX 3.x header first (version, SYS / # / OBS TYPES, GLONASS slots)
+    obs_types: Dict[str, List[str]] = {}
+    glo_slots: Dict[str, int] = {}
+    rnx_ver = 0.0
+    with open(obs_in, "r", encoding="ascii", errors="replace") as fin:
+        cur_sys = ""
+        rem_obs = 0
+        for line in fin:
+            lbl = line[60:80].strip() if len(line) >= 60 else ""
+            if lbl == "RINEX VERSION / TYPE":
+                try:
+                    rnx_ver = float(line[:9].strip())
+                except ValueError:
+                    rnx_ver = 0.0
+            elif lbl == "SYS / # / OBS TYPES":
+                if line[0] != " ":
+                    cur_sys = line[0].upper()
+                    try:
+                        rem_obs = int(line[3:6].strip())
+                    except ValueError:
+                        rem_obs = 0
+                    obs_types[cur_sys] = []
+                toks = line[6:60].split()
+                for tk in toks:
+                    if rem_obs > 0:
+                        obs_types[cur_sys].append(tk.upper())
+                        rem_obs -= 1
+            elif lbl == "GLONASS SLOT / FRQ #":
+                s_part = line[4:60]
+                for p in range(0, len(s_part), 7):
+                    chunk = s_part[p : p + 7].strip()
+                    m = re.match(r"^(R\d{2})\s+([+-]?\d+)$", chunk)
+                    if m:
+                        glo_slots[m.group(1)] = int(m.group(2))
+            elif lbl == "END OF HEADER":
+                break
+
+    if rnx_ver < 3.0 or not obs_types:
+        if log_cb:
+            log_cb(f"⚠ [HO {label}] Tiedosto ei ole RINEX 3.x (ver={rnx_ver}) -> korjaukset ohitetaan.")
+        return res
+
+    # Precompute column metadata per (sys, sat_override_for_R)
+    col_meta_cache: Dict[str, List[Tuple[int, bool, Optional[float]]]] = {}
+
+    def _get_cols(sat_id: str) -> List[Tuple[int, bool, Optional[float]]]:
+        sys_ch = sat_id[0]
+        key = sat_id if sys_ch == "R" else sys_ch
+        cm = col_meta_cache.get(key)
+        if cm is not None:
+            return cm
+        types = obs_types.get(sys_ch) or []
+        out_c: List[Tuple[int, bool, Optional[float]]] = []
+        for idx, code in enumerate(types):
+            if code[0] in ("L", "C", "P"):
+                if sys_ch == "R":
+                    band = code[1] if len(code) >= 2 else ""
+                    if band == "3":
+                        fq: Optional[float] = 1202.025e6
+                    elif band in ("1", "2") and sat_id in glo_slots:
+                        sl = glo_slots[sat_id]
+                        fq = (1602.0 + sl * 0.5625) * 1e6 if band == "1" else (1246.0 + sl * 0.4375) * 1e6
+                    else:
+                        fq = None
+                else:
+                    fq = _rinex_obs_freq_hz(sys_ch, code, {})
+                if fq:
+                    out_c.append((idx, code[0] == "L", fq))
+        col_meta_cache[key] = out_c
+        return out_c
+
+    obs_out.parent.mkdir(parents=True, exist_ok=True)
+    i2_bucket_cache: Dict[Tuple[str, int], Optional[float]] = {}  # K2 * B_k_prop * sTEC [m*Hz^3]
+    sat_pos_cache: Dict[Tuple[str, int], Tuple[Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]]] = {}
+    sun_cache: Dict[int, Tuple[float, float, float]] = {}
+    phw_state: Dict[str, Tuple[float, float]] = {}  # sat -> (last_t_s, prev_phw_cyc)
+
+    i2_l1_sum = 0.0
+    i2_l1_cnt = 0
+    max_i2_l1_mm = 0.0
+    max_abs_phw = 0.0
+    ep_cnt = 0
+
+    def _sat_pos_fast(sat: str, t_s: float) -> Optional[Tuple[float, float, float]]:
+        b = int(math.floor(t_s / 30.0))
+        ck = (sat, b)
+        pv = sat_pos_cache.get(ck)
+        if pv is None:
+            t0 = b * 30.0
+            p0 = _sp3_interp_pos(sp3_orbits, sat, t0)
+            p1 = _sp3_interp_pos(sp3_orbits, sat, t0 + 30.0)
+            if p0 is None or p1 is None:
+                pv = (None, None)
+            else:
+                v0 = ((p1[0] - p0[0]) / 30.0, (p1[1] - p0[1]) / 30.0, (p1[2] - p0[2]) / 30.0)
+                pv = (p0, v0)
+            sat_pos_cache[ck] = pv
+        p0, v0 = pv
+        if p0 is None or v0 is None:
+            return None
+        dt_b = t_s - b * 30.0
+        return (p0[0] + v0[0] * dt_b, p0[1] + v0[1] * dt_b, p0[2] + v0[2] * dt_b)
+
+    def _i2_factor(sat: str, t_s: float, rs: Tuple[float, float, float]) -> Optional[float]:
+        b = int(math.floor(t_s / 30.0))
+        ck = (sat, b)
+        if ck in i2_bucket_cache:
+            return i2_bucket_cache[ck]
+        dx, dy, dz = rs[0] - rx_x, rs[1] - rx_y, rs[2] - rx_z
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 1e6:
+            i2_bucket_cache[ck] = None
+            return None
+        k_sr = (dx / dist, dy / dist, dz / dist)  # rx -> sat
+        sin_el = _vdot(k_sr, u_up)
+        if sin_el < math.sin(math.radians(5.0)):
+            i2_bucket_cache[ck] = None
+            return None
+        el = math.asin(max(-1.0, min(1.0, sin_el)))
+        cos_el = math.cos(el)
+        # Single-layer IPP geometry (spherical Earth R_E + h_ion)
+        sin_z = (_RE_GEOMAG / r_ion) * cos_el
+        if abs(sin_z) >= 1.0:
+            i2_bucket_cache[ck] = None
+            return None
+        cos_z = math.sqrt(1.0 - sin_z * sin_z)
+        psi = (math.pi * 0.5 - el) - math.asin(sin_z)
+        az = math.atan2(_vdot(k_sr, u_east), _vdot(k_sr, u_north))
+        lat_ipp = math.asin(max(-1.0, min(1.0, slat * math.cos(psi) + clat * math.sin(psi) * math.cos(az))))
+        lon_ipp = lon_r + math.asin(max(-1.0, min(1.0, math.sin(psi) * math.sin(az) / max(math.cos(lat_ipp), 1e-9))))
+        vtec = _ionex_vtec(gim, t_s, math.degrees(lat_ipp), math.degrees(lon_ipp))  # type: ignore[arg-type]
+        if vtec is None or vtec <= 0.0:
+            i2_bucket_cache[ck] = 0.0
+            return 0.0
+        stec_m2 = (vtec / cos_z) * 1e16
+        b_ecef = _igrf14_dipole_ecef_t(math.degrees(lat_ipp), math.degrees(lon_ipp), r_ion)
+        k_prop = (-k_sr[0], -k_sr[1], -k_sr[2])  # sat -> rx
+        fac = _IONO_K2 * _vdot(b_ecef, k_prop) * stec_m2
+        i2_bucket_cache[ck] = fac
+        return fac
+
+    def _phw_cyc(sat: str, t_s: float, rs: Tuple[float, float, float]) -> Optional[float]:
+        # Matches RTKLIB ppp.c model_phw() + corrmeas() (ek = rr - rs, L_corr = L - phw) line-for-line.
+        dx, dy, dz = rx_x - rs[0], rx_y - rs[1], rx_z - rs[2]
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 1e6:
+            return None
+        ek = (dx / dist, dy / dist, dz / dist)  # sat -> rx
+        ez = _vnorm((-rs[0], -rs[1], -rs[2]))
+        if ez is None:
+            return None
+        sb = int(math.floor(t_s / 60.0))
+        sun_u = sun_cache.get(sb)
+        if sun_u is None:
+            sun_u = _sun_ecef_unit(sb * 60.0)
+            sun_cache[sb] = sun_u
+        ey = _vnorm(_vcross(ez, sun_u))
+        if ey is None:
+            return None
+        ex = _vcross(ey, ez)
+        ek_dot_ex = _vdot(ek, ex)
+        ek_cross_ey = _vcross(ek, ey)
+        ds = (
+            ex[0] - ek[0] * ek_dot_ex - ek_cross_ey[0],
+            ex[1] - ek[1] * ek_dot_ex - ek_cross_ey[1],
+            ex[2] - ek[2] * ek_dot_ex - ek_cross_ey[2],
+        )
+        ek_dot_xr = _vdot(ek, xr_vec)
+        ek_cross_yr = _vcross(ek, yr_vec)
+        dr = (
+            xr_vec[0] - ek[0] * ek_dot_xr + ek_cross_yr[0],
+            xr_vec[1] - ek[1] * ek_dot_xr + ek_cross_yr[1],
+            xr_vec[2] - ek[2] * ek_dot_xr + ek_cross_yr[2],
+        )
+        ds_u = _vnorm(ds)
+        dr_u = _vnorm(dr)
+        if ds_u is None or dr_u is None:
+            return None
+        cang = max(-1.0, min(1.0, _vdot(ds_u, dr_u)))
+        sgn = 1.0 if _vdot(ek, _vcross(ds_u, dr_u)) >= 0.0 else -1.0
+        raw_cyc = sgn * math.acos(cang) / (2.0 * math.pi)
+        prev = phw_state.get(sat)
+        if prev is not None and 0.0 <= (t_s - prev[0]) <= 300.0:
+            phw = raw_cyc + round(prev[1] - raw_cyc)
+        else:
+            phw = raw_cyc
+        phw_state[sat] = (t_s, phw)
+        return phw
+
+    with open(obs_in, "r", encoding="ascii", errors="replace") as fin, open(obs_out, "w", encoding="ascii", errors="replace") as fout:
+        in_hdr = True
+        cur_t: Optional[float] = None
+        skip_lines = 0
+        for line in fin:
+            if in_hdr:
+                if len(line) >= 60 and line[60:80].strip() == "END OF HEADER":
+                    tags = []
+                    if do_i2:
+                        tags.append("I2(IONEX+IGRF14)")
+                    if do_phw:
+                        tags.append("PHW(Wu1993)")
+                    fout.write(f"PPK Studio HO pre-corrected: {' + '.join(tags):<31s}COMMENT\n")
+                    fout.write(line)
+                    in_hdr = False
+                else:
+                    fout.write(line)
+                continue
+            if skip_lines > 0:
+                fout.write(line)
+                skip_lines -= 1
+                continue
+            if line.startswith(">"):
+                toks = line[1:].split()
+                cur_t = None
+                try:
+                    ep_flag = int(toks[6]) if len(toks) > 6 else 0
+                    ep_nsat = int(toks[7]) if len(toks) > 7 else 0
+                    if ep_flag >= 2:
+                        skip_lines = max(0, ep_nsat)
+                    elif len(toks) >= 6:
+                        cur_t = _dt_to_s2000(
+                            dt.datetime(int(toks[0]), int(toks[1]), int(toks[2]), int(toks[3]), int(toks[4]))
+                            + dt.timedelta(seconds=float(toks[5]))
+                        )
+                        ep_cnt += 1
+                except ValueError:
+                    cur_t = None
+                fout.write(line)
+                continue
+            if cur_t is None or len(line) < 4:
+                fout.write(line)
+                continue
+            sat_id = line[:3].upper()
+            if sat_id[0] not in ("G", "E", "C", "R", "J"):
+                fout.write(line)
+                continue
+            cols = _get_cols(sat_id)
+            if not cols:
+                fout.write(line)
+                continue
+            rs = _sat_pos_fast(sat_id, cur_t)
+            if rs is None:
+                fout.write(line)
+                continue
+            i2_fac = _i2_factor(sat_id, cur_t, rs) if do_i2 else None
+            phw_val = _phw_cyc(sat_id, cur_t, rs) if do_phw else None
+            if (i2_fac is None or i2_fac == 0.0) and phw_val is None:
+                fout.write(line)
+                continue
+            if i2_fac is not None and i2_fac != 0.0 and sat_id[0] in ("G", "E"):
+                i2_l1_mm = abs(i2_fac / (1575.42e6 ** 3)) * 1000.0
+                i2_l1_sum += i2_l1_mm
+                i2_l1_cnt += 1
+                if i2_l1_mm > max_i2_l1_mm:
+                    max_i2_l1_mm = i2_l1_mm
+            if phw_val is not None and abs(phw_val) > max_abs_phw:
+                max_abs_phw = abs(phw_val)
+
+            nl = "\n" if line.endswith("\n") else ""
+            body = line.rstrip("\r\n")
+            chars = list(body)
+            body_len = len(body)
+            modified = False
+            for idx, is_phase, fq in cols:
+                pos = 3 + idx * 16
+                if pos >= body_len:
+                    break
+                fld_end = min(pos + 16, body_len)
+                val_str = body[pos : min(pos + 14, body_len)]
+                if not val_str.strip():
+                    continue
+                try:
+                    val = float(val_str)
+                except ValueError:
+                    continue
+                if val == 0.0:
+                    continue
+                delta = 0.0
+                if i2_fac is not None and i2_fac != 0.0:
+                    i2_m = i2_fac / (fq * fq * fq)
+                    delta += (i2_m * fq / _C_LIGHT) if is_phase else (-2.0 * i2_m)
+                if is_phase and phw_val is not None:
+                    delta -= phw_val
+                if delta == 0.0:
+                    continue
+                new_val = val + delta
+                formatted = f"{new_val:14.3f}"
+                if len(formatted) != 14:
+                    continue
+                # Pad field to preserve LLI/SSI slots if present
+                if fld_end < pos + 16:
+                    while len(chars) < fld_end:
+                        chars.append(" ")
+                chars[pos : pos + 14] = list(formatted)
+                modified = True
+            fout.write(("".join(chars) + nl) if modified else line)
+
+    res["applied_iono2"] = do_i2
+    res["applied_phw"] = do_phw
+    res["epochs"] = ep_cnt
+    res["max_i2_l1_mm"] = round(max_i2_l1_mm, 3)
+    res["mean_i2_l1_mm"] = round(i2_l1_sum / i2_l1_cnt, 3) if i2_l1_cnt else 0.0
+    res["max_abs_phw_cyc"] = round(max_abs_phw, 4)
+    if log_cb:
+        parts = []
+        if do_i2:
+            parts.append(f"I2(L1) ka={res['mean_i2_l1_mm']:.2f}/max={res['max_i2_l1_mm']:.2f} mm")
+        if do_phw:
+            parts.append(f"PHW max|φ|={res['max_abs_phw_cyc']:.3f} cyc")
+        log_cb(f"[HO {label}] {ep_cnt} epookkia esikorjattu: {', '.join(parts)}")
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -3374,6 +4191,106 @@ def _write_llh_pos_from_xyz(
             f"{sdn:8.4f} {sde:8.4f} {sdu:8.4f}   0.0000   0.0000   0.0000 {r['age']:6.2f} {r['ratio']:6.1f}"
         )
     pos_llh.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+
+class _UserCancelledError(RuntimeError):
+    """Raised when the user cancels a run from a confirmation dialog."""
+
+
+class _ConfirmGate:
+    """Thread-safe per-job confirmation cache so each warning prompts only once."""
+
+    def __init__(self, callback: Callable[[str, str], bool]) -> None:
+        self._cb = callback
+        self._lock = threading.Lock()
+        self._cache: Dict[str, bool] = {}
+
+    def ask(self, key: str, title: str, message: str) -> bool:
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+            ans = bool(self._cb(title, message))
+            self._cache[key] = ans
+            return ans
+
+
+def _download_precise_with_confirm(
+    prod_date: dt.date,
+    req_tag: str,
+    gate: Optional[_ConfirmGate],
+    emit: Callable[[str], None],
+    *,
+    allow_prompt: bool = True,
+    raise_without_gate: bool = True,
+    has_inx_already: bool = False,
+    for_ho_only: bool = False,
+) -> Tuple[Optional[Dict[str, List[str]]], bool]:
+    """Download Rapid/Final products with optional GUI confirmation on missing SP3/IONEX.
+
+    Returns (dl_res_or_none, ionex_missing_confirmed).
+    Raises _UserCancelledError if the user cancels, or the original exception when gate is None
+    and raise_without_gate is True.
+    """
+    tag_key = "ho_products" if for_ho_only else f"products_{req_tag.lower()}"
+    inx_key = "ionex_ho" if for_ho_only else f"ionex_{req_tag.lower()}"
+    try:
+        dl_res = download_precise_products(prod_date, req_tag, log_cb=emit)
+    except Exception as exc:
+        emit(f"⚠ [Tuotteet] {req_tag}-tuotteiden lataus epäonnistui ({exc})")
+        if not allow_prompt:
+            return None, False
+        if gate is None:
+            if raise_without_gate:
+                raise
+            return None, False
+        if for_ho_only:
+            title = "SP3/IONEX-tuotteet (I2/PHW) puuttuvat"
+            msg = (
+                f"SP3/IONEX-tuotteita (I2/PHW-korjauksille) ei voitu ladata päivälle {prod_date.isoformat()}:\n"
+                f"{exc}\n\n"
+                "Haluatko jatkaa ilman I2/PHW-esikorjauksia?"
+            )
+            cancel_msg = "Laskenta peruutettu: I2/PHW-tuotteet puuttuivat."
+            cont_msg = "-> Jatketaan käyttäjän valinnan mukaan ilman I2/PHW-esikorjauksia."
+        else:
+            title = f"{req_tag}-tuotteet puuttuvat"
+            msg = (
+                f"{req_tag}-ratatietoja (SP3/IONEX) ei voitu ladata päivälle {prod_date.isoformat()}:\n"
+                f"{exc}\n\n"
+                f"Haluatko jatkaa ilman {req_tag}-tuotteita (käytetään Broadcast-efemeridejä)?"
+            )
+            cancel_msg = f"Laskenta peruutettu: {req_tag}-tuotteet puuttuivat."
+            cont_msg = f"-> Jatketaan käyttäjän valinnan mukaan ilman {req_tag}-tuotteita (Broadcast)."
+        ok = gate.ask(tag_key, title, msg)
+        if not ok:
+            raise _UserCancelledError(cancel_msg)
+        emit(cont_msg)
+        return None, False
+
+    if allow_prompt and not dl_res["inx_files"] and not has_inx_already and gate is not None:
+        if for_ho_only:
+            title = "IONEX-tiedosto (I2) puuttuu"
+            msg = (
+                f"SP3-ratatiedosto löytyi, mutta IONEX-ionosfäärimallia (2. kertaluvun I2-korjaukselle) "
+                f"ei vielä ole saatavilla päivälle {prod_date.isoformat()}.\n\n"
+                "Haluatko jatkaa ilman I2-korjausta?"
+            )
+            cancel_msg = "Laskenta peruutettu: I2 IONEX puuttui."
+            cont_msg = "-> Jatketaan käyttäjän valinnan mukaan ilman I2-korjausta."
+        else:
+            title = f"{req_tag} IONEX puuttuu"
+            msg = (
+                f"{req_tag}-SP3-ratatiedosto löytyi, mutta IONEX-ionosfäärimallia ei vielä ole saatavilla päivälle {prod_date.isoformat()}.\n\n"
+                "Haluatko jatkaa ilman IONEX-tiedostoa?"
+            )
+            cancel_msg = f"Laskenta peruutettu: {req_tag} IONEX puuttui."
+            cont_msg = f"-> Jatketaan käyttäjän valinnan mukaan ilman {req_tag} IONEX-tiedostoa."
+        ok = gate.ask(inx_key, title, msg)
+        if not ok:
+            raise _UserCancelledError(cancel_msg)
+        emit(cont_msg)
+        return dl_res, True
+    return dl_res, False
 
 
 def _prepare_ppk_inputs(
@@ -3593,8 +4510,12 @@ def _prepare_ppk_inputs(
     if dur_s <= 0 and r_t1 and r_t2:
         dur_s = max(0.0, (r_t2 - r_t1).total_seconds())
 
+    confirm_gate: Optional[_ConfirmGate] = params.get("_confirm_gate")
+    skip_prod_dl_tags = {str(t).lower() for t in (params.get("_skip_prod_dl_tags") or ())}
+    failed_prod_tags: set[str] = set(skip_prod_dl_tags)
     products_mode = str(params.get("products_mode") or "Broadcast (vakio)")
     if products_mode.startswith("Rapid") or products_mode.startswith("Final"):
+        req_tag = "Final" if products_mode.startswith("Final") else "Rapid"
         if ov_t1 and ov_t2 and ov_t2 >= ov_t1:
             prod_dt = (ov_t1 + (ov_t2 - ov_t1) / 2).date()
         elif r_t1 and r_t2 and r_t2 >= r_t1:
@@ -3603,15 +4524,25 @@ def _prepare_ppk_inputs(
             prod_dt = (ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)).date()
         has_sp3_already = any(is_precise_orbit_file(p) for p in nav_list)
         has_inx_already = any(is_ionex_file(p) for p in nav_list)
-        if not (has_sp3_already and has_inx_already):
-            dl_res = download_precise_products(
-                prod_dt, "Final" if products_mode.startswith("Final") else "Rapid", log_cb=emit
+        if not (has_sp3_already and has_inx_already) and req_tag.lower() not in skip_prod_dl_tags:
+            dl_res, inx_missing_ok = _download_precise_with_confirm(
+                prod_dt,
+                req_tag,
+                confirm_gate,
+                emit,
+                allow_prompt=True,
+                has_inx_already=has_inx_already,
             )
-            existing_set = {str(p) for p in nav_list}
-            for fp in dl_res["sp3_files"] + dl_res["inx_files"]:
-                if fp not in existing_set:
-                    nav_list.append(pathlib.Path(fp))
-                    existing_set.add(fp)
+            if dl_res is None:
+                failed_prod_tags.add(req_tag.lower())
+            else:
+                if inx_missing_ok:
+                    failed_prod_tags.add(f"ionex_{req_tag.lower()}")
+                existing_set = {str(p) for p in nav_list}
+                for fp in dl_res["sp3_files"] + dl_res["inx_files"]:
+                    if fp not in existing_set:
+                        nav_list.append(pathlib.Path(fp))
+                        existing_set.add(fp)
 
     has_sp3 = any(is_precise_orbit_file(p) for p in nav_list)
     has_inx = any(is_ionex_file(p) for p in nav_list)
@@ -3626,6 +4557,8 @@ def _prepare_ppk_inputs(
             ionoopt, tropopt = "brdc", "saas"
     elif atmo_choice.startswith("Pitkä"):
         ionoopt, tropopt = "est-stec", "est-ztd"
+    elif atmo_choice.startswith("Iono-free + ZTD + Grad"):
+        ionoopt, tropopt = "dual-freq", "est-ztdgrad"
     elif atmo_choice.startswith("Iono-free + ZTD"):
         ionoopt, tropopt = "dual-freq", "est-ztd"
     elif atmo_choice.startswith("Iono-free"):
@@ -3650,11 +4583,25 @@ def _prepare_ppk_inputs(
     use_atx = bool(params.get("use_atx", True))
     custom_atx_raw = str(params.get("atx_path") or "").strip()
     custom_atx_missing = False
+    igs20_errs: List[str] = []
     igs20_path = ensure_igs20_atx(
         log_cb=emit if (use_atx or sateph_opt == "precise") else None,
         download=(sateph_opt == "precise"),
+        err_out=igs20_errs,
     )
     fallback_atx = igs20_path or find_antenna_atx(None)
+    if sateph_opt == "precise" and igs20_path is None and confirm_gate is not None:
+        igs_reason = igs20_errs[0] if igs20_errs else "Tiedostoa ei löytynyt eikä lataus onnistunut."
+        fb_name = pathlib.Path(fallback_atx).name if fallback_atx else "ei antennikalibrointia"
+        ok = confirm_gate.ask(
+            "igs20_atx",
+            "igs20.atx-kalibrointi puuttuu",
+            f"Virallista igs20.atx-tiedostoa ei voitu ladata:\n{igs_reason}\n\n"
+            f"Haluatko jatkaa varatiedostolla ({fb_name})?",
+        )
+        if not ok:
+            raise _UserCancelledError("Laskenta peruutettu: igs20.atx puuttui.")
+        emit(f"-> Jatketaan käyttäjän valinnan mukaan ilman igs20.atx-tiedostoa ({fb_name}).")
     sat_atx_path = fallback_atx if (use_atx or sateph_opt == "precise") else None
 
     if not use_atx:
@@ -3673,15 +4620,21 @@ def _prepare_ppk_inputs(
     elev_mask = str(params.get("elev_mask") or "15")
     use_vmf3 = bool(params.get("use_vmf3", False))
     use_otl = bool(params.get("use_otl", False))
+    use_spole = bool(params.get("use_spole", False))
+    use_iono2 = bool(params.get("use_iono2", False))
+    use_phw = bool(params.get("use_phw", False))
     use_l1l2_avg = bool(params.get("use_l1l2_avg", False))
 
     atx_log_label = "pois (valinnainen)" if not use_atx else (pathlib.Path(atx_path).name if atx_path else "ei")
     sat_atx_label = pathlib.Path(sat_atx_path).name if sat_atx_path else "ei"
     vmf_log_label = "+VMF3(V3GR)" if use_vmf3 else ""
     otl_log_label = "+OTL(FES2014b)" if use_otl else ""
+    spole_log_label = "+spole(ERP)" if use_spole else ""
+    ho_log_label = ("+I2" if use_iono2 else "") + ("+PHW" if use_phw else "")
     emit(
         f"Asetukset: kantaväli={baseline_km:.2f} km · kesto={dur_s/60.0:.1f} min · "
-        f"mode={pos_opt} · sys={systems} · freq={freq_opt} · sateph={sateph_opt} · {ionoopt}+{tropopt}{vmf_log_label}{otl_log_label} · "
+        f"mode={pos_opt} · sys={systems} · freq={freq_opt} · sateph={sateph_opt} · "
+        f"{ionoopt}+{tropopt}{vmf_log_label}{otl_log_label}{spole_log_label}{ho_log_label} · "
         f"mask={elev_mask}° · ATX={atx_log_label} (PCV={'on' if use_atx else 'off'}, SAT={sat_atx_label})"
     )
 
@@ -3760,17 +4713,35 @@ def _prepare_ppk_inputs(
         )
         if is_bkg_obs and sp3_epsg == "EPSG:9988":
             st4 = (base_obs.name[:4] or str(base_hdr.get("marker_name") or "")[:4]).strip().upper()
+            snx_ok = False
+            ngl_err = ""
+            coord_fail_reason = ""
             try:
                 snx_map = bkg_fetch_epn_snx_coords(obs_dt.year, obs_dt.timetuple().tm_yday, log_cb=emit)
+                snx_ok = bool(snx_map)
                 snx_xyz = snx_map.get(st4)
                 coord_src = "EPN_SNX"
                 coord_label = f"EPN SINEX ({st4} -> {sp3_frame} @ {obs_dt.strftime('%Y-%m-%d')})"
                 if not snx_xyz:
-                    ngl_xyz = ngl_fetch_igs20_coord(st4, obs_epoch, log_cb=emit)
+                    try:
+                        ngl_xyz = ngl_fetch_igs20_coord(st4, obs_epoch, log_cb=emit)
+                    except Exception as ngl_exc:
+                        ngl_err = str(ngl_exc)
+                        ngl_xyz = None
                     if ngl_xyz:
                         snx_xyz = ngl_xyz
                         coord_src = "NGL_IGS20"
                         coord_label = f"NGL IGS20 ({st4} -> {sp3_frame} @ {obs_epoch:.3f})"
+                    elif not snx_ok:
+                        coord_fail_reason = (
+                            f"EPN SINEX ({obs_dt.strftime('%Y-%m-%d')}) ei ollut saatavilla"
+                            + (f" eikä NGL IGS20 ({st4}): {ngl_err}" if ngl_err else f" eikä NGL IGS20 ({st4}) palauttanut koordinaattia.")
+                        )
+                    else:
+                        coord_fail_reason = (
+                            f"Asemaa {st4} ei löytynyt EPN SINEX-tiedostosta"
+                            + (f" eikä NGL IGS20 -haku onnistunut: {ngl_err}" if ngl_err else " eikä NGL IGS20 -aikasarjasta.")
+                        )
                 if snx_xyz:
                     de_h = float(base_hdr["delta_hen"][1]) if use_delta_h else 0.0
                     dn_h = float(base_hdr["delta_hen"][2]) if use_delta_h else 0.0
@@ -3791,7 +4762,22 @@ def _prepare_ppk_inputs(
                         f"tarkka koordinaatti haettu (korjaus RINEX-otsikosta dE={de_s:+.3f} m, dN={dn_s:+.3f} m, dU={du_s:+.3f} m)."
                     )
             except Exception as exc:
+                coord_fail_reason = str(exc)
                 emit(f"⚠ [Kehys] Tarkka koordinaattihaku epäonnistui ({exc}); jatketaan normaalilla kehystunnistuksella.")
+            if not used_epn_snx and confirm_gate is not None:
+                c_key = "bkg_coord_net" if (not snx_ok and ngl_err) else f"bkg_coord_{st4}"
+                c_reason = coord_fail_reason or f"Tarkkaa koordinaattia ei saatu asemalle {st4}."
+                emit(f"⚠ [Kehys] {c_reason}")
+                ok = confirm_gate.ask(
+                    c_key,
+                    "Tarkka tukiasemakoordinaatti puuttuu",
+                    f"EPN SINEX / NGL IGS20 -koordinaattia ei voitu hakea:\n{c_reason}\n\n"
+                    "Haluatko jatkaa RINEX-otsikon APPROX POSITION XYZ -koordinaatilla "
+                    "(voi olla vanhentunut ja aiheuttaa useiden senttien virheen)?",
+                )
+                if not ok:
+                    raise _UserCancelledError(f"Laskenta peruutettu: tarkka koordinaatti puuttui ({st4}).")
+                emit(f"-> Jatketaan käyttäjän valinnan mukaan RINEX-otsikon koordinaatilla ({st4}).")
 
         local_frame = None if used_epn_snx else _detect_local_frame(base_obs, base_hdr)
         if local_frame:
@@ -3826,6 +4812,16 @@ def _prepare_ppk_inputs(
                     )
                 except Exception as exc:
                     emit(f"⚠ [Kehys] Automaattinen NKG2020-muunnos epäonnistui ({exc}); jatketaan otsikkokehyksessä.")
+                    if confirm_gate is not None:
+                        ok = confirm_gate.ask(
+                            "proj_grids",
+                            "NKG2020 / PROJ-gridi puuttuu",
+                            f"NKG2020-kehysmuunnosta ({local_frame} -> {sp3_frame}) ei voitu tehdä:\n{exc}\n\n"
+                            "Haluatko jatkaa otsikkokehyksessä (pitkillä kantaväleillä tämä voi aiheuttaa useiden senttien virheen)?",
+                        )
+                        if not ok:
+                            raise _UserCancelledError("Laskenta peruutettu: NKG2020 / PROJ-gridi puuttui.")
+                        emit("-> Jatketaan käyttäjän valinnan mukaan otsikkokehyksessä.")
 
     vmf_file: Optional[str] = None
     if use_vmf3:
@@ -3837,16 +4833,32 @@ def _prepare_ppk_inputs(
         xyz_ok = (r_xyz_v is not None and len(r_xyz_v) == 3
                   and all(math.isfinite(v) for v in r_xyz_v)
                   and math.sqrt(sum(v*v for v in r_xyz_v)) >= 3.0e6)
+        vmf_reason = ""
         if vmf_t1 is None or vmf_t2 is None:
+            vmf_reason = "Havaintoaikaväli puuttuu."
             emit("⚠ [VMF3] Havaintoaikaväli puuttuu -> käytetään Saastamoista.")
         elif not xyz_ok:
+            vmf_reason = "Roverin likimääräiset koordinaatit puuttuvat."
             emit("⚠ [VMF3] Roverin likimääräiset koordinaatit puuttuvat -> käytetään Saastamoista.")
         else:
+            vmf_errs: List[str] = []
             vmf_file = write_vmf3_station_file(
                 job_dir / "vmf_trop.dat", vmf_t1, vmf_t2,
                 (float(r_xyz_v[0]), float(r_xyz_v[1]), float(r_xyz_v[2])),
-                ref_xyz, log_cb=emit,
+                ref_xyz, log_cb=emit, err_out=vmf_errs,
             )
+            if vmf_file is None:
+                vmf_reason = vmf_errs[0] if vmf_errs else "VMF3-säätaulukon luonti epäonnistui."
+        if vmf_file is None and confirm_gate is not None:
+            ok = confirm_gate.ask(
+                "vmf3",
+                "VMF3-säämalli puuttuu",
+                f"VMF3-säämallia ei voitu käyttää:\n{vmf_reason}\n\n"
+                "Haluatko jatkaa ilman VMF3-säämallia (käytetään Saastamoista)?",
+            )
+            if not ok:
+                raise _UserCancelledError("Laskenta peruutettu: VMF3-säämalli puuttui.")
+            emit("-> Jatketaan käyttäjän valinnan mukaan ilman VMF3-säämallia (Saastamoinen).")
 
     blq_file: Optional[str] = None
     if use_otl:
@@ -3858,6 +4870,7 @@ def _prepare_ppk_inputs(
             and math.sqrt(sum(v * v for v in r_xyz_o)) >= 3.0e6
         )
         r_xyz_use = (float(r_xyz_o[0]), float(r_xyz_o[1]), float(r_xyz_o[2])) if r_ok else (0.0, 0.0, 0.0)
+        otl_dl_errs: List[str] = []
         blq_file = write_otl_blq_file(
             job_dir / "otl.blq",
             str(rover_hdr.get("marker_name") or ""),
@@ -3865,7 +4878,126 @@ def _prepare_ppk_inputs(
             str(base_hdr.get("marker_name") or ""),
             ref_xyz,
             log_cb=emit,
+            dl_err_out=otl_dl_errs,
         )
+        if blq_file is None and otl_dl_errs and confirm_gate is not None:
+            ok = confirm_gate.ask(
+                "otl_blq",
+                "OTL-merivuorovesitiedosto puuttuu",
+                f"EPN_FES2014b.BLQ-tiedostoa ei voitu ladata tai lukea:\n{otl_dl_errs[0]}\n\n"
+                "Haluatko jatkaa ilman OTL-merivuorovesikorjausta (käytetään pelkkää solid-vuorovettä)?",
+            )
+            if not ok:
+                raise _UserCancelledError("Laskenta peruutettu: OTL-tiedosto puuttui.")
+            emit("-> Jatketaan käyttäjän valinnan mukaan pelkällä solid-vuorovedellä.")
+
+    erp_file: Optional[str] = None
+    if use_spole:
+        if ov_t1 and ov_t2 and ov_t2 >= ov_t1:
+            erp_dt = (ov_t1 + (ov_t2 - ov_t1) / 2).date()
+        elif r_t1 and r_t2 and r_t2 >= r_t1:
+            erp_dt = (r_t1 + (r_t2 - r_t1) / 2).date()
+        else:
+            erp_dt = (ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)).date()
+        erp_errs: List[str] = []
+        erp_mode = "Final" if products_mode.startswith("Final") else "Rapid"
+        try:
+            if erp_mode.lower() not in failed_prod_tags:
+                erp_file = download_erp_file(erp_dt, erp_mode, log_cb=emit, err_out=erp_errs)
+        except Exception as exc:
+            erp_errs.append(str(exc))
+            emit(f"⚠ [ERP] Napavuorovesitiedoston lataus epäonnistui ({exc}) -> spole ohitetaan.")
+        if erp_file is None and erp_mode.lower() not in failed_prod_tags and confirm_gate is not None:
+            erp_reason = erp_errs[0] if erp_errs else f"ERP-tiedostoa ei löytynyt päivälle {erp_dt.isoformat()}."
+            ok = confirm_gate.ask(
+                "erp",
+                "ERP-tiedosto (pole tide) puuttuu",
+                f"Napavuorovesitiedostoa (ERP) ei voitu hakea:\n{erp_reason}\n\n"
+                "Haluatko jatkaa ilman pole tide (spole) -korjausta?",
+            )
+            if not ok:
+                raise _UserCancelledError("Laskenta peruutettu: ERP-tiedosto puuttui.")
+            emit("-> Jatketaan käyttäjän valinnan mukaan ilman pole tide (spole) -korjausta.")
+
+    rover_obs_run = rover_obs
+    base_obs_run = base_obs
+    iono2_used = False
+    phw_used = False
+    if use_iono2 or use_phw:
+        sp3_for_ho = [p for p in nav_list if is_precise_orbit_file(p)]
+        inx_for_ho = [p for p in nav_list if is_ionex_file(p)]
+        if (not sp3_for_ho) or (use_iono2 and not inx_for_ho):
+            if ov_t1 and ov_t2 and ov_t2 >= ov_t1:
+                ho_dt = (ov_t1 + (ov_t2 - ov_t1) / 2).date()
+            elif r_t1 and r_t2 and r_t2 >= r_t1:
+                ho_dt = (r_t1 + (r_t2 - r_t1) / 2).date()
+            else:
+                ho_dt = (ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)).date()
+            ho_mode = "Final" if products_mode.startswith("Final") else "Rapid"
+            if ho_mode.lower() not in failed_prod_tags and not (
+                sp3_for_ho and f"ionex_{ho_mode.lower()}" in failed_prod_tags
+            ):
+                ho_dl, ho_inx_missing_ok = _download_precise_with_confirm(
+                    ho_dt,
+                    ho_mode,
+                    confirm_gate,
+                    emit,
+                    allow_prompt=True,
+                    raise_without_gate=False,
+                    has_inx_already=bool(inx_for_ho) or (not use_iono2),
+                    for_ho_only=True,
+                )
+                if ho_dl is None:
+                    failed_prod_tags.add(ho_mode.lower())
+                    emit("⚠ [HO] SP3/IONEX-tuotteita ei voitu ladata -> I2/PHW ohitetaan.")
+                else:
+                    if ho_inx_missing_ok:
+                        failed_prod_tags.add(f"ionex_{ho_mode.lower()}")
+                    if not sp3_for_ho:
+                        sp3_for_ho = [pathlib.Path(x) for x in ho_dl["sp3_files"]]
+                    if use_iono2 and not inx_for_ho:
+                        inx_for_ho = [pathlib.Path(x) for x in ho_dl["inx_files"]]
+        if sp3_for_ho and (not use_iono2 or inx_for_ho or use_phw):
+            try:
+                sp3_orbits = _parse_sp3_orbits(sp3_for_ho)
+                gim_obj = _parse_ionex_gim(inx_for_ho) if (use_iono2 and inx_for_ho) else None
+                if use_iono2 and gim_obj is None:
+                    emit("⚠ [HO] IONEX GIM puuttuu tai on virheellinen -> 2. kertaluvun ionosfäärikorjaus (I2) ohitetaan.")
+                do_i2_now = bool(use_iono2 and gim_obj is not None and sp3_orbits)
+                do_phw_now = bool(use_phw and sp3_orbits)
+                if do_i2_now or do_phw_now:
+                    r_xyz_h = rover_hdr.get("approx_xyz")
+                    r_ok_h = (
+                        r_xyz_h is not None
+                        and len(r_xyz_h) == 3
+                        and all(math.isfinite(v) for v in r_xyz_h)
+                        and math.sqrt(sum(v * v for v in r_xyz_h)) >= 3.0e6
+                    )
+                    r_xyz_ho = (float(r_xyz_h[0]), float(r_xyz_h[1]), float(r_xyz_h[2])) if r_ok_h else ref_xyz
+                    rov_out = job_dir / "ho_corr" / "rover" / rover_obs.name
+                    bas_out = job_dir / "ho_corr" / "base" / base_obs.name
+                    st_r = apply_rinex3_ho_corrections(
+                        rover_obs, rov_out, r_xyz_ho, sp3_orbits, gim_obj,
+                        use_iono2=do_i2_now, use_phw=do_phw_now, log_cb=emit, label="Rover",
+                    )
+                    st_b = apply_rinex3_ho_corrections(
+                        base_obs, bas_out, ref_xyz, sp3_orbits, gim_obj,
+                        use_iono2=do_i2_now, use_phw=do_phw_now, log_cb=emit, label="Base",
+                    )
+                    if (st_r["applied_iono2"] or st_r["applied_phw"]) and (st_b["applied_iono2"] or st_b["applied_phw"]):
+                        rover_obs_run = rov_out
+                        base_obs_run = bas_out
+                        iono2_used = bool(st_r["applied_iono2"] and st_b["applied_iono2"])
+                        phw_used = bool(st_r["applied_phw"] and st_b["applied_phw"])
+            except Exception as exc:
+                emit(f"⚠ [HO] RINEX-esikorjaus epäonnistui ({exc}) -> käytetään alkuperäisiä havaintoja.")
+
+    tide_parts = ["solid"]
+    if blq_file:
+        tide_parts.append("otl")
+    if erp_file:
+        tide_parts.append("spole")
+    tidecorr_str = "+".join(tide_parts)
 
     rov_rnxopt = _detect_gps_l2_rnxopt(rover_obs)
     base_rnxopt = _detect_gps_l2_rnxopt(base_obs)
@@ -3881,7 +5013,7 @@ def _prepare_ppk_inputs(
         "pos1-soltype       =combined",
         f"pos1-elmask        ={elev_mask}",
         "pos1-dynamics      =off",
-        f"pos1-tidecorr      ={'solid+otl' if blq_file else 'solid'}",
+        f"pos1-tidecorr      ={tidecorr_str}",
         f"pos1-ionoopt       ={ionoopt}",
         f"pos1-tropopt       ={tropopt}",
         f"pos1-sateph        ={sateph_opt}",
@@ -3947,6 +5079,7 @@ def _prepare_ppk_inputs(
         f"file-rcvantfile    ={atx_path or ''}",
         f"file-vmffile       ={vmf_file or ''}",
         f"file-blqfile       ={blq_file or ''}",
+        f"file-eopfile       ={erp_file or ''}",
     ]
     conf_path.write_text("\n".join(conf_lines) + "\n", encoding="utf-8")
 
@@ -3962,7 +5095,7 @@ def _prepare_ppk_inputs(
     ]
     brdc_navs = [n for n in nav_list if not is_precise_orbit_file(n) and not is_ionex_file(n)][:12]
     precise_navs = [n for n in nav_list if is_precise_orbit_file(n) or is_ionex_file(n)]
-    input_files = [str(rover_obs), str(base_obs)] + [str(n) for n in (brdc_navs + precise_navs)]
+    input_files = [str(rover_obs_run), str(base_obs_run)] + [str(n) for n in (brdc_navs + precise_navs)]
     return {
         "job_dir": job_dir,
         "rnx2rtkp": rnx2rtkp,
@@ -3985,6 +5118,9 @@ def _prepare_ppk_inputs(
         "posmode": pos_opt,
         "vmf_used": bool(vmf_file),
         "otl_used": bool(blq_file),
+        "spole_used": bool(erp_file),
+        "iono2_used": iono2_used,
+        "phw_used": phw_used,
         "atx_path": atx_path,
         "sat_atx_path": sat_atx_path,
         "common_args": common_args,
@@ -4537,6 +5673,9 @@ def run_ppk_job(
         "tropopt": tropopt,
         "vmf_used": prep.get("vmf_used", False),
         "otl_used": prep.get("otl_used", False),
+        "spole_used": prep.get("spole_used", False),
+        "iono2_used": prep.get("iono2_used", False),
+        "phw_used": prep.get("phw_used", False),
         "l1l2_avg_shift_mm": l1l2_avg_shift_mm,
         "frame_transform": ft_info,
         "baseline_km": round(baseline_km, 2),
@@ -5128,6 +6267,9 @@ def run_multibase_network_job(
         "extra_delta_h",
         "use_vmf3",
         "use_otl",
+        "use_spole",
+        "use_iono2",
+        "use_phw",
         "use_atx",
     )
 
@@ -5262,16 +6404,28 @@ def run_multibase_network_job(
 
     use_vmf3 = bool(params.get("use_vmf3", False))
     use_otl = bool(params.get("use_otl", False))
+    use_spole = bool(params.get("use_spole", False))
+    use_iono2 = bool(params.get("use_iono2", False))
+    use_phw = bool(params.get("use_phw", False))
     use_l1l2_avg = bool(params.get("use_l1l2_avg", False))
     all_prod_modes = [products_req] + [str(sc.get("products_mode") or "") for sc in station_cfgs]
     need_rapid = any(m.startswith("Rapid") for m in all_prod_modes if m)
     need_final = any(m.startswith("Final") for m in all_prod_modes if m)
     need_any_vmf3 = use_vmf3 or any(sc.get("use_vmf3") is True for sc in station_cfgs)
     need_any_otl = use_otl or any(sc.get("use_otl") is True for sc in station_cfgs)
+    need_any_spole = use_spole or any(sc.get("use_spole") is True for sc in station_cfgs)
+    need_any_ho = use_iono2 or use_phw or any(sc.get("use_iono2") is True or sc.get("use_phw") is True for sc in station_cfgs)
+
+    confirm_gate: Optional[_ConfirmGate] = params.get("_confirm_gate")
+    disabled_prod_tags: set[str] = set()
+    skip_prod_dl_tags: set[str] = set()
+    vmf3_disabled = False
+    otl_disabled = False
+    spole_disabled = False
 
     # Pre-download Rapid/Final SP3 + IONEX once if either global or any station needs them
     products_by_tag: Dict[str, List[str]] = {"rapid": [], "final": []}
-    if need_rapid or need_final:
+    if need_rapid or need_final or need_any_spole or need_any_ho:
         t1_s, t2_s = rover_hdr.get("first_obs"), rover_hdr.get("last_obs")
         if t1_s and t2_s:
             t1 = dt.datetime.strptime(t1_s, "%Y-%m-%d %H:%M:%S")
@@ -5281,12 +6435,56 @@ def run_multibase_network_job(
             prod_date = dt.datetime.strptime(t1_s, "%Y-%m-%d %H:%M:%S").date()
         else:
             prod_date = dt.datetime.now(dt.timezone.utc).date()
-        if need_rapid:
-            dl_prod = download_precise_products(prod_date, "Rapid", log_cb=emit)
-            products_by_tag["rapid"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
+        if need_rapid or (need_any_ho and not need_final):
+            need_any_i2_mb = use_iono2 or any(sc.get("use_iono2") is True for sc in station_cfgs)
+            dl_prod, inx_missing_ok = _download_precise_with_confirm(
+                prod_date,
+                "Rapid",
+                confirm_gate,
+                emit,
+                allow_prompt=True,
+                raise_without_gate=need_rapid,
+                has_inx_already=(not need_rapid) and (not need_any_i2_mb),
+                for_ho_only=not need_rapid,
+            )
+            if dl_prod is None:
+                disabled_prod_tags.add("rapid")
+            else:
+                products_by_tag["rapid"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
+                if inx_missing_ok:
+                    skip_prod_dl_tags.add("rapid")
         if need_final:
-            dl_prod = download_precise_products(prod_date, "Final", log_cb=emit)
-            products_by_tag["final"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
+            dl_prod, inx_missing_ok = _download_precise_with_confirm(
+                prod_date, "Final", confirm_gate, emit, allow_prompt=True
+            )
+            if dl_prod is None:
+                disabled_prod_tags.add("final")
+            else:
+                products_by_tag["final"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
+                if inx_missing_ok:
+                    skip_prod_dl_tags.add("final")
+        if need_any_spole:
+            erp_tag = "Final" if need_final else "Rapid"
+            if erp_tag.lower() not in disabled_prod_tags:
+                erp_errs: List[str] = []
+                erp_res: Optional[str] = None
+                try:
+                    erp_res = download_erp_file(prod_date, erp_tag, log_cb=emit, err_out=erp_errs)
+                except Exception as exc:
+                    erp_errs.append(str(exc))
+                    emit(f"⚠ [ERP] Esilataus epäonnistui ({exc}) -> pole tide (spole) ohitetaan.")
+                if erp_res is None and confirm_gate is not None:
+                    erp_reason = erp_errs[0] if erp_errs else f"ERP-tiedostoa ei löytynyt päivälle {prod_date.isoformat()}."
+                    ok = confirm_gate.ask(
+                        "erp",
+                        "ERP-tiedosto (pole tide) puuttuu",
+                        f"Napavuorovesitiedostoa (ERP) ei voitu hakea:\n{erp_reason}\n\n"
+                        "Haluatko jatkaa ilman pole tide (spole) -korjausta?",
+                    )
+                    if not ok:
+                        raise _UserCancelledError("Laskenta peruutettu: ERP-tiedosto puuttui.")
+                    spole_disabled = True
+                    emit("-> Jatketaan käyttäjän valinnan mukaan ilman pole tide (spole) -korjausta.")
 
     if need_any_vmf3:
         t1_s, t2_s = rover_hdr.get("first_obs"), rover_hdr.get("last_obs")
@@ -5295,13 +6493,39 @@ def run_multibase_network_job(
         try:
             download_vmf3_for_span(vt1, vt2, log_cb=emit)
         except Exception as exc:
-            emit(f"⚠ [VMF3] Esilataus epäonnistui ({exc}) -> yritetään aseman laskennassa tai Saastamoisella.")
+            if confirm_gate is not None:
+                emit(f"⚠ [VMF3] Esilataus epäonnistui ({exc})")
+                ok = confirm_gate.ask(
+                    "vmf3",
+                    "VMF3-säämalli puuttuu",
+                    f"VMF3-säämallia ei voitu ladata:\n{exc}\n\n"
+                    "Haluatko jatkaa ilman VMF3-säämallia (käytetään Saastamoista)?",
+                )
+                if not ok:
+                    raise _UserCancelledError("Laskenta peruutettu: VMF3-säämalli puuttui.")
+                vmf3_disabled = True
+                emit("-> Jatketaan käyttäjän valinnan mukaan ilman VMF3-säämallia (Saastamoinen).")
+            else:
+                emit(f"⚠ [VMF3] Esilataus epäonnistui ({exc}) -> yritetään aseman laskennassa tai Saastamoisella.")
 
     if need_any_otl:
         try:
             _ensure_epn_blq(log_cb=emit)
         except Exception as exc:
-            emit(f"⚠ [OTL] Esilataus epäonnistui ({exc}) -> jatketaan pelkällä solid-vuorovedellä.")
+            if confirm_gate is not None:
+                emit(f"⚠ [OTL] Esilataus epäonnistui ({exc})")
+                ok = confirm_gate.ask(
+                    "otl_blq",
+                    "OTL-merivuorovesitiedosto puuttuu",
+                    f"EPN_FES2014b.BLQ-tiedostoa ei voitu ladata tai lukea:\n{exc}\n\n"
+                    "Haluatko jatkaa ilman OTL-merivuorovesikorjausta (käytetään pelkkää solid-vuorovettä)?",
+                )
+                if not ok:
+                    raise _UserCancelledError("Laskenta peruutettu: OTL-tiedosto puuttui.")
+                otl_disabled = True
+                emit("-> Jatketaan käyttäjän valinnan mukaan pelkällä solid-vuorovedellä.")
+            else:
+                emit(f"⚠ [OTL] Esilataus epäonnistui ({exc}) -> jatketaan pelkällä solid-vuorovedellä.")
 
     def _sig3d(sol_d: Dict[str, Any]) -> float:
         return math.sqrt(sol_d["sdn_m"] ** 2 + sol_d["sde_m"] ** 2 + sol_d["sdu_m"] ** 2)
@@ -5319,9 +6543,17 @@ def run_multibase_network_job(
         s_idx, st_name, src_name, obs_files, nav_list, st_cfg = task
         st_products = str(st_cfg.get("products_mode") or "").strip() or products_req
         if st_products.startswith("Final"):
-            st_extra = products_by_tag.get("final", [])
+            if "final" in disabled_prod_tags:
+                st_products = "Broadcast (vakio)"
+                st_extra = []
+            else:
+                st_extra = products_by_tag.get("final", [])
         elif st_products.startswith("Rapid"):
-            st_extra = products_by_tag.get("rapid", [])
+            if "rapid" in disabled_prod_tags:
+                st_products = "Broadcast (vakio)"
+                st_extra = []
+            else:
+                st_extra = products_by_tag.get("rapid", [])
         else:
             st_extra = []
 
@@ -5330,8 +6562,11 @@ def run_multibase_network_job(
         st_sys = str(st_cfg.get("systems") or "").strip() or sys_req
         st_pos = (str(st_cfg.get("posmode") or "").strip() or pos_req).lower()
         st_mask = str(st_cfg.get("elev_mask") or "").strip() or mask_req
-        st_vmf3 = st_cfg["use_vmf3"] if st_cfg.get("use_vmf3") is not None else use_vmf3
-        st_otl = st_cfg["use_otl"] if st_cfg.get("use_otl") is not None else use_otl
+        st_vmf3 = False if vmf3_disabled else (st_cfg["use_vmf3"] if st_cfg.get("use_vmf3") is not None else use_vmf3)
+        st_otl = False if otl_disabled else (st_cfg["use_otl"] if st_cfg.get("use_otl") is not None else use_otl)
+        st_spole = False if spole_disabled else (st_cfg["use_spole"] if st_cfg.get("use_spole") is not None else use_spole)
+        st_iono2 = st_cfg["use_iono2"] if st_cfg.get("use_iono2") is not None else use_iono2
+        st_phw = st_cfg["use_phw"] if st_cfg.get("use_phw") is not None else use_phw
         st_atx = st_cfg["use_atx"] if st_cfg.get("use_atx") is not None else use_atx_req
         st_dh_raw = str(st_cfg.get("extra_delta_h") or "").strip()
         st_dh = float(st_dh_raw) if st_dh_raw else dh_req
@@ -5367,7 +6602,12 @@ def run_multibase_network_job(
             "atx_path": params.get("atx_path") or "",
             "use_vmf3": st_vmf3,
             "use_otl": st_otl,
+            "use_spole": st_spole,
+            "use_iono2": st_iono2,
+            "use_phw": st_phw,
             "use_l1l2_avg": use_l1l2_avg,
+            "_confirm_gate": confirm_gate,
+            "_skip_prod_dl_tags": skip_prod_dl_tags | disabled_prod_tags,
         }
         sta_cb = (lambda line, _n=st_name: emit(f"[{_n}] {line}")) if parallel_stations > 1 else cb
         try:
@@ -5415,6 +6655,12 @@ def run_multibase_network_job(
 
             if res.get("otl_used"):
                 atmo_note = f"{atmo_note}+otl"
+            if res.get("spole_used"):
+                atmo_note = f"{atmo_note}+spole"
+            if res.get("iono2_used"):
+                atmo_note = f"{atmo_note}+I2"
+            if res.get("phw_used"):
+                atmo_note = f"{atmo_note}+phw"
             l12_mm = float(res.get("l1l2_avg_shift_mm") or 0.0)
             if abs(l12_mm) > 0.0:
                 atmo_note = f"{atmo_note}+L12ka({l12_mm:+.1f}mm)"
@@ -5449,6 +6695,8 @@ def run_multibase_network_job(
                 "job_dir": res["job_dir"],
             }
             return s_idx, (row_dict, ft)
+        except _UserCancelledError:
+            raise
         except Exception as exc:
             emit(f"  [VIRHE] Asema {st_name} epäonnistui: {exc}")
             return None
@@ -5461,10 +6709,15 @@ def run_multibase_network_job(
     if max_par_workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_par_workers) as pool:
             futs = [pool.submit(_solve_one_station, t) for t in tasks]
-            for fut in concurrent.futures.as_completed(futs):
-                item = fut.result()
-                if item is not None:
-                    indexed_rows.append(item)
+            try:
+                for fut in concurrent.futures.as_completed(futs):
+                    item = fut.result()
+                    if item is not None:
+                        indexed_rows.append(item)
+            except _UserCancelledError:
+                for f in futs:
+                    f.cancel()
+                raise
     else:
         for t in tasks:
             item = _solve_one_station(t)
@@ -5767,17 +7020,37 @@ def calibrate_rover_l1_l2_atx(
 class _FnThread(QThread):
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
+    cancelled = pyqtSignal(str)
     logged = pyqtSignal(str)
+    confirm_requested = pyqtSignal(str, str, object)
 
-    def __init__(self, fn: Callable[..., Any], pass_log: bool = False) -> None:
+    def __init__(self, fn: Callable[..., Any], pass_log: bool = False, pass_confirm: bool = False) -> None:
         super().__init__()
         self._fn = fn
         self._pass_log = pass_log
+        self._pass_confirm = pass_confirm
+        self._confirm_gate = _ConfirmGate(self._ask_confirm) if pass_confirm else None
+
+    def _ask_confirm(self, title: str, msg: str) -> bool:
+        ev = threading.Event()
+        box: List[Any] = [False, ev]
+        self.confirm_requested.emit(title, msg, box)
+        ev.wait()
+        return bool(box[0])
 
     def run(self) -> None:
         try:
-            res = self._fn(self.logged.emit) if self._pass_log else self._fn()
+            if self._pass_log and self._pass_confirm:
+                res = self._fn(self.logged.emit, self._confirm_gate)
+            elif self._pass_log:
+                res = self._fn(self.logged.emit)
+            elif self._pass_confirm:
+                res = self._fn(self._confirm_gate)
+            else:
+                res = self._fn()
             self.succeeded.emit(res)
+        except _UserCancelledError as exc:
+            self.cancelled.emit(str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -6942,6 +8215,27 @@ class PpkStudioWindow(QMainWindow):
         self.tbl_mb_stations.setMinimumHeight(185)
         il.addWidget(self.tbl_mb_stations)
 
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(10)
+        self.cmb_mb_preset = NoWheelComboBox()
+        self.cmb_mb_preset.addItems(self._PPK_PRESET_NAMES)
+        self.cmb_mb_preset.setToolTip(
+            "Valitsee suoraan testitulosten perusteella parhaat asetukset (Radat, Atmosfääri, Maski, VMF3, OTL)."
+        )
+        self.cmb_mb_preset.currentTextChanged.connect(lambda t: self._on_preset_selected(t))
+        self.lbl_mb_preset_hint = QLabel("")
+        self.lbl_mb_preset_hint.setObjectName("Muted")
+        self.lbl_mb_preset_hint.setWordWrap(True)
+        self.ed_mb_mask = QLineEdit("15")
+        self.ed_mb_mask.setFixedWidth(54)
+        self.ed_mb_mask.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ed_mb_mask.setToolTip("Korkeuskulmamaski (°). 10° on paras est-ztd:llä täyskalibroidussa 24 h ajossa; muuten 15°.")
+        self.ed_mb_mask.textEdited.connect(lambda t: self._sync_mask_from_mb(t))
+        preset_row.addLayout(self._field("Suositusprofiili (pikavalinta)", self.cmb_mb_preset))
+        preset_row.addLayout(self._field("Maski (°)", self.ed_mb_mask))
+        preset_row.addWidget(self.lbl_mb_preset_hint, 1)
+        il.addLayout(preset_row)
+
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
         self.cmb_mb_weight = NoWheelComboBox()
@@ -6959,6 +8253,7 @@ class PpkStudioWindow(QMainWindow):
                 "Auto-vertailu (valitse paras per asema)",
                 "Iono-free (dual-freq + saas)",
                 "Iono-free + ZTD (dual-freq + est-ztd)",
+                "Iono-free + ZTD + Grad (dual-freq + est-ztdgrad)",
                 "IONEX (ionex-tec + saas)",
                 "Lyhyt (brdc + saas)",
                 "Auto",
@@ -7042,20 +8337,53 @@ class PpkStudioWindow(QMainWindow):
         il.addLayout(mb_atx_row)
 
         mb_opt2_row = QHBoxLayout()
-        self.chk_mb_vmf3 = QCheckBox("Käytä VMF3/V3GR-säämallia (ECMWF + gradientit)")
+        self.chk_mb_vmf3 = QCheckBox("VMF3/V3GR-säämalli (ECMWF + gradientit)")
         self.chk_mb_vmf3.setToolTip(
-            "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (ZHD + ZWD + N/E-gradientit) kullekin tukiasemalle ja roverille. Asemat lasketaan rinnakkain yhtenä 24 h kaarena (1 ydin/asema)."
+            "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (ZHD + ZWD + N/E-gradientit). Pudottaa 200–1 000 km virheen ~3–5×."
         )
         self.chk_mb_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
         mb_opt2_row.addWidget(self.chk_mb_vmf3)
-        self.chk_mb_otl = QCheckBox("Käytä merivuorovesikorjausta (OTL / FES2014b)")
+        self.chk_mb_otl = QCheckBox("Merivuorovesi (OTL / FES2014b)")
         self.chk_mb_otl.setToolTip(
-            "Valinnainen: lataa EPNCB EPN_FES2014b.BLQ-kertoimet ja ottaa käyttöön solid+otl-vuorovesikorjauksen. Hyödyllinen rannikko- ja Pohjois-Suomen asemilla (esim. KILP, KEV2, TRO1). Euroopan ulkopuolella OTL=0."
+            "Lataa EPNCB EPN_FES2014b.BLQ-kertoimet (solid+otl). Tärkeä Atlantin/Jäämeren rannikolla (esim. LROC, CASC, KILP, TRO1). Kytkeytyy vain jos molemmat asemat ovat 500 km sisällä EPN-verkosta."
         )
         self.chk_mb_otl.toggled.connect(lambda c: self._on_toggle_otl(c))
         mb_opt2_row.addWidget(self.chk_mb_otl)
         mb_opt2_row.addStretch(1)
+        self.btn_mb_sci_toggle = QPushButton("▸ Tieteelliset lisäkorjaukset (< 1 mm)")
+        self.btn_mb_sci_toggle.setCheckable(True)
+        self.btn_mb_sci_toggle.setToolTip("Näytä/piilota harvoin tarvittavat < 1 mm korjaukset (pole tide, I2, phase windup).")
+        self.btn_mb_sci_toggle.toggled.connect(lambda c: self._on_toggle_sci_panel(c))
+        mb_opt2_row.addWidget(self.btn_mb_sci_toggle)
         il.addLayout(mb_opt2_row)
+
+        self.mb_sci_panel = QWidget()
+        mb_sci_lay = QHBoxLayout(self.mb_sci_panel)
+        mb_sci_lay.setContentsMargins(12, 2, 0, 2)
+        self.chk_mb_spole = QCheckBox("Napavuorovesi (pole tide / ERP)")
+        self.chk_mb_spole.setToolTip(
+            "Lataa automaattisesti IGS Rapid/Final ERP-tiedoston ja ottaa käyttöön pole tide (spole) -korjauksen (< 1 mm)."
+        )
+        self.chk_mb_spole.toggled.connect(lambda c: self._on_toggle_spole(c))
+        mb_sci_lay.addWidget(self.chk_mb_spole)
+        self.chk_mb_iono2 = QCheckBox("2. kertaluvun ionosfääri (I2)")
+        self.chk_mb_iono2.setToolTip(
+            "Esikorjaa RINEX 3.x -havainnot IGRF-14 + IONEX GIM -mallilla (1/f³-termi). Hyöty lähinnä kesällä/korkeassa TEC:ssä."
+        )
+        self.chk_mb_iono2.toggled.connect(lambda c: self._on_toggle_iono2(c))
+        mb_sci_lay.addWidget(self.chk_mb_iono2)
+        self.chk_mb_phw = QCheckBox("Phase windup (Wu 1993)")
+        self.chk_mb_phw.setToolTip(
+            "Esikorjaa RINEX 3.x -kantoaaltovaiheet (Wu et al. 1993). Voi laskea FIXiä hieman yksittäisillä asemilla."
+        )
+        self.chk_mb_phw.toggled.connect(lambda c: self._on_toggle_phw(c))
+        mb_sci_lay.addWidget(self.chk_mb_phw)
+        lbl_mb_sci_note = QLabel("Suomen talvessa vaikutus < 1 mm (pidä normaalisti pois päältä).")
+        lbl_mb_sci_note.setObjectName("Muted")
+        mb_sci_lay.addWidget(lbl_mb_sci_note)
+        mb_sci_lay.addStretch(1)
+        self.mb_sci_panel.setVisible(False)
+        il.addWidget(self.mb_sci_panel)
 
         mb_l1l2_row = QHBoxLayout()
         self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
@@ -7287,6 +8615,21 @@ class PpkStudioWindow(QMainWindow):
         # Card 3: Solver options & results
         card_res, rl = self._make_card("3. Asetukset & laskentatulos")
 
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(10)
+        self.cmb_preset = NoWheelComboBox()
+        self.cmb_preset.addItems(self._PPK_PRESET_NAMES)
+        self.cmb_preset.setToolTip(
+            "Valitsee suoraan testitulosten perusteella parhaat asetukset (Radat, Atmosfääri, Maski, VMF3, OTL)."
+        )
+        self.cmb_preset.currentTextChanged.connect(lambda t: self._on_preset_selected(t))
+        self.lbl_preset_hint = QLabel("")
+        self.lbl_preset_hint.setObjectName("Muted")
+        self.lbl_preset_hint.setWordWrap(True)
+        preset_row.addLayout(self._field("Suositusprofiili (pikavalinta)", self.cmb_preset))
+        preset_row.addWidget(self.lbl_preset_hint, 1)
+        rl.addLayout(preset_row)
+
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
         self.cmb_products = NoWheelComboBox()
@@ -7305,6 +8648,7 @@ class PpkStudioWindow(QMainWindow):
                 "Auto",
                 "Iono-free (dual-freq + saas)",
                 "Iono-free + ZTD (dual-freq + est-ztd)",
+                "Iono-free + ZTD + Grad (dual-freq + est-ztdgrad)",
                 "IONEX (ionex-tec + saas)",
                 "Lyhyt (brdc + saas)",
                 "Pitkä (est-stec + est-ztd)",
@@ -7318,6 +8662,7 @@ class PpkStudioWindow(QMainWindow):
         self.cmb_cores = NoWheelComboBox()
         self.cmb_cores.addItems(["Auto (moniydin)", "Moniydin", "1 ydin"])
         self.ed_mask = QLineEdit()
+        self.ed_mask.textEdited.connect(lambda t: self._sync_mask_from_single(t))
         self.ed_extra_dh = QLineEdit()
         self.ed_extra_dh.setPlaceholderText("0.000")
         self.chk_delta_h = QCheckBox("Lisää tukiaseman RINEX ANTENNA: DELTA H (SWEPOS / MML)")
@@ -7359,7 +8704,40 @@ class PpkStudioWindow(QMainWindow):
         self.chk_otl.toggled.connect(lambda c: self._on_toggle_otl(c))
         chk_row.addWidget(self.chk_otl)
         chk_row.addStretch(1)
+        self.btn_sci_toggle = QPushButton("▸ Tieteelliset lisäkorjaukset (< 1 mm)")
+        self.btn_sci_toggle.setCheckable(True)
+        self.btn_sci_toggle.setToolTip("Näytä/piilota harvoin tarvittavat < 1 mm korjaukset (pole tide, I2, phase windup).")
+        self.btn_sci_toggle.toggled.connect(lambda c: self._on_toggle_sci_panel(c))
+        chk_row.addWidget(self.btn_sci_toggle)
         rl.addLayout(chk_row)
+
+        self.sci_panel = QWidget()
+        sci_row = QHBoxLayout(self.sci_panel)
+        sci_row.setContentsMargins(12, 2, 0, 2)
+        self.chk_spole = QCheckBox("Napavuorovesi (pole tide / ERP)")
+        self.chk_spole.setToolTip(
+            "Lataa automaattisesti IGS Rapid/Final ERP-tiedoston ja ottaa käyttöön pole tide (spole) -korjauksen (< 1 mm)."
+        )
+        self.chk_spole.toggled.connect(lambda c: self._on_toggle_spole(c))
+        self.chk_iono2 = QCheckBox("2. kertaluvun ionosfääri (I2, IONEX + IGRF)")
+        self.chk_iono2.setToolTip(
+            "Esikorjaa RINEX 3.x -havainnot IGRF-14 + IONEX GIM -mallilla (1/f³-termi). Hyöty lähinnä kesällä/korkeassa TEC:ssä."
+        )
+        self.chk_iono2.toggled.connect(lambda c: self._on_toggle_iono2(c))
+        self.chk_phw = QCheckBox("Phase windup (Wu 1993)")
+        self.chk_phw.setToolTip(
+            "Esikorjaa RINEX 3.x -kantoaaltovaiheet (Wu et al. 1993). Voi laskea FIXiä hieman yksittäisillä asemilla."
+        )
+        self.chk_phw.toggled.connect(lambda c: self._on_toggle_phw(c))
+        sci_row.addWidget(self.chk_spole)
+        sci_row.addWidget(self.chk_iono2)
+        sci_row.addWidget(self.chk_phw)
+        lbl_sci_note = QLabel("Suomen talvessa vaikutus < 1 mm (pidä normaalisti pois päältä).")
+        lbl_sci_note.setObjectName("Muted")
+        sci_row.addWidget(lbl_sci_note)
+        sci_row.addStretch(1)
+        self.sci_panel.setVisible(False)
+        rl.addWidget(self.sci_panel)
 
         l1l2_row = QHBoxLayout()
         self.chk_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
@@ -7834,6 +9212,27 @@ class PpkStudioWindow(QMainWindow):
         self.tbl_mb_stations.setMinimumHeight(185)
         il.addWidget(self.tbl_mb_stations)
 
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(10)
+        self.cmb_mb_preset = NoWheelComboBox()
+        self.cmb_mb_preset.addItems(self._PPK_PRESET_NAMES)
+        self.cmb_mb_preset.setToolTip(
+            "Valitsee suoraan testitulosten perusteella parhaat asetukset (Radat, Atmosfääri, Maski, VMF3, OTL)."
+        )
+        self.cmb_mb_preset.currentTextChanged.connect(lambda t: self._on_preset_selected(t))
+        self.lbl_mb_preset_hint = QLabel("")
+        self.lbl_mb_preset_hint.setObjectName("Muted")
+        self.lbl_mb_preset_hint.setWordWrap(True)
+        self.ed_mb_mask = QLineEdit("15")
+        self.ed_mb_mask.setFixedWidth(54)
+        self.ed_mb_mask.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ed_mb_mask.setToolTip("Korkeuskulmamaski (°). 10° on paras est-ztd:llä täyskalibroidussa 24 h ajossa; muuten 15°.")
+        self.ed_mb_mask.textEdited.connect(lambda t: self._sync_mask_from_mb(t))
+        preset_row.addLayout(self._field("Suositusprofiili (pikavalinta)", self.cmb_mb_preset))
+        preset_row.addLayout(self._field("Maski (°)", self.ed_mb_mask))
+        preset_row.addWidget(self.lbl_mb_preset_hint, 1)
+        il.addLayout(preset_row)
+
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
         self.cmb_mb_weight = NoWheelComboBox()
@@ -7851,6 +9250,7 @@ class PpkStudioWindow(QMainWindow):
                 "Auto-vertailu (valitse paras per asema)",
                 "Iono-free (dual-freq + saas)",
                 "Iono-free + ZTD (dual-freq + est-ztd)",
+                "Iono-free + ZTD + Grad (dual-freq + est-ztdgrad)",
                 "IONEX (ionex-tec + saas)",
                 "Lyhyt (brdc + saas)",
                 "Auto",
@@ -7934,20 +9334,53 @@ class PpkStudioWindow(QMainWindow):
         il.addLayout(mb_atx_row)
 
         mb_opt2_row = QHBoxLayout()
-        self.chk_mb_vmf3 = QCheckBox("Käytä VMF3/V3GR-säämallia (ECMWF + gradientit)")
+        self.chk_mb_vmf3 = QCheckBox("VMF3/V3GR-säämalli (ECMWF + gradientit)")
         self.chk_mb_vmf3.setToolTip(
-            "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (ZHD + ZWD + N/E-gradientit) kullekin tukiasemalle ja roverille. Asemat lasketaan rinnakkain yhtenä 24 h kaarena (1 ydin/asema)."
+            "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (ZHD + ZWD + N/E-gradientit). Pudottaa 200–1 000 km virheen ~3–5×."
         )
         self.chk_mb_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
         mb_opt2_row.addWidget(self.chk_mb_vmf3)
-        self.chk_mb_otl = QCheckBox("Käytä merivuorovesikorjausta (OTL / FES2014b)")
+        self.chk_mb_otl = QCheckBox("Merivuorovesi (OTL / FES2014b)")
         self.chk_mb_otl.setToolTip(
-            "Valinnainen: lataa EPNCB EPN_FES2014b.BLQ-kertoimet ja ottaa käyttöön solid+otl-vuorovesikorjauksen. Hyödyllinen rannikko- ja Pohjois-Suomen asemilla (esim. KILP, KEV2, TRO1). Euroopan ulkopuolella OTL=0."
+            "Lataa EPNCB EPN_FES2014b.BLQ-kertoimet (solid+otl). Tärkeä Atlantin/Jäämeren rannikolla (esim. LROC, CASC, KILP, TRO1). Kytkeytyy vain jos molemmat asemat ovat 500 km sisällä EPN-verkosta."
         )
         self.chk_mb_otl.toggled.connect(lambda c: self._on_toggle_otl(c))
         mb_opt2_row.addWidget(self.chk_mb_otl)
         mb_opt2_row.addStretch(1)
+        self.btn_mb_sci_toggle = QPushButton("▸ Tieteelliset lisäkorjaukset (< 1 mm)")
+        self.btn_mb_sci_toggle.setCheckable(True)
+        self.btn_mb_sci_toggle.setToolTip("Näytä/piilota harvoin tarvittavat < 1 mm korjaukset (pole tide, I2, phase windup).")
+        self.btn_mb_sci_toggle.toggled.connect(lambda c: self._on_toggle_sci_panel(c))
+        mb_opt2_row.addWidget(self.btn_mb_sci_toggle)
         il.addLayout(mb_opt2_row)
+
+        self.mb_sci_panel = QWidget()
+        mb_sci_lay = QHBoxLayout(self.mb_sci_panel)
+        mb_sci_lay.setContentsMargins(12, 2, 0, 2)
+        self.chk_mb_spole = QCheckBox("Napavuorovesi (pole tide / ERP)")
+        self.chk_mb_spole.setToolTip(
+            "Lataa automaattisesti IGS Rapid/Final ERP-tiedoston ja ottaa käyttöön pole tide (spole) -korjauksen (< 1 mm)."
+        )
+        self.chk_mb_spole.toggled.connect(lambda c: self._on_toggle_spole(c))
+        mb_sci_lay.addWidget(self.chk_mb_spole)
+        self.chk_mb_iono2 = QCheckBox("2. kertaluvun ionosfääri (I2)")
+        self.chk_mb_iono2.setToolTip(
+            "Esikorjaa RINEX 3.x -havainnot IGRF-14 + IONEX GIM -mallilla (1/f³-termi). Hyöty lähinnä kesällä/korkeassa TEC:ssä."
+        )
+        self.chk_mb_iono2.toggled.connect(lambda c: self._on_toggle_iono2(c))
+        mb_sci_lay.addWidget(self.chk_mb_iono2)
+        self.chk_mb_phw = QCheckBox("Phase windup (Wu 1993)")
+        self.chk_mb_phw.setToolTip(
+            "Esikorjaa RINEX 3.x -kantoaaltovaiheet (Wu et al. 1993). Voi laskea FIXiä hieman yksittäisillä asemilla."
+        )
+        self.chk_mb_phw.toggled.connect(lambda c: self._on_toggle_phw(c))
+        mb_sci_lay.addWidget(self.chk_mb_phw)
+        lbl_mb_sci_note = QLabel("Suomen talvessa vaikutus < 1 mm (pidä normaalisti pois päältä).")
+        lbl_mb_sci_note.setObjectName("Muted")
+        mb_sci_lay.addWidget(lbl_mb_sci_note)
+        mb_sci_lay.addStretch(1)
+        self.mb_sci_panel.setVisible(False)
+        il.addWidget(self.mb_sci_panel)
 
         mb_l1l2_row = QHBoxLayout()
         self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
@@ -8105,12 +9538,17 @@ class PpkStudioWindow(QMainWindow):
         if idx_cyc >= 0:
             self.cmb_cycle_min.setCurrentIndex(idx_cyc)
         self.ed_mask.setText(str(c.get("ppk_mask", "15")))
+        if hasattr(self, "ed_mb_mask"):
+            self.ed_mb_mask.setText(self.ed_mask.text())
         self.ed_extra_dh.setText(str(c.get("ppk_extra_dh", "0.0")))
         self.ed_tr.setText(c.get("ppk_tr", ""))
         self.chk_delta_h.setChecked(bool(c.get("ppk_delta_h", True)))
         self.chk_auto_frame.setChecked(bool(c.get("ppk_auto_frame", True)))
         self._set_vmf3_state(bool(c.get("ppk_use_vmf3", True)))
         self._set_otl_state(bool(c.get("ppk_use_otl", False)))
+        self._set_spole_state(bool(c.get("ppk_use_spole", False)))
+        self._set_iono2_state(bool(c.get("ppk_use_iono2", False)))
+        self._set_phw_state(bool(c.get("ppk_use_phw", False)))
         self._set_l1l2_avg_state(bool(c.get("ppk_use_l1l2_avg", False)))
         self._set_atx_state(bool(c.get("ppk_use_atx", True)), c.get("ppk_atx_path", ""))
 
@@ -8159,7 +9597,117 @@ class PpkStudioWindow(QMainWindow):
                 self._update_base_summary()
         if c.get("rover_path") and pathlib.Path(c["rover_path"]).is_file():
             self._refresh_rover_header()
+        self._update_sci_toggle_labels()
         self._update_atmo_help_labels()
+
+    _PPK_PRESET_NAMES = [
+        "Mukautettu",
+        "Lyhyt (< 25 km, Broadcast)",
+        "Oma antenni / yleisasetus (25–4 600 km)",
+        "Täyskalibroitu 24 h (50–1 700 km)",
+        "Mantereiden välinen (> 4 600 km)",
+    ]
+
+    _PPK_PRESETS = {
+        "Lyhyt (< 25 km, Broadcast)": {
+            "products": "Broadcast (vakio)",
+            "atmo": "Lyhyt (brdc + saas)",
+            "mask": "15",
+            "vmf3": False,
+            "otl": False,
+            "hint": "Paras < 10–25 km väleille (esim. 0LUL 2.6 km = 1.8 mm). Toimii myös ilman custom .atx -kalibrointia.",
+        },
+        "Oma antenni / yleisasetus (25–4 600 km)": {
+            "products": "Rapid (.sp3 + IONEX, auto)",
+            "atmo": "Iono-free (dual-freq + saas)",
+            "mask": "15",
+            "vmf3": True,
+            "otl": True,
+            "hint": "Suositus omalle antennille (ilman NOAZI PCV:tä), lyhyille (< 6 h) ajoille ja > 2 000 km väleille (LULEA 22 asemaa: 12.8 mm RMS 3D, LROC 2 400–2 850 km: 6.0 mm).",
+        },
+        "Täyskalibroitu 24 h (50–1 700 km)": {
+            "products": "Rapid (.sp3 + IONEX, auto)",
+            "atmo": "Iono-free + ZTD (dual-freq + est-ztd)",
+            "mask": "10",
+            "vmf3": True,
+            "otl": True,
+            "hint": "Paras kun MOLEMMILLA päillä on igs20.atx PCV + 24 h dataa (LROC 320–1 700 km: 2.6–6.2 mm, 0BEN 6–1 000 km: 9.0 mm RMS 3D).",
+        },
+        "Mantereiden välinen (> 4 600 km)": {
+            "products": "Rapid (.sp3 + IONEX, auto)",
+            "atmo": "Iono-free (dual-freq + saas)",
+            "mask": "15",
+            "vmf3": True,
+            "otl": False,
+            "hint": "OTL pois päältä, ettei toispuoleinen EPN-vuorovesi vääristä Euroopan ulkopuolisia tukiasemia (4 800–6 000 km: 22.4 mm vs 33.6 mm).",
+        },
+    }
+
+    def _sync_mask_from_single(self, text: str) -> None:
+        if hasattr(self, "ed_mb_mask") and self.ed_mb_mask.text() != text:
+            self.ed_mb_mask.setText(text)
+
+    def _sync_mask_from_mb(self, text: str) -> None:
+        if hasattr(self, "ed_mask") and self.ed_mask.text() != text:
+            self.ed_mask.setText(text)
+
+    def _on_preset_selected(self, name: str) -> None:
+        for cmb in (getattr(self, "cmb_preset", None), getattr(self, "cmb_mb_preset", None)):
+            if cmb is not None and cmb.currentText() != name:
+                cmb.blockSignals(True)
+                idx = cmb.findText(name)
+                if idx >= 0:
+                    cmb.setCurrentIndex(idx)
+                cmb.blockSignals(False)
+        spec = self._PPK_PRESETS.get(name)
+        hint_txt = spec["hint"] if spec else "Valitse profiili yltä asettaaksesi testatut oletukset yhdellä klikkauksella."
+        for lbl in (getattr(self, "lbl_preset_hint", None), getattr(self, "lbl_mb_preset_hint", None)):
+            if lbl is not None:
+                lbl.setText(hint_txt)
+        if not spec:
+            return
+        for cmb, val in (
+            (self.cmb_products, spec["products"]),
+            (self.cmb_mb_products, spec["products"]),
+            (self.cmb_atmo, spec["atmo"]),
+            (self.cmb_mb_atmo, spec["atmo"]),
+        ):
+            idx = cmb.findText(val)
+            if idx >= 0:
+                cmb.blockSignals(True)
+                cmb.setCurrentIndex(idx)
+                cmb.blockSignals(False)
+        self.ed_mask.setText(spec["mask"])
+        if hasattr(self, "ed_mb_mask"):
+            self.ed_mb_mask.setText(spec["mask"])
+        self._set_vmf3_state(bool(spec["vmf3"]))
+        self._set_otl_state(bool(spec["otl"]))
+        self._set_spole_state(False)
+        self._set_iono2_state(False)
+        self._set_phw_state(False)
+        self._update_atmo_help_labels()
+        self._save_ui_to_config()
+
+    def _on_toggle_sci_panel(self, expanded: bool) -> None:
+        for btn in (getattr(self, "btn_sci_toggle", None), getattr(self, "btn_mb_sci_toggle", None)):
+            if btn is not None and btn.isChecked() != expanded:
+                btn.blockSignals(True)
+                btn.setChecked(expanded)
+                btn.blockSignals(False)
+        for pnl in (getattr(self, "sci_panel", None), getattr(self, "mb_sci_panel", None)):
+            if pnl is not None:
+                pnl.setVisible(expanded)
+        self._update_sci_toggle_labels()
+
+    def _update_sci_toggle_labels(self) -> None:
+        if not hasattr(self, "chk_spole"):
+            return
+        n_on = sum(int(c.isChecked()) for c in (self.chk_spole, self.chk_iono2, self.chk_phw))
+        suffix = f" ({n_on} päällä)" if n_on else ""
+        for btn in (getattr(self, "btn_sci_toggle", None), getattr(self, "btn_mb_sci_toggle", None)):
+            if btn is not None:
+                arrow = "▾" if btn.isChecked() else "▸"
+                btn.setText(f"{arrow} Tieteelliset lisäkorjaukset (< 1 mm){suffix}")
 
     @staticmethod
     def _atmo_short_help(choice: str) -> str:
@@ -8171,6 +9719,8 @@ class PpkStudioWindow(QMainWindow):
             return "ℹ️ Lyhyt (brdc + saas): navigaatiosanomien Klobuchar-malli + Saastamoinen. Paras < 15 km matkoilla."
         if choice.startswith("Pitkä"):
             return "ℹ️ Pitkä (est-stec + est-ztd): estimoi ionosfäärin ja troposfäärin suoraan datasta (usein 0 % FIX vakiossa RTKLIB:ssä)."
+        if choice.startswith("Iono-free + ZTD + Grad"):
+            return "ℹ️ Iono-free + ZTD + Grad (MW L5+L3 + est-ztdgrad): estimoi sekä ZTD:n että N/E-gradientit. Vain pitkille (>12–24 h, >100 km) ja kalibroiduille ajoille."
         if choice.startswith("Iono-free + ZTD"):
             return "ℹ️ Iono-free + ZTD (MW L5+L3 + est-ztd): poistaa ionosfäärin ja estimoi troposfäärin ZTD:n. Käytä vain pitkissä (>6–24h) ja kalibroiduissa ajoissa."
         if choice.startswith("Iono-free"):
@@ -8203,6 +9753,9 @@ class PpkStudioWindow(QMainWindow):
             "5. Iono-free + ZTD (MW L5+L3 + est-ztd):\n"
             "   Sama kuin yllä, mutta estimoi lisäksi troposfäärin ZTD:n datasta (vain pitkät >6–24h ajot\n"
             "   kalibroidulla antennilla; lyhyillä tai kalibroimattomalla voi siirtää korkeutta ~5–15 cm).\n\n"
+            "6. Iono-free + ZTD + Grad (MW L5+L3 + est-ztdgrad):\n"
+            "   Estimoi ZTD:n lisäksi N/E-suuntaiset troposfäärigradientit (Bernese/GAMIT-tyyliin).\n"
+            "   Käytä vain pitkillä >12–24h ja >100 km kalibroiduilla ajoilla.\n\n"
             "Muut RTKLIB:n raakavalinnat (harvemmin tarpeen PPK:ssa):\n"
             "• iono=off (ei ionosfäärikorjausta, vain < 2–5 km ultralyhyille väleille)\n"
             "• iono=sbas (EGNOS/WAAS-kartta, lähinnä yksitaajuusvastaanottimille)\n"
@@ -8249,6 +9802,9 @@ class PpkStudioWindow(QMainWindow):
                 "ppk_auto_frame": self.chk_auto_frame.isChecked(),
                 "ppk_use_vmf3": self.chk_vmf3.isChecked(),
                 "ppk_use_otl": self.chk_otl.isChecked(),
+                "ppk_use_spole": self.chk_spole.isChecked(),
+                "ppk_use_iono2": self.chk_iono2.isChecked(),
+                "ppk_use_phw": self.chk_phw.isChecked(),
                 "ppk_use_l1l2_avg": self.chk_l1l2_avg.isChecked(),
                 "ppk_use_atx": self.chk_use_atx.isChecked(),
                 "ppk_atx_path": self.ed_atx_path.text().strip(),
@@ -8272,14 +9828,35 @@ class PpkStudioWindow(QMainWindow):
         save_config(self.cfg)
 
     # ---------------- Background Thread Runner ----------------
+    def _on_confirm_requested(self, title: str, msg: str, box: object) -> None:
+        """Display a modal yes/cancel confirmation dialog on the main GUI thread."""
+        res_box: List[Any] = box  # type: ignore[assignment]
+        try:
+            mb = QMessageBox(self)
+            mb.setIcon(QMessageBox.Icon.Warning)
+            mb.setWindowTitle(title)
+            mb.setText(msg)
+            btn_yes = mb.addButton("Jatka", QMessageBox.ButtonRole.AcceptRole)
+            btn_cancel = mb.addButton("Peruuta", QMessageBox.ButtonRole.RejectRole)
+            mb.setDefaultButton(btn_cancel)
+            mb.setEscapeButton(btn_cancel)
+            mb.exec()
+            res_box[0] = (mb.clickedButton() is btn_yes)
+        except Exception:
+            res_box[0] = False
+        finally:
+            res_box[1].set()
+
     def _run_bg(
         self,
         fn: Callable[..., Any],
         on_ok: Callable[[Any], None],
         on_err: Callable[[str], None],
         on_log: Optional[Callable[[str], None]] = None,
+        on_cancel: Optional[Callable[[str], None]] = None,
+        pass_confirm: bool = False,
     ) -> None:
-        thread = _FnThread(fn, pass_log=on_log is not None)
+        thread = _FnThread(fn, pass_log=on_log is not None, pass_confirm=pass_confirm)
 
         def cleanup() -> None:
             if thread in self._threads:
@@ -8288,7 +9865,12 @@ class PpkStudioWindow(QMainWindow):
 
         if on_log is not None:
             thread.logged.connect(on_log)
+        if pass_confirm:
+            thread.confirm_requested.connect(self._on_confirm_requested, Qt.ConnectionType.QueuedConnection)
         thread.succeeded.connect(lambda res: (cleanup(), on_ok(res)))
+        thread.cancelled.connect(
+            lambda msg: (cleanup(), on_cancel(msg) if on_cancel is not None else on_err(msg))
+        )
         thread.failed.connect(lambda err: (cleanup(), on_err(err)))
         self._threads.append(thread)
         thread.start()
@@ -8817,6 +10399,9 @@ class PpkStudioWindow(QMainWindow):
             "auto_frame": self.chk_auto_frame.isChecked(),
             "use_vmf3": self.chk_vmf3.isChecked(),
             "use_otl": self.chk_otl.isChecked(),
+            "use_spole": self.chk_spole.isChecked(),
+            "use_iono2": self.chk_iono2.isChecked(),
+            "use_phw": self.chk_phw.isChecked(),
             "use_l1l2_avg": self.chk_l1l2_avg.isChecked(),
             "use_atx": self.chk_use_atx.isChecked(),
             "atx_path": self.ed_atx_path.text().strip() if self.chk_use_atx.isChecked() else "",
@@ -8839,6 +10424,9 @@ class PpkStudioWindow(QMainWindow):
             p.get("auto_frame", True),
             p.get("use_vmf3", True),
             p.get("use_otl", False),
+            p.get("use_spole", False),
+            p.get("use_iono2", False),
+            p.get("use_phw", False),
             p.get("use_l1l2_avg", False),
             p.get("use_atx", True),
             p["atx_path"],
@@ -8862,6 +10450,39 @@ class PpkStudioWindow(QMainWindow):
 
     def _on_toggle_otl(self, checked: bool) -> None:
         self._set_otl_state(checked)
+        self._save_ui_to_config()
+
+    def _set_spole_state(self, enabled: bool) -> None:
+        for chk in (self.chk_spole, self.chk_mb_spole):
+            chk.blockSignals(True)
+            chk.setChecked(enabled)
+            chk.blockSignals(False)
+        self._update_sci_toggle_labels()
+
+    def _on_toggle_spole(self, checked: bool) -> None:
+        self._set_spole_state(checked)
+        self._save_ui_to_config()
+
+    def _set_iono2_state(self, enabled: bool) -> None:
+        for chk in (self.chk_iono2, self.chk_mb_iono2):
+            chk.blockSignals(True)
+            chk.setChecked(enabled)
+            chk.blockSignals(False)
+        self._update_sci_toggle_labels()
+
+    def _on_toggle_iono2(self, checked: bool) -> None:
+        self._set_iono2_state(checked)
+        self._save_ui_to_config()
+
+    def _set_phw_state(self, enabled: bool) -> None:
+        for chk in (self.chk_phw, self.chk_mb_phw):
+            chk.blockSignals(True)
+            chk.setChecked(enabled)
+            chk.blockSignals(False)
+        self._update_sci_toggle_labels()
+
+    def _on_toggle_phw(self, checked: bool) -> None:
+        self._set_phw_state(checked)
         self._save_ui_to_config()
 
     def _set_l1l2_avg_state(self, enabled: bool) -> None:
@@ -9124,12 +10745,18 @@ class PpkStudioWindow(QMainWindow):
             qual = res.get("quality", {})
             sp = qual.get("max_spread_mm", {})
             atx_name = pathlib.Path(res["atx_used"]).name if res.get("atx_used") else "ei käytössä"
+            tides_lbl = "+".join(
+                ["solid"]
+                + (["otl"] if res.get("otl_used") else [])
+                + (["spole"] if res.get("spole_used") else [])
+            )
+            ho_lbl = (" + I2" if res.get("iono2_used") else "") + (" + PHW" if res.get("phw_used") else "")
             lines = [
                 f"GPS Dec (Lat, Lon, H): {s['lat']:.9f}, {s['lon']:.9f}, {s['height']:.4f} m",
                 f"GPS DDM (Deg Min)    : {ddm_str}",
                 f"GPS DMS (Deg Min Sec): {dms_str}",
                 f"ECEF XYZ             : {s['x']:.4f}, {s['y']:.4f}, {s['z']:.4f} m",
-                f"Suorituskyky / Malli : {res.get('workers_used', 1)} ydintä · {res.get('elapsed_s', 0.0)} s · {res.get('baseline_km', 0.0)} km · {res.get('ionoopt')} + {res.get('tropopt')} · solid tide · ATX: {atx_name}",
+                f"Suorituskyky / Malli : {res.get('workers_used', 1)} ydintä · {res.get('elapsed_s', 0.0)} s · {res.get('baseline_km', 0.0)} km · {res.get('ionoopt')} + {res.get('tropopt')} · {tides_lbl}{ho_lbl} · ATX: {atx_name}",
                 f"Tukiasema ARP        : {res['ref_xyz_used']} (DELTA H + lisä = {res.get('total_dh_m', 0.0)} m)",
                 f"Laaturaportti        : Q1(FIX)={q_map.get(1,0)}, Q2(Float)={q_map.get(2,0)}, Q5(Single)={q_map.get(5,0)} | Min/Ka ratio={qual.get('min_ratio')}/{qual.get('mean_ratio')} | Max heilahdus E/N/U={sp.get('e_mm',0)}/{sp.get('n_mm',0)}/{sp.get('u_mm',0)} mm",
             ]
@@ -9160,7 +10787,19 @@ class PpkStudioWindow(QMainWindow):
             _append_log(f"\nVIRHE:\n{msg}")
             QMessageBox.warning(self, APP_TITLE, msg)
 
-        self._run_bg(lambda log_fn: run_ppk_job(params, log_cb=log_fn), ok, err, on_log=on_log)
+        def cancel(msg: str) -> None:
+            self.btn_solve.setEnabled(True)
+            self.pbar.setVisible(False)
+            _append_log(f"\n{msg}")
+
+        self._run_bg(
+            lambda log_fn, gate: run_ppk_job(dict(params, _confirm_gate=gate), log_cb=log_fn),
+            ok,
+            err,
+            on_log=on_log,
+            on_cancel=cancel,
+            pass_confirm=True,
+        )
 
     def _refresh_cycle_summary_info(self) -> None:
         rp = self.ed_rover_path.text().strip()
@@ -9267,11 +10906,18 @@ class PpkStudioWindow(QMainWindow):
             self.lbl_cycle_log.setText(f"VIRHE: {msg.splitlines()[0]}")
             QMessageBox.warning(self, APP_TITLE, msg)
 
+        def cancel(msg: str) -> None:
+            self.btn_run_cycles.setEnabled(True)
+            self.pbar_cycles.setVisible(False)
+            self.lbl_cycle_log.setText(msg)
+
         self._run_bg(
-            lambda log_fn: run_cycle_analysis(params, log_cb=log_fn),
+            lambda log_fn, gate: run_cycle_analysis(dict(params, _confirm_gate=gate), log_cb=log_fn),
             ok,
             err,
             on_log=self.lbl_cycle_log.setText,
+            on_cancel=cancel,
+            pass_confirm=True,
         )
 
     def _set_iono_pixmap(self, lbl_img: QLabel, lbl_note: QLabel, raw_bytes: Optional[bytes], note: str) -> None:
@@ -9434,11 +11080,18 @@ class PpkStudioWindow(QMainWindow):
             self.lbl_sel_result.setText(f"VIRHE: {msg.splitlines()[0]}")
             QMessageBox.warning(self, APP_TITLE, msg)
 
+        def cancel(msg: str) -> None:
+            self.btn_solve_selected.setEnabled(True)
+            self.pbar_cycles.setVisible(False)
+            self.lbl_sel_result.setText(msg)
+
         self._run_bg(
-            lambda log_fn: solve_selected_spans(params, spans, log_cb=log_fn),
+            lambda log_fn, gate: solve_selected_spans(dict(params, _confirm_gate=gate), spans, log_cb=log_fn),
             ok,
             err,
             on_log=self.lbl_cycle_log.setText,
+            on_cancel=cancel,
+            pass_confirm=True,
         )
 
     def _on_export_cycles_csv(self) -> None:
@@ -9911,6 +11564,7 @@ class PpkStudioWindow(QMainWindow):
                 "Auto-vertailu (valitse paras per asema)",
                 "Iono-free (dual-freq + saas)",
                 "Iono-free + ZTD (dual-freq + est-ztd)",
+                "Iono-free + ZTD + Grad (dual-freq + est-ztdgrad)",
                 "IONEX (ionex-tec + saas)",
                 "Lyhyt (brdc + saas)",
                 "Auto",
@@ -10088,6 +11742,9 @@ class PpkStudioWindow(QMainWindow):
             "output_frame": self.cmb_mb_out_frame.currentText(),
             "use_vmf3": self.chk_mb_vmf3.isChecked(),
             "use_otl": self.chk_mb_otl.isChecked(),
+            "use_spole": self.chk_mb_spole.isChecked(),
+            "use_iono2": self.chk_mb_iono2.isChecked(),
+            "use_phw": self.chk_mb_phw.isChecked(),
             "use_l1l2_avg": self.chk_mb_l1l2_avg.isChecked(),
             "use_atx": self.chk_mb_use_atx.isChecked(),
             "atx_path": self.ed_mb_atx_path.text().strip() if self.chk_mb_use_atx.isChecked() else "",
@@ -10152,7 +11809,19 @@ class PpkStudioWindow(QMainWindow):
             self.mb_pbar.setVisible(False)
             QMessageBox.critical(self, APP_TITLE, f"Verkkopainotus epäonnistui:\n{msg}")
 
-        self._run_bg(lambda emit=None: run_multibase_network_job(params, emit), ok, err, on_log=on_log)
+        def cancel(msg: str) -> None:
+            self.btn_mb_solve.setEnabled(True)
+            self.mb_pbar.setVisible(False)
+            on_log(f"\n{msg}")
+
+        self._run_bg(
+            lambda emit, gate: run_multibase_network_job(dict(params, _confirm_gate=gate), emit),
+            ok,
+            err,
+            on_log=on_log,
+            on_cancel=cancel,
+            pass_confirm=True,
+        )
 
     def _open_folder(self, target: str) -> None:
         pathlib.Path(target).mkdir(parents=True, exist_ok=True)

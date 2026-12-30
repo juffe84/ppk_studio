@@ -1,0 +1,173 @@
+diff --git a/src/ppp.c b/src/ppp.c
+index c0b03ee..0ded7e9 100644
+--- a/src/ppp.c
++++ b/src/ppp.c
+@@ -1001,7 +1001,7 @@ static int ppp_res(int post, const obsd_t *obs, int n, const double *rs,
+         }
+         /* satellite and receiver antenna model */
+         if (opt->posopt[0]) satantpcv(rs+i*6,rr,nav->pcvs+sat-1,dants);
+-        antmodel(opt->pcvr,opt->antdel[0],azel+i*2,opt->posopt[1],dantr);
++        antmodel_sys(opt->pcvr,opt->antdel[0],azel+i*2,opt->posopt[1],sys,dantr);
+ 
+         /* phase windup model */
+         if (!model_phw(rtk->sol.time,sat,nav->pcvs[sat-1].type,
+diff --git a/src/rtkcmn.c b/src/rtkcmn.c
+index 7d84d42..bd9b1fc 100644
+--- a/src/rtkcmn.c
++++ b/src/rtkcmn.c
+@@ -2541,7 +2541,7 @@ static int readantex(const char *file, pcvs_t *pcvs)
+     static const pcv_t pcv0={0};
+     pcv_t pcv;
+     double neu[3];
+-    int i,f,freq=0,state=0,freqs[]={1,2,5,0};
++    int i,f,freq=0,is_gal=0,state=0,freqs[]={1,2,5,0};
+     char buff[256];
+ 
+     trace(3,"readantex: file=%s\n",file);
+@@ -2556,6 +2556,8 @@ static int readantex(const char *file, pcvs_t *pcvs)
+ 
+         if (strstr(buff+60,"START OF ANTENNA")) {
+             pcv=pcv0;
++            freq=0;
++            is_gal=0;
+             state=1;
+         }
+         if (strstr(buff+60,"END OF ANTENNA")) {
+@@ -2578,27 +2580,51 @@ static int readantex(const char *file, pcvs_t *pcvs)
+             if (!str2time(buff,0,43,&pcv.te)) continue;
+         }
+         else if (strstr(buff+60,"START OF FREQUENCY")) {
+-            if (!pcv.sat&&buff[3]!='G') continue; /* only read rec ant for GPS */
++            freq=0;
++            is_gal=0;
++            if (!pcv.sat) {
++                if (buff[3]=='G') is_gal=0;
++                else if (buff[3]=='E') is_gal=1;
++                else continue; /* only read rec ant for GPS and Galileo */
++            }
+             if (sscanf(buff+4,"%d",&f)<1) continue;
+             for (i=0;freqs[i];i++) if (freqs[i]==f) break;
+             if (freqs[i]) freq=i+1;
+-            /* for Galileo E5b: save to E2, not E7  */
+-            if (satsys(pcv.sat,NULL)==SYS_GAL&&f==7) freq=2;
++            /* for Galileo E5b: save to E2 (slot 1), not E7 */
++            if ((is_gal||satsys(pcv.sat,NULL)==SYS_GAL)&&f==7) freq=2;
++            /* for Galileo E6: save to slot 3 when NFREQ>=4 */
++            if (is_gal&&f==6&&NFREQ>=4) freq=4;
+         }
+         else if (strstr(buff+60,"END OF FREQUENCY")) {
+             freq=0;
++            is_gal=0;
+         }
+         else if (strstr(buff+60,"NORTH / EAST / UP")) {
+             if (freq<1||NFREQ<freq) continue;
+             if (decodef(buff,3,neu)<3) continue;
+-            pcv.off[freq-1][0]=neu[pcv.sat?0:1]; /* x or e */
+-            pcv.off[freq-1][1]=neu[pcv.sat?1:0]; /* y or n */
+-            pcv.off[freq-1][2]=neu[2];           /* z or u */
++            if (is_gal) {
++                pcv.off_gal[freq-1][0]=neu[1]; /* e */
++                pcv.off_gal[freq-1][1]=neu[0]; /* n */
++                pcv.off_gal[freq-1][2]=neu[2]; /* u */
++                pcv.has_gal[freq-1]|=1;
++            }
++            else {
++                pcv.off[freq-1][0]=neu[pcv.sat?0:1]; /* x or e */
++                pcv.off[freq-1][1]=neu[pcv.sat?1:0]; /* y or n */
++                pcv.off[freq-1][2]=neu[2];           /* z or u */
++            }
+         }
+         else if (strstr(buff,"NOAZI")) {
+             if (freq<1||NFREQ<freq) continue;
+-            if ((i=decodef(buff+8,19,pcv.var[freq-1]))<=0) continue;
+-            for (;i<19;i++) pcv.var[freq-1][i]=pcv.var[freq-1][i-1];
++            if (is_gal) {
++                if ((i=decodef(buff+8,19,pcv.var_gal[freq-1]))<=0) continue;
++                for (;i<19;i++) pcv.var_gal[freq-1][i]=pcv.var_gal[freq-1][i-1];
++                pcv.has_gal[freq-1]|=2;
++            }
++            else {
++                if ((i=decodef(buff+8,19,pcv.var[freq-1]))<=0) continue;
++                for (;i<19;i++) pcv.var[freq-1][i]=pcv.var[freq-1][i-1];
++            }
+         }
+     }
+     fclose(fp);
+@@ -3929,24 +3955,32 @@ static double interpvar(double ang, const double *var)
+ * return : none
+ * notes  : current version does not support azimuth dependent terms
+ *-----------------------------------------------------------------------------*/
+-extern void antmodel(const pcv_t *pcv, const double *del, const double *azel,
+-                     int opt, double *dant)
++extern void antmodel_sys(const pcv_t *pcv, const double *del, const double *azel,
++                         int opt, int sys, double *dant)
+ {
+     double e[3],off[3],cosel=cos(azel[1]);
+-    int i,j;
++    int i,j,use_gal=(sys==SYS_GAL);
+ 
+-    trace(4,"antmodel: azel=%6.1f %4.1f opt=%d\n",azel[0]*R2D,azel[1]*R2D,opt);
++    trace(4,"antmodel_sys: sys=%d azel=%6.1f %4.1f opt=%d\n",
++          sys,azel[0]*R2D,azel[1]*R2D,opt);
+ 
+     e[0]=sin(azel[0])*cosel;
+     e[1]=cos(azel[0])*cosel;
+     e[2]=sin(azel[1]);
+ 
+     for (i=0;i<NFREQ;i++) {
+-        for (j=0;j<3;j++) off[j]=pcv->off[i][j]+del[j];
++        const double *off_i=(use_gal&&(pcv->has_gal[i]&1))?pcv->off_gal[i]:pcv->off[i];
++        const double *var_i=(use_gal&&(pcv->has_gal[i]&2))?pcv->var_gal[i]:pcv->var[i];
++        for (j=0;j<3;j++) off[j]=off_i[j]+del[j];
+ 
+-        dant[i]=-dot3(off,e)+(opt?interpvar(90.0-azel[1]*R2D,pcv->var[i]):0.0);
++        dant[i]=-dot3(off,e)+(opt?interpvar(90.0-azel[1]*R2D,var_i):0.0);
+     }
+-    trace(4,"antmodel: dant=%6.3f %6.3f\n",dant[0],dant[1]);
++    trace(4,"antmodel_sys: dant=%6.3f %6.3f\n",dant[0],dant[1]);
++}
++extern void antmodel(const pcv_t *pcv, const double *del, const double *azel,
++                     int opt, double *dant)
++{
++    antmodel_sys(pcv,del,azel,opt,0,dant);
+ }
+ /* satellite antenna model ------------------------------------------------------
+ * compute satellite antenna phase center parameters
+diff --git a/src/rtklib.h b/src/rtklib.h
+index b5b580c..8fb358e 100644
+--- a/src/rtklib.h
++++ b/src/rtklib.h
+@@ -632,6 +632,9 @@ typedef struct {        /* antenna parameter type */
+     double off[NFREQ][ 3]; /* phase center offset e/n/u or x/y/z (m) */
+     double var[NFREQ][19]; /* phase center variation (m) */
+                         /* el=90,85,...,0 or nadir=0,1,2,3,... (deg) */
++    double off_gal[NFREQ][ 3]; /* Galileo receiver PCO e/n/u (m) */
++    double var_gal[NFREQ][19]; /* Galileo receiver PCV (m) */
++    uint8_t has_gal[NFREQ];    /* bit0: off_gal valid, bit1: var_gal valid */
+ } pcv_t;
+ 
+ typedef struct {        /* antenna parameters type */
+@@ -1612,6 +1615,8 @@ EXPORT pcv_t *searchpcv(int sat, const char *type, gtime_t time,
+                         const pcvs_t *pcvs);
+ EXPORT void antmodel(const pcv_t *pcv, const double *del, const double *azel,
+                      int opt, double *dant);
++EXPORT void antmodel_sys(const pcv_t *pcv, const double *del, const double *azel,
++                         int opt, int sys, double *dant);
+ EXPORT void antmodel_s(const pcv_t *pcv, double nadir, double *dant);
+ EXPORT void free_pcvs(pcvs_t *pcvs);
+ 
+diff --git a/src/rtkpos.c b/src/rtkpos.c
+index 5ff16f2..2e29f85 100644
+--- a/src/rtkpos.c
++++ b/src/rtkpos.c
+@@ -1294,8 +1294,8 @@ static int zdres(int base, const obsd_t *obs, int n, const double *rs,
+         }
+ 
+         /* calc receiver antenna phase center correction */
+-        antmodel(opt->pcvr+base,opt->antdel[base],azel+i*2,opt->posopt[1],
+-                 dant);
++        antmodel_sys(opt->pcvr+base,opt->antdel[base],azel+i*2,opt->posopt[1],
++                     satsys(obs[i].sat,NULL),dant);
+ 
+         /* calc undifferenced phase/code residual for satellite */
+         trace(4,"sat=%d r=%.6f c*dts=%.6f zhd=%.6f map=%.6f\n",obs[i].sat,r,CLIGHT*dts[i*2],zhd,mapfh);
