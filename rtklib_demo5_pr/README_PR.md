@@ -1,13 +1,15 @@
 # RTKLIB `demo5` Upstream Patch Package
 
-This directory contains clean, verified `git diff` patches generated against `rtklibexplorer/RTKLIB` (`main` / `demo5`, base commit `c89aadd8`), adding three modular capabilities for long-baseline and multi-GNSS PPK processing:
+This directory contains clean, verified `git diff` patches generated against `rtklibexplorer/RTKLIB` (`main` / `demo5`, base commit `c89aadd8`), adding five modular capabilities for long-baseline and multi-GNSS PPK processing:
 
 1. **`01_mw_iflc_ar.patch`** — Melbourne–Wübbena Wide-Lane (`L5`) + Narrow-Lane (`L3`) Integer Ambiguity Resolution for `IONOOPT_IFLC` (`pos1-ionoopt=dual-freq`).
 2. **`02_vmf3_v3gr_tropo.patch`** — External station-specific TU Wien `VMF3 / V3GR` Numerical Weather Model troposphere table support (`file-vmffile`), including true degree/order-12 `VMF3` spherical-harmonic mapping (`src/vmf3_coeffs.h`), dynamic table storage/validation, and Chen & Herring (1997) N/E gradients.
 3. **`03_galileo_rec_antex.patch`** — Galileo receiver ANTEX PCO/PCV support (`E01`, `E07`→E5b slot 1, `E05`, `E06`→slot 3 when `NFREQ >= 4`) via `antmodel_sys()` with clean fallback to GPS `G01/G02/G05`.
-4. **`all_rtklib_changes.patch`** — Combined diff of all three features across `src/`.
+4. **`04_azel_per_rcv.patch`** — Separate rover and base elevation handling inside `src/rtkpos.c` (`varerr()`, `udion()`, MW `udbias()` gate/SNR/`codevar`, `ar_sat_ok()`, `holdamb()`, `manage_amb_LAMBDA()`) without altering `ssat_t` ABI (inspired by `ourairquality/RTKLIB` commit `195e5527`).
+5. **`05_orbex_attitude.patch`** — ORBEX (`%=ORBEX`, `.obx`/`.OBX`) precise satellite attitude quaternion reader, bug-free epoch merger, SLERP interpolator, and integration directly into `satantoff()` with nominal yaw-steering fallback (inspired by `ourairquality/RTKLIB` commit `bbfeab47`, fixing its `combpatt()` out-of-bounds index bug and wiring `pephatt()` into `satantoff()`).
+6. **`all_rtklib_changes.patch`** — Combined diff of all five features across `src/`.
 
-All patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02` → `03`) via `git apply --check`.
+All patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02` → `03` → `04` → `05`) via `git apply --check`.
 
 ---
 
@@ -97,6 +99,57 @@ In standard `demo5`, `readantex()` skips non-GPS receiver frequency blocks (`if 
 
 ---
 
+## Patch 4: Per-Receiver Elevation Handling in `rtkpos.c` (`04_azel_per_rcv.patch`)
+
+**Modified file:** `src/rtkpos.c` *(inspired by `ourairquality/RTKLIB` commit `195e5527`, implemented minimally without changing `ssat_t` ABI or GUI apps)*
+
+### Problem Addressed
+On long baselines (500–5,000+ km), Earth curvature changes a satellite's elevation significantly between rover and base (~9° per 1,000 km). Previously, `src/rtkpos.c` used only the rover's elevation in `varerr()` (doubling `1/sin²(el_u)`), `udion()`, the `IONOOPT_IFLC` Melbourne–Wübbena `udbias()` elevation gate / base SNR test / code variance, `ar_sat_ok()`, `holdamb()`, and `manage_amb_LAMBDA()`.
+
+### Implementation Summary
+- **`relpos()`**: Tracks base-station elevations in a local thread-safe `double el_base[MAXSAT]` array (initialized to sentinel `-99.0`, populated from `zdres(1, ...)` using `azel[1+(nu+i)*2]` so even negative elevations are distinguished from unset slots).
+- **`varerr()` / `ddres()`**: Accepts `el_u` and `el_r` separately and computes `b² * (1/sin²(el_u) + 1/sin²(el_r))` (clamping `sin(el) >= 0.05`; algebraically identical to `2*b²/sin²(el)` when `el_u == el_r`).
+- **`udion()`**: Uses `min(el_u, el_r)` for ionospheric process noise scaling.
+- **`udbias()` (MW `IONOOPT_IFLC`)**: Requires both `el_u` and `el_r` to pass `MAX(elmin, elmaskar)`, tests each receiver's SNR against its own elevation, and uses `0.25/sin²(el_u) + 0.25/sin²(el_r)` in the MW code-noise floor.
+- **`ar_sat_ok()`, `holdamb()`, `manage_amb_LAMBDA()`**: Enforce `elmaskar`, `elmaskhold`, and `elmin` against both rover and base elevations.
+
+### A/B Validation (`01+02+03` vs. `01+02+03+04`, identical `ppk.conf`)
+| Baseline | km | FIX% (old → new) | Mean ratio (old → new) | `stdH` (old → new) | `dE / dN / dU` (new − old) |
+|---|---:|---:|---:|---:|---:|
+| `BENA` | 8.5 | 100.00% → 100.00% | 10.9 → 10.9 | — | +0.00 / +0.00 / +0.01 mm |
+| `TRDS` | 623.1 | 100.00% → 100.00% | 5.2 → 5.1 | — | +0.08 / +0.07 / +0.09 mm |
+| `OSLS` | 887.3 | 100.00% → 100.00% | 7.8 → 7.7 | — | −0.05 / −0.08 / +0.02 mm |
+| `SULD` | 1175.6 | 100.00% → 100.00% | 5.6 → 5.4 | — | −0.01 / +0.16 / +0.28 mm |
+| `BUDP` | 1212.5 | 100.00% → 100.00% | 5.02 → 4.86 | 10.84 → 10.83 mm | −0.12 / +0.35 / −0.45 mm |
+| `ZARA` | 3003.7 | 99.99% → 99.83% | 5.61 → 5.96 | 26.62 → 25.51 mm | +2.37 / +1.91 / −2.29 mm |
+| `TONM` | 3253.6 | 90.87% → 95.69% | 5.50 → 5.52 | 13.76 → 9.80 mm | −2.86 / +0.98 / −2.48 mm |
+| `IZAN` | 4807.7 | 100.00% → 96.64% | 7.96 → 6.94 | 10.75 → 8.76 mm | +0.81 / +0.85 / +6.10 mm |
+
+---
+
+## Patch 5: ORBEX Precise Satellite Attitude Support (`05_orbex_attitude.patch`)
+
+**Modified files:** `src/rtklib.h`, `src/rtkcmn.c`, `src/preceph.c`, `src/postpos.c` *(inspired by `ourairquality/RTKLIB` commit `bbfeab47`, with fixes and active `satantoff()` integration)*
+
+### Problem Addressed & Improvements Over Upstream Reference
+- Reads standard `%=ORBEX` (`.obx`/`.OBX`) attitude quaternion files (`TIME_SYSTEM` `GPS`/`UTC`, `FRAME_TYPE` `ECEF`), validating finite unit quaternions and rejecting gaps `> 120 s`.
+- **Fixes `combpatt()` out-of-bounds bug** present in `ourairquality/RTKLIB` `bbfeab47` (`nav->patt[i].q[j][1]` / `nav->patt[i].q[k][2]`) by indexing `nav->patt[j].q[k][0..3]`.
+- **Wires `pephatt()` into `satantoff()`** (which `oaq` did not yet call in `satantoff()`): uses measured SLERP-interpolated body axes (columns of `R(q)` verified against SP3 nadir to `1.000000000000000`) when available, falling back cleanly to `sunmoonpos()` yaw-steering otherwise.
+- Verified with `AddressSanitizer` + `UndefinedBehaviorSanitizer` on real `25 MB` CODE `COD0OPSRAP_20263600000_01D_30S_ATT.OBX` (`2881` epochs, duplicate merge, orthonormality, non-`ECEF` rejection, gap rejection, `freenav(0x80)` leak-free cleanup).
+- Note: CODE Rapid `.OBX` files are served uncompressed (`COD0OPSRAP_{YYYYDDD}0000_01D_30S_ATT.OBX`), whereas Final files are `.OBX.gz`.
+
+### A/B Validation (`01..04` vs. `01..05` + CODE Rapid `.OBX`, `2026-12-26`)
+| Baseline | km | FIX% (old → new) | `stdH` (old → new) | `dE / dN / dU` (new+OBX − old) |
+|---|---:|---:|---:|---:|
+| `BUDP` | 1212.5 | 100.00% → 100.00% | 10.83 → 11.23 mm | +0.03 / +0.19 / +0.28 mm |
+| `ZARA` | 3003.7 | 99.83% → 99.85% | 25.51 → 25.57 mm | +0.12 / +0.08 / +0.02 mm |
+| `TONM` | 3253.6 | 95.69% → 94.56% | 9.80 → 9.72 mm | −0.48 / −0.12 / +0.02 mm |
+| `IZAN` | 4807.7 | 96.64% → 96.89% | 8.76 → 8.79 mm | +0.29 / +0.34 / −0.11 mm |
+
+*(Without `.OBX`, output matches `01..04` bit-exact.)*
+
+---
+
 ## Observed Validation Results (`rnx2rtkp` Static PPK, 24 h, `G,E`, `l1+l2`, `Rapid` `.sp3` + `VMF3`)
 
 24 h continuous static PPK across 12 baselines (`8.5–1037.4 km`, `86,131` epochs per baseline, `pos1-ionoopt=dual-freq`, `pos2-armode=continuous`, `stats-eratio1=300`, `stats-eratio2=300`, `pos1-elmask=15`, `pos1-tidecorr=solid`, `pos1-posopt1=on`, `pos1-posopt2=on`, `igs20.atx`, `custom` rover L1/L2 PCO+PCV calibration, `V3GR/VMF3` 6 h table, and `NKG2020` `SWEREF99 <-> ITRF2020 [IGC20]` frame alignment). Offsets `dE`, `dN`, and `dH` are in meters relative to the `8.5 km` reference baseline:
@@ -130,10 +183,12 @@ cd RTKLIB
 # Apply either combined:
 git apply /path/to/ppk_studio/rtklib_demo5_pr/all_rtklib_changes.patch
 
-# Or individually as three separate PRs (apply in order):
+# Or individually as five separate PRs (apply in order):
 git apply /path/to/ppk_studio/rtklib_demo5_pr/01_mw_iflc_ar.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/02_vmf3_v3gr_tropo.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/03_galileo_rec_antex.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/04_azel_per_rcv.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/05_orbex_attitude.patch
 
 # Build rnx2rtkp
 cd app/consapp/rnx2rtkp/gcc

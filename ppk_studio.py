@@ -78,6 +78,7 @@ CONFIG_PATH = WORK_DIR / "config.json"
 SWEPOS_CACHE_PATH = WORK_DIR / "swepos_stations_cache.json"
 BKG_CACHE_PATH = WORK_DIR / "bkg_stations_cache.json"
 BKG_BASE_URL = "https://igs.bkg.bund.de/root_ftp"
+BEV_BASE_URL = "https://gnss.bev.gv.at/at.gv.bev.dc/data"
 
 
 # ---------------------------------------------------------------------------
@@ -1183,6 +1184,10 @@ def is_precise_orbit_file(path: pathlib.Path) -> bool:
     return path.suffix.lower() in (".sp3", ".eph", ".clk")
 
 
+def is_orbex_file(path: pathlib.Path) -> bool:
+    return path.suffix.lower() == ".obx"
+
+
 def is_ionex_file(path: pathlib.Path) -> bool:
     low = path.name.lower()
     return path.suffix.lower() == ".inx" or bool(re.search(r"\.\d{2}i$", low))
@@ -1193,6 +1198,7 @@ def is_nav_file(path: pathlib.Path) -> bool:
         bool(re.search(r"(\.nav$|\.rx[nglfp]$|_[gercjm]n\.rnx$|\.\d{2}[nglp]$)", path.name.lower()))
         or is_precise_orbit_file(path)
         or is_ionex_file(path)
+        or is_orbex_file(path)
     )
 
 
@@ -2191,17 +2197,37 @@ def _bkg_parse_country_filter(country_filter: str) -> set[str]:
     return {t[:3] for t in tokens if len(t) >= 3 and t not in ("ALL", "KAIKKI", "*")}
 
 
-def _bkg_list_dir_files(network: str, year: int, doy: str) -> Tuple[str, List[str]]:
+def _bkg_list_dir_files(
+    network: str,
+    year: int,
+    doy: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[str, List[str]]:
     net_u = (network or "EUREF").strip().upper()
     if net_u not in ("EUREF", "IGS", "MGEX"):
         net_u = "EUREF"
     doy_s = f"{int(doy):03d}" if str(doy).strip().isdigit() else str(doy).strip()
-    url = f"{BKG_BASE_URL}/{net_u}/obs/{year}/{doy_s}/"
-    req = urllib.request.Request(url, headers={"User-Agent": "PPK_STUDIO/1.0"})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        html = resp.read().decode("utf-8", errors="ignore")
-    files = sorted(set(re.findall(r'href="([^"]+\.(?:rnx|crx)\.gz)"', html)))
-    return url, files
+    candidates = [f"{BKG_BASE_URL}/{net_u}/obs/{year}/{doy_s}/"]
+    if net_u == "EUREF":
+        candidates.append(f"{BEV_BASE_URL}/obs/{year}/{doy_s}/")
+    last_err: Optional[Exception] = None
+    for idx, url in enumerate(candidates):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "PPK_STUDIO/1.0"})
+            tout = 10 if idx < len(candidates) - 1 else 25
+            with urllib.request.urlopen(req, timeout=tout) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            files = sorted(set(re.findall(r'href="([^"]+\.(?:rnx|crx)\.gz)"', html)))
+            if idx > 0 and log_cb:
+                log_cb(f"BKG ei vastannut — käytetään virallista BEV-varapeiliä (gnss.bev.gv.at, {len(files)} tiedostoa).")
+            return url, files
+        except Exception as exc:
+            last_err = exc
+            if idx < len(candidates) - 1 and log_cb:
+                log_cb(f"BKG-yhteys epäonnistui ({exc}), kokeillaan BEV-varapeiliä...")
+            continue
+    assert last_err is not None
+    raise last_err
 
 
 def _bkg_peek_header_xyz(url: str) -> Tuple[str, Optional[List[float]]]:
@@ -2241,7 +2267,7 @@ def bkg_list_stations_sorted(
 ) -> List[Dict[str, Any]]:
     """List BKG EUREF/IGS stations for (year, doy), peek missing XYZ via HTTP Range, and sort by distance."""
     doy_s = f"{int(doy):03d}" if str(doy).strip().isdigit() else str(doy).strip()
-    base_url, files = _bkg_list_dir_files(network, year, doy_s)
+    base_url, files = _bkg_list_dir_files(network, year, doy_s, log_cb=log_cb)
     allow_cc = _bkg_parse_country_filter(country_filter)
 
     by_station: Dict[str, Dict[str, Any]] = {}
@@ -2347,11 +2373,22 @@ def bkg_download_day(entry: Dict[str, Any], dest_dir: pathlib.Path) -> Dict[str,
     for fname in to_get:
         local_gz = dest_dir / fname
         tmp_gz = dest_dir / f".{fname}.tmp"
-        ok = _try_http_download(base_url + fname, tmp_gz, timeout=60)
+        urls = [base_url + fname]
+        if str(entry.get("network") or "").upper() == "EUREF" and BEV_BASE_URL not in base_url:
+            m_yd = re.search(r"/obs/(\d{4})/(\d{3})/?$", base_url)
+            if m_yd:
+                urls.append(f"{BEV_BASE_URL}/obs/{m_yd.group(1)}/{m_yd.group(2)}/{fname}")
+        ok = False
+        for idx, url in enumerate(urls):
+            tout = 25 if idx < len(urls) - 1 else 60
+            if _try_http_download(url, tmp_gz, timeout=tout):
+                ok = True
+                break
+            tmp_gz.unlink(missing_ok=True)
         if not ok:
             tmp_gz.unlink(missing_ok=True)
             if fname == obs_fname:
-                raise FileNotFoundError(f"BKG-lataus epäonnistui: {base_url}{fname}")
+                raise FileNotFoundError(f"BKG/BEV-lataus epäonnistui: {urls[0]}")
             continue
         os.replace(str(tmp_gz), str(local_gz))
         downloaded.append(str(local_gz))
@@ -2455,15 +2492,19 @@ def bkg_fetch_epn_snx_coords(
         candidates = [
             f"{BKG_BASE_URL}/EUREF/products/{gps_wk}/EUR0OPSFIN_{yd}0000_01D_01D_SOL.SNX.gz",
             f"{BKG_BASE_URL}/EUREF/products/{gps_wk}/EUR0OPSRAP_{yd}0000_01D_01D_SOL.SNX.gz",
+            f"{BEV_BASE_URL}/products/{gps_wk}/EUR0OPSFIN_{yd}0000_01D_01D_SOL.SNX.gz",
+            f"{BEV_BASE_URL}/products/{gps_wk}/EUR0OPSRAP_{yd}0000_01D_01D_SOL.SNX.gz",
         ]
         snx_bytes: Optional[bytes] = None
         used_name = ""
         for url in candidates:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "PPK_STUDIO/1.0"})
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                tout = 12 if BKG_BASE_URL in url else 30
+                with urllib.request.urlopen(req, timeout=tout) as resp:
                     snx_bytes = resp.read()
-                used_name = url.rsplit("/", 1)[-1]
+                src_tag = "BEV" if BEV_BASE_URL in url else "BKG"
+                used_name = f"{url.rsplit('/', 1)[-1]} ({src_tag})"
                 break
             except Exception:
                 continue
@@ -2683,16 +2724,25 @@ def download_precise_products(
 
     cached_sp3 = sorted(p for p in dest_dir.iterdir() if p.is_file() and is_precise_orbit_file(p) and p.stat().st_size > 1000)
     cached_inx = sorted(p for p in dest_dir.iterdir() if p.is_file() and is_ionex_file(p) and p.stat().st_size > 1000)
-    if cached_sp3 and cached_inx:
+    cached_obx = sorted(p for p in dest_dir.iterdir() if p.is_file() and is_orbex_file(p) and p.stat().st_size > 1000)
+    if cached_sp3 and cached_inx and cached_obx:
         if log_cb:
-            log_cb(f"[Tuotteet] Käytetään välimuistia ({tag.upper()}): {cached_sp3[0].name}, {cached_inx[0].name}")
-        return {"sp3_files": [str(p) for p in cached_sp3], "inx_files": [str(p) for p in cached_inx]}
+            log_cb(
+                f"[Tuotteet] Käytetään välimuistia ({tag.upper()}): "
+                f"{cached_sp3[0].name}, {cached_inx[0].name}, {cached_obx[0].name}"
+            )
+        return {
+            "sp3_files": [str(p) for p in cached_sp3],
+            "inx_files": [str(p) for p in cached_inx],
+            "obx_files": [str(p) for p in cached_obx],
+        }
 
     if log_cb:
-        log_cb(f"[Tuotteet] Ladataan {tag.upper()} .sp3 + IONEX päivälle {target_date.isoformat()} (DOY {yyyyddd}, W{gps_week})...")
+        log_cb(f"[Tuotteet] Ladataan {tag.upper()} .sp3 + IONEX + ORBEX päivälle {target_date.isoformat()} (DOY {yyyyddd}, W{gps_week})...")
 
     sp3_out: Optional[pathlib.Path] = cached_sp3[0] if cached_sp3 else None
     inx_out: Optional[pathlib.Path] = cached_inx[0] if cached_inx else None
+    obx_out: Optional[pathlib.Path] = cached_obx[0] if cached_obx else None
 
     if not sp3_out:
         if is_final:
@@ -2777,20 +2827,45 @@ def download_precise_products(
             if got_inx:
                 inx_out = _unpack_product_file(got_inx, dest_dir)
 
+    # Optional CODE ORBEX satellite attitude file (Rapid is uncompressed .OBX; Final is .OBX.gz).
+    if not obx_out:
+        obx_cands = (
+            [
+                (f"COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz", f"https://www.aiub.unibe.ch/download/CODE/{target_date.year}/COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz"),
+                (f"COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX", f"https://www.aiub.unibe.ch/download/CODE/COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX"),
+            ]
+            if is_final
+            else [
+                (f"COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX", f"https://www.aiub.unibe.ch/download/CODE/COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX"),
+                (f"COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz", f"https://www.aiub.unibe.ch/download/CODE/{target_date.year}/COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz"),
+            ]
+        )
+        got_obx: Optional[pathlib.Path] = None
+        for fname, url in obx_cands:
+            cand_p = dest_dir / fname
+            if _try_http_download(url, cand_p, timeout=25):
+                got_obx = cand_p
+                break
+        if got_obx:
+            obx_out = _unpack_product_file(got_obx, dest_dir) if got_obx.suffix.lower() == ".gz" else got_obx
+
     if not sp3_out or not sp3_out.is_file():
         hint = " (Final-tuotteiden viive on ~1–2 viikkoa; kokeile Rapid-tilaa.)" if is_final else ""
         raise FileNotFoundError(f"{tag.upper()} .sp3-ratatiedostoa ei löytynyt päivälle {target_date.isoformat()}.{hint}")
 
     sp3_res = [str(sp3_out)]
     inx_res = [str(inx_out)] if inx_out and inx_out.is_file() else []
+    obx_res = [str(obx_out)] if obx_out and obx_out.is_file() else []
     if log_cb:
         msg = f"[Tuotteet] Valmis ({tag.upper()}): SP3={sp3_out.name}"
         if inx_res:
             msg += f", IONEX={inx_out.name}"
         else:
             msg += " (IONEX ei vielä saatavilla tälle päivälle)"
+        if obx_res:
+            msg += f", ORBEX={obx_out.name}"
         log_cb(msg)
-    return {"sp3_files": sp3_res, "inx_files": inx_res}
+    return {"sp3_files": sp3_res, "inx_files": inx_res, "obx_files": obx_res}
 
 
 _VMF3_LOCK = threading.Lock()
@@ -4027,7 +4102,10 @@ def _run_stream_proc(
     timeout: int,
     on_line: Optional[Callable[[str], None]] = None,
     prefix: str = "",
+    cancel_token: Optional["_CancelToken"] = None,
 ) -> Tuple[int, str]:
+    if cancel_token is not None:
+        cancel_token.check()
     kwargs: Dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
@@ -4038,6 +4116,8 @@ def _run_stream_proc(
 
     t_start = time.monotonic()
     proc = subprocess.Popen(cmd, **kwargs)
+    if cancel_token is not None:
+        cancel_token.register_proc(proc)
     buf = b""
     tail_lines: List[str] = []
     last_prog_emit = 0.0
@@ -4071,6 +4151,8 @@ def _run_stream_proc(
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
         while True:
+            if cancel_token is not None:
+                cancel_token.check()
             if time.monotonic() - t_start > timeout:
                 proc.kill()
                 raise subprocess.TimeoutExpired(cmd, timeout)
@@ -4093,12 +4175,19 @@ def _run_stream_proc(
                     _handle_segment(seg.decode("utf-8", errors="replace"), is_cr=True)
         if buf:
             _handle_segment(buf.decode("utf-8", errors="replace"), is_cr=False)
+        if cancel_token is not None:
+            cancel_token.check()
         rc = proc.wait(timeout=max(5, int(timeout - (time.monotonic() - t_start))))
+        if cancel_token is not None:
+            cancel_token.check()
     except BaseException:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
         raise
+    finally:
+        if cancel_token is not None:
+            cancel_token.unregister_proc(proc)
     return rc, "\n".join(tail_lines)
 
 
@@ -4109,6 +4198,7 @@ def _convert_rtcm3(
     convbin: str,
     tr_hint: str = "",
     log_cb: Optional[Callable[[str], None]] = None,
+    cancel_token: Optional["_CancelToken"] = None,
 ) -> pathlib.Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     flag = "-n" if is_nav else "-o"
@@ -4122,7 +4212,7 @@ def _convert_rtcm3(
         kind = "NAV" if is_nav else "OBS"
         log_cb(f"[convbin] Muunnetaan {src.name} ({sz_mb:.1f} MB) -> {out_path.name} ({kind})...")
     t0 = time.monotonic()
-    rc, tail = _run_stream_proc(cmd, timeout=1800, on_line=log_cb, prefix="[convbin] ")
+    rc, tail = _run_stream_proc(cmd, timeout=1800, on_line=log_cb, prefix="[convbin] ", cancel_token=cancel_token)
     if rc != 0 or not out_path.is_file():
         raise RuntimeError(f"convbin epäonnistui ({src.name}):\n{tail}")
     if log_cb:
@@ -4194,7 +4284,83 @@ def _write_llh_pos_from_xyz(
 
 
 class _UserCancelledError(RuntimeError):
-    """Raised when the user cancels a run from a confirmation dialog."""
+    """Raised when the user cancels a run from a confirmation dialog or Stop button."""
+
+
+class _CancelToken:
+    """Thread-safe cancellation flag with subprocess tracking and safe job-dir cleanup."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen[Any]] = set()
+        self._job_dirs: List[pathlib.Path] = []
+        self._cleaned = False
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def check(self) -> None:
+        if self._event.is_set():
+            raise _UserCancelledError("Laskenta pysäytettiin käyttäjän toimesta.")
+
+    def register_job_dir(self, path: pathlib.Path) -> None:
+        with self._lock:
+            if path not in self._job_dirs:
+                self._job_dirs.append(path)
+
+    def register_proc(self, proc: subprocess.Popen[Any]) -> None:
+        kill_now = False
+        with self._lock:
+            if self._event.is_set():
+                kill_now = True
+            else:
+                self._procs.add(proc)
+        if kill_now:
+            self._terminate_proc(proc)
+
+    def unregister_proc(self, proc: subprocess.Popen[Any]) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[Any]) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+
+    def cancel(self) -> None:
+        self._event.set()
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            self._terminate_proc(p)
+
+    def cleanup_job_dirs(self) -> List[str]:
+        jobs_root = (WORK_DIR / "jobs").resolve()
+        removed: List[str] = []
+        with self._lock:
+            if self._cleaned:
+                return removed
+            self._cleaned = True
+            dirs = list(self._job_dirs)
+        for d in dirs:
+            try:
+                rp = d.resolve()
+                if rp != jobs_root and jobs_root in rp.parents and d.exists():
+                    shutil.rmtree(d, ignore_errors=False)
+                    removed.append(str(d))
+            except Exception:
+                shutil.rmtree(d, ignore_errors=True)
+                if not d.exists():
+                    removed.append(str(d))
+        return removed
 
 
 class _ConfirmGate:
@@ -4298,6 +4464,9 @@ def _prepare_ppk_inputs(
     emit: Callable[[str], None],
     job_prefix: str = "",
 ) -> Dict[str, Any]:
+    cancel_token: Optional[_CancelToken] = params.get("_cancel_token")
+    if cancel_token is not None:
+        cancel_token.check()
     explicit_dir = str(params.get("job_dir") or "").strip()
     if explicit_dir:
         job_dir = pathlib.Path(explicit_dir)
@@ -4306,6 +4475,8 @@ def _prepare_ppk_inputs(
         dir_name = f"{job_prefix}_{stamp_dir}" if job_prefix else stamp_dir
         job_dir = WORK_DIR / "jobs" / dir_name
     job_dir.mkdir(parents=True, exist_ok=True)
+    if not explicit_dir and cancel_token is not None:
+        cancel_token.register_job_dir(job_dir)
     emit(f"Työkansio: {job_dir}")
     rtklib_dir = params.get("rtklib_dir") or None
 
@@ -4373,7 +4544,8 @@ def _prepare_ppk_inputs(
             if not convbin:
                 raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
             rover_obs = _convert_rtcm3(
-                rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
+                rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit,
+                cancel_token=cancel_token,
             )
         else:
             emit(f"Valmistellaan rover-RINEX: {rover_raw.name}")
@@ -4398,7 +4570,8 @@ def _prepare_ppk_inputs(
                     raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
                 base_prepared.append(
                     _convert_rtcm3(
-                        bp, job_dir / "base" / (bp.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
+                        bp, job_dir / "base" / (bp.stem + ".obs"), False, convbin, tr_hint, log_cb=emit,
+                        cancel_token=cancel_token,
                     )
                 )
             else:
@@ -4455,7 +4628,8 @@ def _prepare_ppk_inputs(
                     raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> .nav -muunnokseen.")
                 nav_list.append(
                     _convert_rtcm3(
-                        np_p, job_dir / "nav" / (np_p.stem + ".nav"), True, convbin, tr_hint, log_cb=emit
+                        np_p, job_dir / "nav" / (np_p.stem + ".nav"), True, convbin, tr_hint, log_cb=emit,
+                        cancel_token=cancel_token,
                     )
                 )
             else:
@@ -4539,7 +4713,7 @@ def _prepare_ppk_inputs(
                 if inx_missing_ok:
                     failed_prod_tags.add(f"ionex_{req_tag.lower()}")
                 existing_set = {str(p) for p in nav_list}
-                for fp in dl_res["sp3_files"] + dl_res["inx_files"]:
+                for fp in dl_res["sp3_files"] + dl_res["inx_files"] + dl_res.get("obx_files", []):
                     if fp not in existing_set:
                         nav_list.append(pathlib.Path(fp))
                         existing_set.add(fp)
@@ -5093,8 +5267,8 @@ def _prepare_ppk_inputs(
         "-sys",
         systems,
     ]
-    brdc_navs = [n for n in nav_list if not is_precise_orbit_file(n) and not is_ionex_file(n)][:12]
-    precise_navs = [n for n in nav_list if is_precise_orbit_file(n) or is_ionex_file(n)]
+    brdc_navs = [n for n in nav_list if not is_precise_orbit_file(n) and not is_ionex_file(n) and not is_orbex_file(n)][:12]
+    precise_navs = [n for n in nav_list if is_precise_orbit_file(n) or is_ionex_file(n) or is_orbex_file(n)]
     input_files = [str(rover_obs_run), str(base_obs_run)] + [str(n) for n in (brdc_navs + precise_navs)]
     return {
         "job_dir": job_dir,
@@ -5152,6 +5326,7 @@ def _run_parallel_windows(
     tag: str = "Osa",
     stream_first: bool = True,
     posmode: str = "static",
+    cancel_token: Optional[_CancelToken] = None,
 ) -> List[Tuple[int, str, List[str], List[Dict[str, Any]], float]]:
     total_w = len(windows)
     first_wid = windows[0][0] if windows else 1
@@ -5159,6 +5334,8 @@ def _run_parallel_windows(
     def _run_win(
         win: Tuple[int, Optional[dt.datetime], Optional[dt.datetime], str],
     ) -> Tuple[int, str, List[str], List[Dict[str, Any]], float]:
+        if cancel_token is not None:
+            cancel_token.check()
         w_id, ts_dt, te_dt, label = win
         w_pos = job_dir / f"{tag.lower()}_{w_id:03d}_xyz.pos"
         w_cmd = [rnx2rtkp]
@@ -5173,6 +5350,7 @@ def _run_parallel_windows(
             timeout=solver_timeout,
             on_line=emit if (stream_first and w_id == first_wid) else None,
             prefix=f"[{tag} {w_id}/{total_w}] ",
+            cancel_token=cancel_token,
         )
         elapsed_w = time.monotonic() - tc0
         if (rc != 0 or not w_pos.is_file()) and (
@@ -5201,8 +5379,13 @@ def _run_parallel_windows(
     results: List[Tuple[int, str, List[str], List[Dict[str, Any]], float]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
         futs = [pool.submit(_run_win, w) for w in windows]
-        for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+        try:
+            for fut in concurrent.futures.as_completed(futs):
+                results.append(fut.result())
+        except _UserCancelledError:
+            for f in futs:
+                f.cancel()
+            raise
     results.sort(key=lambda item: item[0])
     return results
 
@@ -5241,7 +5424,10 @@ def run_ppk_job(
                 except Exception:
                     pass
 
+    cancel_token: Optional[_CancelToken] = params.get("_cancel_token")
     prep = _prepare_ppk_inputs(params, emit)
+    if cancel_token is not None:
+        cancel_token.check()
     job_dir = prep["job_dir"]
     rnx2rtkp = prep["rnx2rtkp"]
     rover_obs = prep["rover_obs"]
@@ -5298,6 +5484,7 @@ def run_ppk_job(
             timeout=solver_timeout,
             on_line=emit,
             prefix="[rnx2rtkp] ",
+            cancel_token=cancel_token,
         )
         if (rc != 0 or not pos_xyz.is_file()) and (
             "no obs data" in tail.lower() or "no rover obs data" in tail.lower()
@@ -5329,7 +5516,7 @@ def run_ppk_job(
         t_par0 = time.monotonic()
         chunk_results = _run_parallel_windows(
             rnx2rtkp, common_args, input_files, job_dir, windows, solver_timeout, n_par, emit,
-            tag="Kaari", posmode=pos_opt,
+            tag="Kaari", posmode=pos_opt, cancel_token=cancel_token,
         )
         for c_id, _lbl, ch_hdrs, ch_rows, elapsed_c in chunk_results:
             if not ch_rows:
@@ -5402,7 +5589,7 @@ def run_ppk_job(
         t_par0 = time.monotonic()
         chunk_results = _run_parallel_windows(
             rnx2rtkp, common_args, input_files, job_dir, windows, solver_timeout, n_workers, emit,
-            tag="Osa", posmode=pos_opt,
+            tag="Osa", posmode=pos_opt, cancel_token=cancel_token,
         )
         merged_raw_lines: List[str] = []
         for c_id, _lbl, ch_hdrs, ch_rows, elapsed_c in chunk_results:
@@ -6187,9 +6374,9 @@ def run_multibase_network_job(
     params: Dict[str, Any],
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Solve one rover RTCM3/RINEX against multiple base ZIP/RINEX packages and compute weighted coordinates."""
     t0 = time.monotonic()
     cb = log_cb or params.get("log_cb")
+    cancel_token: Optional[_CancelToken] = params.get("_cancel_token")
 
     def emit(msg: str) -> None:
         if cb:
@@ -6229,6 +6416,8 @@ def run_multibase_network_job(
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     net_dir = WORK_DIR / "jobs" / f"multibase_{stamp}"
     net_dir.mkdir(parents=True, exist_ok=True)
+    if cancel_token is not None:
+        cancel_token.register_job_dir(net_dir)
     emit(f"Verkkolaskennan työkansio: {net_dir}")
 
     tr_hint = str(params.get("rtcm_time") or "").strip()
@@ -6243,7 +6432,8 @@ def run_multibase_network_job(
         if not convbin:
             raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
         rover_obs = _convert_rtcm3(
-            rover_raw, net_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit
+            rover_raw, net_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit,
+            cancel_token=cancel_token,
         )
     else:
         prepared_r = prepare_rinex_file(rover_raw, net_dir / "rover")
@@ -6450,7 +6640,7 @@ def run_multibase_network_job(
             if dl_prod is None:
                 disabled_prod_tags.add("rapid")
             else:
-                products_by_tag["rapid"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
+                products_by_tag["rapid"] = dl_prod["sp3_files"] + dl_prod["inx_files"] + dl_prod.get("obx_files", [])
                 if inx_missing_ok:
                     skip_prod_dl_tags.add("rapid")
         if need_final:
@@ -6460,7 +6650,7 @@ def run_multibase_network_job(
             if dl_prod is None:
                 disabled_prod_tags.add("final")
             else:
-                products_by_tag["final"] = dl_prod["sp3_files"] + dl_prod["inx_files"]
+                products_by_tag["final"] = dl_prod["sp3_files"] + dl_prod["inx_files"] + dl_prod.get("obx_files", [])
                 if inx_missing_ok:
                     skip_prod_dl_tags.add("final")
         if need_any_spole:
@@ -6540,6 +6730,8 @@ def run_multibase_network_job(
         )
 
     def _solve_one_station(task: Tuple[int, str, str, List[str], List[str], Dict[str, Any]]) -> Optional[Tuple[int, Dict[str, Any]]]:
+        if cancel_token is not None:
+            cancel_token.check()
         s_idx, st_name, src_name, obs_files, nav_list, st_cfg = task
         st_products = str(st_cfg.get("products_mode") or "").strip() or products_req
         if st_products.startswith("Final"):
@@ -6607,6 +6799,7 @@ def run_multibase_network_job(
             "use_phw": st_phw,
             "use_l1l2_avg": use_l1l2_avg,
             "_confirm_gate": confirm_gate,
+            "_cancel_token": cancel_token,
             "_skip_prod_dl_tags": skip_prod_dl_tags | disabled_prod_tags,
         }
         sta_cb = (lambda line, _n=st_name: emit(f"[{_n}] {line}")) if parallel_stations > 1 else cb
@@ -6720,9 +6913,13 @@ def run_multibase_network_job(
                 raise
     else:
         for t in tasks:
+            if cancel_token is not None:
+                cancel_token.check()
             item = _solve_one_station(t)
             if item is not None:
                 indexed_rows.append(item)
+    if cancel_token is not None:
+        cancel_token.check()
     indexed_rows.sort(key=lambda it: it[0])
     rows: List[Dict[str, Any]] = [it[1][0] for it in indexed_rows]
     ft_by_row: Dict[int, Optional[Dict[str, Any]]] = {id(it[1][0]): it[1][1] for it in indexed_rows}
@@ -7680,6 +7877,14 @@ QPushButton#DangerBtn {
     color: #ffffff;
     border: 1px solid #b91c1c;
 }
+QPushButton#DangerBtn:hover {
+    background-color: #b91c1c;
+}
+QPushButton#DangerBtn:disabled {
+    background-color: #e2e8f0;
+    color: #94a3b8;
+    border: 1px solid #cbd5e1;
+}
 QTableWidget {
     background-color: #ffffff;
     border: 1px solid #cbd5e1;
@@ -7744,18 +7949,21 @@ class PpkStudioWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(APP_TITLE)
-        self.resize(1080, 760)
+        self.resize(1180, 780)
         self.setMinimumSize(900, 640)
 
         self.cfg = load_config()
         self.recorder = NtripRecorder()
         self.mount_entries: List[Dict[str, str]] = []
         self._threads: List[QThread] = []
+        self._ppk_cancel: Optional[_CancelToken] = None
+        self._mb_cancel: Optional[_CancelToken] = None
         self.last_job_dir: Optional[str] = None
         self._last_ppk_result: Optional[Dict[str, Any]] = None
         self._last_ppk_sig: Optional[Tuple[Any, ...]] = None
         self._last_cycle_result: Optional[Dict[str, Any]] = None
         self.rover_hdr: Dict[str, Any] = {}
+        self.mb_rover_hdr: Dict[str, Any] = {}
         self.base_hdr: Dict[str, Any] = {}
 
         self._build_ui()
@@ -7815,7 +8023,7 @@ class PpkStudioWindow(QMainWindow):
         # Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(235)
+        sidebar.setFixedWidth(210)
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(16, 20, 16, 16)
         sb_lay.setSpacing(8)
@@ -8129,24 +8337,25 @@ class PpkStudioWindow(QMainWindow):
         bkl.setContentsMargins(6, 10, 6, 6)
         bkl.setSpacing(8)
         bk_top = QHBoxLayout()
+        bk_top.setSpacing(6)
         self.cmb_mb_bkg_net = NoWheelComboBox()
         self.cmb_mb_bkg_net.addItems(["EUREF", "IGS"])
-        self.cmb_mb_bkg_net.setFixedWidth(84)
+        self.cmb_mb_bkg_net.setFixedWidth(78)
         self.ed_mb_bkg_cc = QLineEdit("NOR,FIN,SWE,DNK")
-        self.ed_mb_bkg_cc.setFixedWidth(165)
+        self.ed_mb_bkg_cc.setFixedWidth(135)
         self.ed_mb_bkg_cc.setPlaceholderText("kaikki")
         self.ed_mb_bkg_cc.setToolTip("Pilkuilla erotetut 3-kirjaimiset maakoodit (esim. NOR,FIN,SWE,DNK,EST,ISL) tai tyhjä = kaikki")
         self.ed_mb_bkg_min_km = QLineEdit("0")
-        self.ed_mb_bkg_min_km.setFixedWidth(58)
+        self.ed_mb_bkg_min_km.setFixedWidth(52)
         self.ed_mb_bkg_max_km = QLineEdit("800")
-        self.ed_mb_bkg_max_km.setFixedWidth(64)
+        self.ed_mb_bkg_max_km.setFixedWidth(58)
         self.ed_mb_bkg_year = QLineEdit(str(dt.datetime.now(dt.timezone.utc).year))
-        self.ed_mb_bkg_year.setFixedWidth(64)
+        self.ed_mb_bkg_year.setFixedWidth(58)
         self.ed_mb_bkg_doy = QLineEdit()
-        self.ed_mb_bkg_doy.setFixedWidth(54)
+        self.ed_mb_bkg_doy.setFixedWidth(48)
         self.ed_mb_bkg_doy.setPlaceholderText("auto")
         self.btn_mb_bkg_list = QPushButton("🔍 Hae && lajittele")
-        self.btn_mb_bkg_list.setToolTip("Hakee BKG:n (igs.bkg.bund.de) ilmaiset EUREF/IGS-asemat ilman kirjautumista ja lajittelee ne etäisyyden mukaan")
+        self.btn_mb_bkg_list.setToolTip("Hakee BKG/BEV:n ilmaiset EUREF/IGS-asemat ilman kirjautumista ja lajittelee ne etäisyyden mukaan")
         self.btn_mb_bkg_list.clicked.connect(self._on_mb_bkg_stations)
         self.btn_mb_bkg_range = QPushButton("☑ Valitse väli (km)")
         self.btn_mb_bkg_range.clicked.connect(self._apply_mb_bkg_range)
@@ -8158,11 +8367,14 @@ class PpkStudioWindow(QMainWindow):
         bk_top.addLayout(self._field("Max km", self.ed_mb_bkg_max_km))
         bk_top.addLayout(self._field("Vuosi", self.ed_mb_bkg_year))
         bk_top.addLayout(self._field("DOY", self.ed_mb_bkg_doy))
-        bk_top.addWidget(self.btn_mb_bkg_list)
-        bk_top.addWidget(self.btn_mb_bkg_range)
-        bk_top.addWidget(self.btn_mb_bkg_none)
         bk_top.addStretch(1)
         bkl.addLayout(bk_top)
+        bk_btns = QHBoxLayout()
+        bk_btns.addWidget(self.btn_mb_bkg_list)
+        bk_btns.addWidget(self.btn_mb_bkg_range)
+        bk_btns.addWidget(self.btn_mb_bkg_none)
+        bk_btns.addStretch(1)
+        bkl.addLayout(bk_btns)
 
         self.lst_mb_bkg = QListWidget()
         self.lst_mb_bkg.setMaximumHeight(135)
@@ -8183,21 +8395,26 @@ class PpkStudioWindow(QMainWindow):
 
         il.addWidget(mb_src_tabs)
 
+        list_wrap = QVBoxLayout()
+        list_wrap.setSpacing(4)
+        lbl_st_hdr = QLabel("Tukiasemat & asemakohtaiset parametrit ('<Oletus>' käyttää yleisasetuksia):")
+        lbl_st_hdr.setWordWrap(True)
+        list_wrap.addWidget(lbl_st_hdr)
         list_hdr = QHBoxLayout()
-        list_hdr.addWidget(QLabel("Tukiasemat & asemakohtaiset parametrit ('<Oletus>' käyttää yläpuolen yleisasetuksia):"))
         b_copy_defs = QPushButton("📋 Kopioi yleisasetukset riveille")
         b_copy_defs.setToolTip("Kopioi yllä valitut yleisasetukset jokaiselle tukiasemariville erikseen muokattavaksi")
         b_copy_defs.clicked.connect(self._copy_mb_defaults_to_rows)
         b_reset_defs = QPushButton("↺ Palauta <Oletus>")
         b_reset_defs.setToolTip("Palauttaa kaikkien asemien parametrit käyttämään yllä olevia yleisasetuksia")
         b_reset_defs.clicked.connect(self._reset_mb_rows_to_default)
-        b_clr_zips = QPushButton("Tyhjennä tukiasemalista")
+        b_clr_zips = QPushButton("Tyhjennä lista")
         b_clr_zips.clicked.connect(self._clear_mb_station_rows)
-        list_hdr.addStretch(1)
         list_hdr.addWidget(b_copy_defs)
         list_hdr.addWidget(b_reset_defs)
         list_hdr.addWidget(b_clr_zips)
-        il.addLayout(list_hdr)
+        list_hdr.addStretch(1)
+        list_wrap.addLayout(list_hdr)
+        il.addLayout(list_wrap)
 
         self.tbl_mb_stations = QTableWidget(0, 11)
         self.tbl_mb_stations.setHorizontalHeaderLabels(
@@ -8236,8 +8453,8 @@ class PpkStudioWindow(QMainWindow):
         preset_row.addWidget(self.lbl_mb_preset_hint, 1)
         il.addLayout(preset_row)
 
-        opt_row = QHBoxLayout()
-        opt_row.setSpacing(10)
+        opt_row1 = QHBoxLayout()
+        opt_row1.setSpacing(8)
         self.cmb_mb_weight = NoWheelComboBox()
         self.cmb_mb_weight.addItems(
             [
@@ -8275,6 +8492,7 @@ class PpkStudioWindow(QMainWindow):
         self.cmb_mb_posmode = NoWheelComboBox()
         self.cmb_mb_posmode.addItems(["static", "kinematic"])
         self.ed_mb_min_fix = QLineEdit("30")
+        self.ed_mb_min_fix.setFixedWidth(56)
         self.cmb_mb_out_frame = NoWheelComboBox()
         self.cmb_mb_out_frame.addItems(
             [
@@ -8287,17 +8505,21 @@ class PpkStudioWindow(QMainWindow):
             ]
         )
         self.ed_mb_tr = QLineEdit()
-        self.ed_mb_tr.setPlaceholderText("auto nimestä YYYYMMDD tai YYYY/MM/DD HH:MM:SS")
-        opt_row.addLayout(self._field("Painotusmenetelmä", self.cmb_mb_weight))
-        opt_row.addLayout(self._field("Radat & Ionosfääri", self.cmb_mb_products))
-        opt_row.addLayout(self._field("Atmosfäärimalli", self.cmb_mb_atmo))
-        opt_row.addLayout(self._field("Taajuudet", self.cmb_mb_freq))
-        opt_row.addLayout(self._field("Konstellaatiot", self.cmb_mb_sys))
-        opt_row.addLayout(self._field("Tila", self.cmb_mb_posmode))
-        opt_row.addLayout(self._field("Tulostuskehys", self.cmb_mb_out_frame))
-        opt_row.addLayout(self._field("Min FIX-%", self.ed_mb_min_fix))
-        opt_row.addLayout(self._field("RTCM3-aika (-tr)", self.ed_mb_tr))
-        il.addLayout(opt_row)
+        self.ed_mb_tr.setPlaceholderText("auto nimestä YYYYMMDD")
+        opt_row1.addLayout(self._field("Painotus", self.cmb_mb_weight))
+        opt_row1.addLayout(self._field("Radat & Ionosfääri", self.cmb_mb_products))
+        opt_row1.addLayout(self._field("Atmosfäärimalli", self.cmb_mb_atmo))
+        il.addLayout(opt_row1)
+
+        opt_row2 = QHBoxLayout()
+        opt_row2.setSpacing(8)
+        opt_row2.addLayout(self._field("Taajuudet", self.cmb_mb_freq))
+        opt_row2.addLayout(self._field("Konstellaatiot", self.cmb_mb_sys))
+        opt_row2.addLayout(self._field("Tila", self.cmb_mb_posmode))
+        opt_row2.addLayout(self._field("Tulostuskehys", self.cmb_mb_out_frame))
+        opt_row2.addLayout(self._field("Min FIX-%", self.ed_mb_min_fix))
+        opt_row2.addLayout(self._field("RTCM3-aika (-tr)", self.ed_mb_tr))
+        il.addLayout(opt_row2)
 
         mb_help_row = QHBoxLayout()
         self.lbl_mb_atmo_help = QLabel()
@@ -8358,15 +8580,17 @@ class PpkStudioWindow(QMainWindow):
         il.addLayout(mb_opt2_row)
 
         self.mb_sci_panel = QWidget()
-        mb_sci_lay = QHBoxLayout(self.mb_sci_panel)
-        mb_sci_lay.setContentsMargins(12, 2, 0, 2)
-        self.chk_mb_spole = QCheckBox("Napavuorovesi (pole tide / ERP)")
+        mb_sci_wrap = QVBoxLayout(self.mb_sci_panel)
+        mb_sci_wrap.setContentsMargins(12, 2, 0, 2)
+        mb_sci_wrap.setSpacing(2)
+        mb_sci_lay = QHBoxLayout()
+        self.chk_mb_spole = QCheckBox("Napavuorovesi (ERP)")
         self.chk_mb_spole.setToolTip(
             "Lataa automaattisesti IGS Rapid/Final ERP-tiedoston ja ottaa käyttöön pole tide (spole) -korjauksen (< 1 mm)."
         )
         self.chk_mb_spole.toggled.connect(lambda c: self._on_toggle_spole(c))
         mb_sci_lay.addWidget(self.chk_mb_spole)
-        self.chk_mb_iono2 = QCheckBox("2. kertaluvun ionosfääri (I2)")
+        self.chk_mb_iono2 = QCheckBox("2. kert. ionosfääri (I2)")
         self.chk_mb_iono2.setToolTip(
             "Esikorjaa RINEX 3.x -havainnot IGRF-14 + IONEX GIM -mallilla (1/f³-termi). Hyöty lähinnä kesällä/korkeassa TEC:ssä."
         )
@@ -8378,17 +8602,19 @@ class PpkStudioWindow(QMainWindow):
         )
         self.chk_mb_phw.toggled.connect(lambda c: self._on_toggle_phw(c))
         mb_sci_lay.addWidget(self.chk_mb_phw)
+        mb_sci_lay.addStretch(1)
+        mb_sci_wrap.addLayout(mb_sci_lay)
         lbl_mb_sci_note = QLabel("Suomen talvessa vaikutus < 1 mm (pidä normaalisti pois päältä).")
         lbl_mb_sci_note.setObjectName("Muted")
-        mb_sci_lay.addWidget(lbl_mb_sci_note)
-        mb_sci_lay.addStretch(1)
+        lbl_mb_sci_note.setWordWrap(True)
+        mb_sci_wrap.addWidget(lbl_mb_sci_note)
         self.mb_sci_panel.setVisible(False)
         il.addWidget(self.mb_sci_panel)
 
         mb_l1l2_row = QHBoxLayout()
-        self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
+        self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (roverin .atx)")
         self.chk_mb_l1l2_avg.setToolTip(
-            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin (.atx:stä, esim. −12.90 mm custom_rover.atx:stä) "
+            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin valitusta .atx-tiedostosta (esim. custom_rover.atx) "
             "vieraita L1+L2-rovereita varten.\n"
             "• ÄLÄ käytä dual-freq-tilaa ilman antennikalibrointia (~+40 mm korkeusvirhe).\n"
             "• Lyhyellä (< 15 km) brdc-ajolla ilman kalibrointia tulos on jo L1+L2-keskiarvo, jolloin ohjelma ei tee lisäsiirtoa."
@@ -8406,9 +8632,16 @@ class PpkStudioWindow(QMainWindow):
         self.btn_mb_solve.setObjectName("PrimaryBtn")
         self.btn_mb_solve.setMinimumHeight(38)
         self.btn_mb_solve.clicked.connect(self._on_solve_multibase)
+        self.btn_mb_stop = QPushButton("■ Pysäytä")
+        self.btn_mb_stop.setObjectName("DangerBtn")
+        self.btn_mb_stop.setMinimumHeight(38)
+        self.btn_mb_stop.setEnabled(False)
+        self.btn_mb_stop.setToolTip("Pysäyttää käynnissä olevan verkkolaskennan ja poistaa sen luomat tiedostot")
+        self.btn_mb_stop.clicked.connect(self._on_stop_multibase)
         self.btn_mb_open = QPushButton("Avaa tuloskansio")
         self.btn_mb_open.clicked.connect(lambda: self._open_folder(self.last_mb_dir or str(WORK_DIR / "jobs")))
         act_row.addWidget(self.btn_mb_solve)
+        act_row.addWidget(self.btn_mb_stop)
         act_row.addWidget(self.btn_mb_open)
         act_row.addStretch(1)
         il.addLayout(act_row)
@@ -8630,8 +8863,8 @@ class PpkStudioWindow(QMainWindow):
         preset_row.addWidget(self.lbl_preset_hint, 1)
         rl.addLayout(preset_row)
 
-        opt_row = QHBoxLayout()
-        opt_row.setSpacing(10)
+        opt_row1 = QHBoxLayout()
+        opt_row1.setSpacing(8)
         self.cmb_products = NoWheelComboBox()
         self.cmb_products.addItems(
             [
@@ -8662,20 +8895,28 @@ class PpkStudioWindow(QMainWindow):
         self.cmb_cores = NoWheelComboBox()
         self.cmb_cores.addItems(["Auto (moniydin)", "Moniydin", "1 ydin"])
         self.ed_mask = QLineEdit()
+        self.ed_mask.setFixedWidth(56)
         self.ed_mask.textEdited.connect(lambda t: self._sync_mask_from_single(t))
         self.ed_extra_dh = QLineEdit()
+        self.ed_extra_dh.setFixedWidth(74)
         self.ed_extra_dh.setPlaceholderText("0.000")
-        self.chk_delta_h = QCheckBox("Lisää tukiaseman RINEX ANTENNA: DELTA H (SWEPOS / MML)")
-        self.chk_auto_frame = QCheckBox("Muunna .sp3-kehys automaattisesti (SWEREF 99 / EUREF-FIN ↔ ITRF2020)")
-        opt_row.addLayout(self._field("Radat & Ionosfääri", self.cmb_products))
-        opt_row.addLayout(self._field("Konstellaatiot", self.cmb_sys))
-        opt_row.addLayout(self._field("Atmosfäärimalli", self.cmb_atmo))
-        opt_row.addLayout(self._field("Taajuudet", self.cmb_freq))
-        opt_row.addLayout(self._field("Tila", self.cmb_posmode))
-        opt_row.addLayout(self._field("Ytimet", self.cmb_cores))
-        opt_row.addLayout(self._field("Maski (°)", self.ed_mask))
-        opt_row.addLayout(self._field("Lisäkorkeus (m)", self.ed_extra_dh))
-        rl.addLayout(opt_row)
+        self.chk_delta_h = QCheckBox("Lisää tukiaseman DELTA H (RINEX)")
+        self.chk_auto_frame = QCheckBox("Muunna .sp3-kehys automaattisesti")
+        self.chk_auto_frame.setToolTip("SWEREF 99 / EUREF-FIN ↔ ITRF2020")
+        opt_row1.addLayout(self._field("Radat & Ionosfääri", self.cmb_products))
+        opt_row1.addLayout(self._field("Atmosfäärimalli", self.cmb_atmo))
+        opt_row1.addLayout(self._field("Konstellaatiot", self.cmb_sys))
+        opt_row1.addLayout(self._field("Taajuudet", self.cmb_freq))
+        rl.addLayout(opt_row1)
+
+        opt_row2 = QHBoxLayout()
+        opt_row2.setSpacing(8)
+        opt_row2.addLayout(self._field("Tila", self.cmb_posmode))
+        opt_row2.addLayout(self._field("Ytimet", self.cmb_cores))
+        opt_row2.addLayout(self._field("Maski (°)", self.ed_mask))
+        opt_row2.addLayout(self._field("Lisäkorkeus (m)", self.ed_extra_dh))
+        opt_row2.addStretch(1)
+        rl.addLayout(opt_row2)
 
         help_row = QHBoxLayout()
         self.lbl_atmo_help = QLabel()
@@ -8688,38 +8929,44 @@ class PpkStudioWindow(QMainWindow):
         rl.addLayout(help_row)
         self.cmb_atmo.currentTextChanged.connect(self._update_atmo_help_labels)
 
-        self.chk_vmf3 = QCheckBox("Käytä VMF3/V3GR-säämallia (ECMWF + gradientit)")
+        self.chk_vmf3 = QCheckBox("VMF3/V3GR-säämalli (ECMWF + gradientit)")
         self.chk_vmf3.setToolTip(
             "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (todellinen ZHD + ZWD + N/E-gradientit 6 h välein) ja korvaa vakioilmakehän. Erittäin hyödyllinen >40–300+ km väleillä."
         )
         self.chk_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
-        chk_row = QHBoxLayout()
-        chk_row.addWidget(self.chk_delta_h)
-        chk_row.addWidget(self.chk_auto_frame)
-        chk_row.addWidget(self.chk_vmf3)
+        chk_row1 = QHBoxLayout()
+        chk_row1.addWidget(self.chk_delta_h)
+        chk_row1.addWidget(self.chk_auto_frame)
+        chk_row1.addStretch(1)
+        rl.addLayout(chk_row1)
+
+        chk_row2 = QHBoxLayout()
+        chk_row2.addWidget(self.chk_vmf3)
         self.chk_otl = QCheckBox("Merivuorovesi (OTL / FES2014b)")
         self.chk_otl.setToolTip(
             "Valinnainen: lataa EPNCB EPN_FES2014b.BLQ-kertoimet ja ottaa käyttöön solid+otl-vuorovesikorjauksen (tarkka EPN-asemille, interpoloitu lähimmistä 500 km sisällä)."
         )
         self.chk_otl.toggled.connect(lambda c: self._on_toggle_otl(c))
-        chk_row.addWidget(self.chk_otl)
-        chk_row.addStretch(1)
-        self.btn_sci_toggle = QPushButton("▸ Tieteelliset lisäkorjaukset (< 1 mm)")
+        chk_row2.addWidget(self.chk_otl)
+        chk_row2.addStretch(1)
+        self.btn_sci_toggle = QPushButton("▸ Tieteelliset (< 1 mm)")
         self.btn_sci_toggle.setCheckable(True)
         self.btn_sci_toggle.setToolTip("Näytä/piilota harvoin tarvittavat < 1 mm korjaukset (pole tide, I2, phase windup).")
         self.btn_sci_toggle.toggled.connect(lambda c: self._on_toggle_sci_panel(c))
-        chk_row.addWidget(self.btn_sci_toggle)
-        rl.addLayout(chk_row)
+        chk_row2.addWidget(self.btn_sci_toggle)
+        rl.addLayout(chk_row2)
 
         self.sci_panel = QWidget()
-        sci_row = QHBoxLayout(self.sci_panel)
-        sci_row.setContentsMargins(12, 2, 0, 2)
-        self.chk_spole = QCheckBox("Napavuorovesi (pole tide / ERP)")
+        sci_wrap = QVBoxLayout(self.sci_panel)
+        sci_wrap.setContentsMargins(12, 2, 0, 2)
+        sci_wrap.setSpacing(2)
+        sci_row = QHBoxLayout()
+        self.chk_spole = QCheckBox("Napavuorovesi (ERP)")
         self.chk_spole.setToolTip(
             "Lataa automaattisesti IGS Rapid/Final ERP-tiedoston ja ottaa käyttöön pole tide (spole) -korjauksen (< 1 mm)."
         )
         self.chk_spole.toggled.connect(lambda c: self._on_toggle_spole(c))
-        self.chk_iono2 = QCheckBox("2. kertaluvun ionosfääri (I2, IONEX + IGRF)")
+        self.chk_iono2 = QCheckBox("2. kert. ionosfääri (I2)")
         self.chk_iono2.setToolTip(
             "Esikorjaa RINEX 3.x -havainnot IGRF-14 + IONEX GIM -mallilla (1/f³-termi). Hyöty lähinnä kesällä/korkeassa TEC:ssä."
         )
@@ -8732,17 +8979,19 @@ class PpkStudioWindow(QMainWindow):
         sci_row.addWidget(self.chk_spole)
         sci_row.addWidget(self.chk_iono2)
         sci_row.addWidget(self.chk_phw)
+        sci_row.addStretch(1)
+        sci_wrap.addLayout(sci_row)
         lbl_sci_note = QLabel("Suomen talvessa vaikutus < 1 mm (pidä normaalisti pois päältä).")
         lbl_sci_note.setObjectName("Muted")
-        sci_row.addWidget(lbl_sci_note)
-        sci_row.addStretch(1)
+        lbl_sci_note.setWordWrap(True)
+        sci_wrap.addWidget(lbl_sci_note)
         self.sci_panel.setVisible(False)
         rl.addWidget(self.sci_panel)
 
         l1l2_row = QHBoxLayout()
-        self.chk_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
+        self.chk_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (roverin .atx)")
         self.chk_l1l2_avg.setToolTip(
-            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin (.atx:stä, esim. −12.90 mm custom_rover.atx:stä) "
+            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin valitusta .atx-tiedostosta (esim. custom_rover.atx) "
             "vieraita L1+L2-rovereita varten.\n"
             "• ÄLÄ käytä dual-freq-tilaa ilman antennikalibrointia (~+40 mm korkeusvirhe).\n"
             "• Lyhyellä (< 15 km) brdc-ajolla ilman kalibrointia tulos on jo L1+L2-keskiarvo, jolloin ohjelma ei tee lisäsiirtoa."
@@ -8786,11 +9035,18 @@ class PpkStudioWindow(QMainWindow):
         self.btn_solve.setObjectName("PrimaryBtn")
         self.btn_solve.setMinimumHeight(38)
         self.btn_solve.clicked.connect(self._on_solve_ppk)
+        self.btn_stop = QPushButton("■ Pysäytä")
+        self.btn_stop.setObjectName("DangerBtn")
+        self.btn_stop.setMinimumHeight(38)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setToolTip("Pysäyttää käynnissä olevan laskennan ja poistaa sen luomat tiedostot")
+        self.btn_stop.clicked.connect(self._on_stop_ppk)
         self.btn_open_job = QPushButton("Avaa tuloskansio")
         self.btn_open_job.clicked.connect(lambda: self._open_folder(self.last_job_dir or str(WORK_DIR / "jobs")))
-        self.btn_go_cycles = QPushButton("📊 Syklianalyysi (15/30/60 min)")
+        self.btn_go_cycles = QPushButton("📊 Syklianalyysi")
         self.btn_go_cycles.clicked.connect(lambda: self._switch_page(2))
         act_row.addWidget(self.btn_solve)
+        act_row.addWidget(self.btn_stop)
         act_row.addWidget(self.btn_go_cycles)
         act_row.addWidget(self.btn_open_job)
         act_row.addStretch(1)
@@ -9126,24 +9382,25 @@ class PpkStudioWindow(QMainWindow):
         bkl.setContentsMargins(6, 10, 6, 6)
         bkl.setSpacing(8)
         bk_top = QHBoxLayout()
+        bk_top.setSpacing(6)
         self.cmb_mb_bkg_net = NoWheelComboBox()
         self.cmb_mb_bkg_net.addItems(["EUREF", "IGS"])
-        self.cmb_mb_bkg_net.setFixedWidth(84)
+        self.cmb_mb_bkg_net.setFixedWidth(78)
         self.ed_mb_bkg_cc = QLineEdit("NOR,FIN,SWE,DNK")
-        self.ed_mb_bkg_cc.setFixedWidth(165)
+        self.ed_mb_bkg_cc.setFixedWidth(135)
         self.ed_mb_bkg_cc.setPlaceholderText("kaikki")
         self.ed_mb_bkg_cc.setToolTip("Pilkuilla erotetut 3-kirjaimiset maakoodit (esim. NOR,FIN,SWE,DNK,EST,ISL) tai tyhjä = kaikki")
         self.ed_mb_bkg_min_km = QLineEdit("0")
-        self.ed_mb_bkg_min_km.setFixedWidth(58)
+        self.ed_mb_bkg_min_km.setFixedWidth(52)
         self.ed_mb_bkg_max_km = QLineEdit("800")
-        self.ed_mb_bkg_max_km.setFixedWidth(64)
+        self.ed_mb_bkg_max_km.setFixedWidth(58)
         self.ed_mb_bkg_year = QLineEdit(str(dt.datetime.now(dt.timezone.utc).year))
-        self.ed_mb_bkg_year.setFixedWidth(64)
+        self.ed_mb_bkg_year.setFixedWidth(58)
         self.ed_mb_bkg_doy = QLineEdit()
-        self.ed_mb_bkg_doy.setFixedWidth(54)
+        self.ed_mb_bkg_doy.setFixedWidth(48)
         self.ed_mb_bkg_doy.setPlaceholderText("auto")
         self.btn_mb_bkg_list = QPushButton("🔍 Hae && lajittele")
-        self.btn_mb_bkg_list.setToolTip("Hakee BKG:n (igs.bkg.bund.de) ilmaiset EUREF/IGS-asemat ilman kirjautumista ja lajittelee ne etäisyyden mukaan")
+        self.btn_mb_bkg_list.setToolTip("Hakee BKG/BEV:n ilmaiset EUREF/IGS-asemat ilman kirjautumista ja lajittelee ne etäisyyden mukaan")
         self.btn_mb_bkg_list.clicked.connect(self._on_mb_bkg_stations)
         self.btn_mb_bkg_range = QPushButton("☑ Valitse väli (km)")
         self.btn_mb_bkg_range.clicked.connect(self._apply_mb_bkg_range)
@@ -9155,11 +9412,14 @@ class PpkStudioWindow(QMainWindow):
         bk_top.addLayout(self._field("Max km", self.ed_mb_bkg_max_km))
         bk_top.addLayout(self._field("Vuosi", self.ed_mb_bkg_year))
         bk_top.addLayout(self._field("DOY", self.ed_mb_bkg_doy))
-        bk_top.addWidget(self.btn_mb_bkg_list)
-        bk_top.addWidget(self.btn_mb_bkg_range)
-        bk_top.addWidget(self.btn_mb_bkg_none)
         bk_top.addStretch(1)
         bkl.addLayout(bk_top)
+        bk_btns = QHBoxLayout()
+        bk_btns.addWidget(self.btn_mb_bkg_list)
+        bk_btns.addWidget(self.btn_mb_bkg_range)
+        bk_btns.addWidget(self.btn_mb_bkg_none)
+        bk_btns.addStretch(1)
+        bkl.addLayout(bk_btns)
 
         self.lst_mb_bkg = QListWidget()
         self.lst_mb_bkg.setMaximumHeight(135)
@@ -9180,21 +9440,26 @@ class PpkStudioWindow(QMainWindow):
 
         il.addWidget(mb_src_tabs)
 
+        list_wrap = QVBoxLayout()
+        list_wrap.setSpacing(4)
+        lbl_st_hdr = QLabel("Tukiasemat & asemakohtaiset parametrit ('<Oletus>' käyttää yleisasetuksia):")
+        lbl_st_hdr.setWordWrap(True)
+        list_wrap.addWidget(lbl_st_hdr)
         list_hdr = QHBoxLayout()
-        list_hdr.addWidget(QLabel("Tukiasemat & asemakohtaiset parametrit ('<Oletus>' käyttää yläpuolen yleisasetuksia):"))
         b_copy_defs = QPushButton("📋 Kopioi yleisasetukset riveille")
         b_copy_defs.setToolTip("Kopioi yllä valitut yleisasetukset jokaiselle tukiasemariville erikseen muokattavaksi")
         b_copy_defs.clicked.connect(self._copy_mb_defaults_to_rows)
         b_reset_defs = QPushButton("↺ Palauta <Oletus>")
         b_reset_defs.setToolTip("Palauttaa kaikkien asemien parametrit käyttämään yllä olevia yleisasetuksia")
         b_reset_defs.clicked.connect(self._reset_mb_rows_to_default)
-        b_clr_zips = QPushButton("Tyhjennä tukiasemalista")
+        b_clr_zips = QPushButton("Tyhjennä lista")
         b_clr_zips.clicked.connect(self._clear_mb_station_rows)
-        list_hdr.addStretch(1)
         list_hdr.addWidget(b_copy_defs)
         list_hdr.addWidget(b_reset_defs)
         list_hdr.addWidget(b_clr_zips)
-        il.addLayout(list_hdr)
+        list_hdr.addStretch(1)
+        list_wrap.addLayout(list_hdr)
+        il.addLayout(list_wrap)
 
         self.tbl_mb_stations = QTableWidget(0, 11)
         self.tbl_mb_stations.setHorizontalHeaderLabels(
@@ -9233,8 +9498,8 @@ class PpkStudioWindow(QMainWindow):
         preset_row.addWidget(self.lbl_mb_preset_hint, 1)
         il.addLayout(preset_row)
 
-        opt_row = QHBoxLayout()
-        opt_row.setSpacing(10)
+        opt_row1 = QHBoxLayout()
+        opt_row1.setSpacing(8)
         self.cmb_mb_weight = NoWheelComboBox()
         self.cmb_mb_weight.addItems(
             [
@@ -9272,6 +9537,7 @@ class PpkStudioWindow(QMainWindow):
         self.cmb_mb_posmode = NoWheelComboBox()
         self.cmb_mb_posmode.addItems(["static", "kinematic"])
         self.ed_mb_min_fix = QLineEdit("30")
+        self.ed_mb_min_fix.setFixedWidth(56)
         self.cmb_mb_out_frame = NoWheelComboBox()
         self.cmb_mb_out_frame.addItems(
             [
@@ -9284,17 +9550,21 @@ class PpkStudioWindow(QMainWindow):
             ]
         )
         self.ed_mb_tr = QLineEdit()
-        self.ed_mb_tr.setPlaceholderText("auto nimestä YYYYMMDD tai YYYY/MM/DD HH:MM:SS")
-        opt_row.addLayout(self._field("Painotusmenetelmä", self.cmb_mb_weight))
-        opt_row.addLayout(self._field("Radat & Ionosfääri", self.cmb_mb_products))
-        opt_row.addLayout(self._field("Atmosfäärimalli", self.cmb_mb_atmo))
-        opt_row.addLayout(self._field("Taajuudet", self.cmb_mb_freq))
-        opt_row.addLayout(self._field("Konstellaatiot", self.cmb_mb_sys))
-        opt_row.addLayout(self._field("Tila", self.cmb_mb_posmode))
-        opt_row.addLayout(self._field("Tulostuskehys", self.cmb_mb_out_frame))
-        opt_row.addLayout(self._field("Min FIX-%", self.ed_mb_min_fix))
-        opt_row.addLayout(self._field("RTCM3-aika (-tr)", self.ed_mb_tr))
-        il.addLayout(opt_row)
+        self.ed_mb_tr.setPlaceholderText("auto nimestä YYYYMMDD")
+        opt_row1.addLayout(self._field("Painotus", self.cmb_mb_weight))
+        opt_row1.addLayout(self._field("Radat & Ionosfääri", self.cmb_mb_products))
+        opt_row1.addLayout(self._field("Atmosfäärimalli", self.cmb_mb_atmo))
+        il.addLayout(opt_row1)
+
+        opt_row2 = QHBoxLayout()
+        opt_row2.setSpacing(8)
+        opt_row2.addLayout(self._field("Taajuudet", self.cmb_mb_freq))
+        opt_row2.addLayout(self._field("Konstellaatiot", self.cmb_mb_sys))
+        opt_row2.addLayout(self._field("Tila", self.cmb_mb_posmode))
+        opt_row2.addLayout(self._field("Tulostuskehys", self.cmb_mb_out_frame))
+        opt_row2.addLayout(self._field("Min FIX-%", self.ed_mb_min_fix))
+        opt_row2.addLayout(self._field("RTCM3-aika (-tr)", self.ed_mb_tr))
+        il.addLayout(opt_row2)
 
         mb_help_row = QHBoxLayout()
         self.lbl_mb_atmo_help = QLabel()
@@ -9355,15 +9625,17 @@ class PpkStudioWindow(QMainWindow):
         il.addLayout(mb_opt2_row)
 
         self.mb_sci_panel = QWidget()
-        mb_sci_lay = QHBoxLayout(self.mb_sci_panel)
-        mb_sci_lay.setContentsMargins(12, 2, 0, 2)
-        self.chk_mb_spole = QCheckBox("Napavuorovesi (pole tide / ERP)")
+        mb_sci_wrap = QVBoxLayout(self.mb_sci_panel)
+        mb_sci_wrap.setContentsMargins(12, 2, 0, 2)
+        mb_sci_wrap.setSpacing(2)
+        mb_sci_lay = QHBoxLayout()
+        self.chk_mb_spole = QCheckBox("Napavuorovesi (ERP)")
         self.chk_mb_spole.setToolTip(
             "Lataa automaattisesti IGS Rapid/Final ERP-tiedoston ja ottaa käyttöön pole tide (spole) -korjauksen (< 1 mm)."
         )
         self.chk_mb_spole.toggled.connect(lambda c: self._on_toggle_spole(c))
         mb_sci_lay.addWidget(self.chk_mb_spole)
-        self.chk_mb_iono2 = QCheckBox("2. kertaluvun ionosfääri (I2)")
+        self.chk_mb_iono2 = QCheckBox("2. kert. ionosfääri (I2)")
         self.chk_mb_iono2.setToolTip(
             "Esikorjaa RINEX 3.x -havainnot IGRF-14 + IONEX GIM -mallilla (1/f³-termi). Hyöty lähinnä kesällä/korkeassa TEC:ssä."
         )
@@ -9375,17 +9647,19 @@ class PpkStudioWindow(QMainWindow):
         )
         self.chk_mb_phw.toggled.connect(lambda c: self._on_toggle_phw(c))
         mb_sci_lay.addWidget(self.chk_mb_phw)
+        mb_sci_lay.addStretch(1)
+        mb_sci_wrap.addLayout(mb_sci_lay)
         lbl_mb_sci_note = QLabel("Suomen talvessa vaikutus < 1 mm (pidä normaalisti pois päältä).")
         lbl_mb_sci_note.setObjectName("Muted")
-        mb_sci_lay.addWidget(lbl_mb_sci_note)
-        mb_sci_lay.addStretch(1)
+        lbl_mb_sci_note.setWordWrap(True)
+        mb_sci_wrap.addWidget(lbl_mb_sci_note)
         self.mb_sci_panel.setVisible(False)
         il.addWidget(self.mb_sci_panel)
 
         mb_l1l2_row = QHBoxLayout()
-        self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (ADVNULLANTENNA)")
+        self.chk_mb_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (roverin .atx)")
         self.chk_mb_l1l2_avg.setToolTip(
-            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin (.atx:stä, esim. −12.90 mm custom_rover.atx:stä) "
+            "Siirtää korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin valitusta .atx-tiedostosta (esim. custom_rover.atx) "
             "vieraita L1+L2-rovereita varten.\n"
             "• ÄLÄ käytä dual-freq-tilaa ilman antennikalibrointia (~+40 mm korkeusvirhe).\n"
             "• Lyhyellä (< 15 km) brdc-ajolla ilman kalibrointia tulos on jo L1+L2-keskiarvo, jolloin ohjelma ei tee lisäsiirtoa."
@@ -9403,9 +9677,16 @@ class PpkStudioWindow(QMainWindow):
         self.btn_mb_solve.setObjectName("PrimaryBtn")
         self.btn_mb_solve.setMinimumHeight(38)
         self.btn_mb_solve.clicked.connect(self._on_solve_multibase)
+        self.btn_mb_stop = QPushButton("■ Pysäytä")
+        self.btn_mb_stop.setObjectName("DangerBtn")
+        self.btn_mb_stop.setMinimumHeight(38)
+        self.btn_mb_stop.setEnabled(False)
+        self.btn_mb_stop.setToolTip("Pysäyttää käynnissä olevan verkkolaskennan ja poistaa sen luomat tiedostot")
+        self.btn_mb_stop.clicked.connect(self._on_stop_multibase)
         self.btn_mb_open = QPushButton("Avaa tuloskansio")
         self.btn_mb_open.clicked.connect(lambda: self._open_folder(self.last_mb_dir or str(WORK_DIR / "jobs")))
         act_row.addWidget(self.btn_mb_solve)
+        act_row.addWidget(self.btn_mb_stop)
         act_row.addWidget(self.btn_mb_open)
         act_row.addStretch(1)
         il.addLayout(act_row)
@@ -9597,6 +9878,8 @@ class PpkStudioWindow(QMainWindow):
                 self._update_base_summary()
         if c.get("rover_path") and pathlib.Path(c["rover_path"]).is_file():
             self._refresh_rover_header()
+        if c.get("mb_rover_path") and pathlib.Path(c["mb_rover_path"]).is_file():
+            self._refresh_mb_rover_header()
         self._update_sci_toggle_labels()
         self._update_atmo_help_labels()
 
@@ -10315,6 +10598,7 @@ class PpkStudioWindow(QMainWindow):
         if not rp.is_file():
             self.rover_hdr = {}
             self._refresh_overlap_status()
+            self._update_l1l2_hints()
             return
         tr_hint = self.ed_tr.text().strip()
         if not tr_hint and rp.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
@@ -10324,8 +10608,27 @@ class PpkStudioWindow(QMainWindow):
         self.lbl_overlap.setText("Tarkistetaan Rover-tiedoston aikaväliä...")
         self._run_bg(
             lambda: inspect_gnss_file(rp, tr_hint),
-            lambda hdr: (setattr(self, "rover_hdr", hdr), self._refresh_overlap_status()),
-            lambda _err: self._refresh_overlap_status(),
+            lambda hdr: (setattr(self, "rover_hdr", hdr), self._refresh_overlap_status(), self._update_l1l2_hints()),
+            lambda _err: (self._refresh_overlap_status(), self._update_l1l2_hints()),
+        )
+
+    def _refresh_mb_rover_header(self) -> None:
+        if not hasattr(self, "ed_mb_rover"):
+            return
+        rp = pathlib.Path(self.ed_mb_rover.text().strip())
+        if not rp.is_file():
+            self.mb_rover_hdr = {}
+            self._update_l1l2_hints()
+            return
+        tr_hint = ""
+        if rp.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
+            m_d = re.search(r"(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", rp.stem)
+            if m_d:
+                tr_hint = f"{m_d.group(1)}/{m_d.group(2)}/{m_d.group(3)} 12:00:00"
+        self._run_bg(
+            lambda: inspect_gnss_file(rp, tr_hint),
+            lambda hdr: (setattr(self, "mb_rover_hdr", hdr), self._update_l1l2_hints()),
+            lambda _err: (setattr(self, "mb_rover_hdr", {}), self._update_l1l2_hints()),
         )
 
     def _header_baseline_km(self) -> Optional[float]:
@@ -10500,11 +10803,11 @@ class PpkStudioWindow(QMainWindow):
         if not hasattr(self, "chk_l1l2_avg") or not hasattr(self, "lbl_l1l2_hint"):
             return
         enabled = self.chk_l1l2_avg.isChecked()
-        pairs = [(self.lbl_l1l2_hint, self.cmb_atmo)]
+        pairs = [(self.lbl_l1l2_hint, self.cmb_atmo, getattr(self, "rover_hdr", None) or {})]
         if hasattr(self, "lbl_mb_l1l2_hint") and hasattr(self, "cmb_mb_atmo"):
-            pairs.append((self.lbl_mb_l1l2_hint, self.cmb_mb_atmo))
+            pairs.append((self.lbl_mb_l1l2_hint, self.cmb_mb_atmo, getattr(self, "mb_rover_hdr", None) or {}))
         if not enabled:
-            for lbl, _ in pairs:
+            for lbl, _, _ in pairs:
                 lbl.setVisible(False)
                 lbl.setText("")
             return
@@ -10512,14 +10815,14 @@ class PpkStudioWindow(QMainWindow):
         use_atx = self.chk_use_atx.isChecked()
         atx_raw = self.ed_atx_path.text().strip()
         atx_file = atx_raw if (use_atx and atx_raw and pathlib.Path(atx_raw).expanduser().is_file()) else (find_antenna_atx(None) if use_atx else None)
-        rov_ant = re.sub(r"[\s\"]+", " ", str((self.rover_hdr or {}).get("antenna") or "")).strip() if hasattr(self, "rover_hdr") else ""
-        if not rov_ant or rov_ant == "*":
-            rov_ant = "ADVNULLANTENNA"
-        pco_map = get_antenna_pco_neu_m(rov_ant, atx_file) if atx_file else {}
-        has_g12 = "G01" in pco_map and "G02" in pco_map
         atx_name = pathlib.Path(atx_file).name if atx_file else "-"
 
-        for lbl, cmb in pairs:
+        for lbl, cmb, hdr in pairs:
+            rov_ant = re.sub(r"[\s\"]+", " ", str(hdr.get("antenna") or "")).strip()
+            if not rov_ant or rov_ant == "*":
+                rov_ant = "ADVNULLANTENNA"
+            pco_map = get_antenna_pco_neu_m(rov_ant, atx_file) if atx_file else {}
+            has_g12 = "G01" in pco_map and "G02" in pco_map
             atmo_txt = cmb.currentText()
             if has_g12:
                 du_mm = 0.5 * (pco_map["G01"][2] + pco_map["G02"][2]) * 1000.0
@@ -10679,11 +10982,25 @@ class PpkStudioWindow(QMainWindow):
 
         self._run_bg(lambda emit=None: calibrate_rover_l1_l2_atx(params, emit), ok, err, on_log=on_log)
 
+    def _on_stop_ppk(self) -> None:
+        tok = self._ppk_cancel
+        if tok is None or tok.is_cancelled():
+            return
+        self.btn_stop.setEnabled(False)
+        tc = self.txt_ppk_log.textCursor()
+        tc.movePosition(tc.MoveOperation.End)
+        tc.insertText("\n[Pysäytys] Pysäytetään laskenta ja poistetaan väliaikaiset tiedostot...\n")
+        self.txt_ppk_log.setTextCursor(tc)
+        tok.cancel()
+
     def _on_solve_ppk(self) -> None:
         self._save_ui_to_config()
         params = self._collect_ppk_params()
         sig = self._params_sig(params)
+        token = _CancelToken()
+        self._ppk_cancel = token
         self.btn_solve.setEnabled(False)
+        self.btn_stop.setEnabled(True)
         self.pbar.setVisible(True)
         self.txt_ppk_log.setPlainText("Käynnistetään staattinen PPK-laskenta (RTKLIB)...")
 
@@ -10700,7 +11017,9 @@ class PpkStudioWindow(QMainWindow):
             _append_log(line)
 
         def ok(res: Dict[str, Any]) -> None:
+            self._ppk_cancel = None
             self.btn_solve.setEnabled(True)
+            self.btn_stop.setEnabled(False)
             self.pbar.setVisible(False)
             self.last_job_dir = res["job_dir"]
             self._last_ppk_result = res
@@ -10781,19 +11100,34 @@ class PpkStudioWindow(QMainWindow):
             )
             self.txt_ppk_log.setPlainText("\n".join(lines))
 
-        def err(msg: str) -> None:
+        def cancel(msg: str) -> None:
+            removed = token.cleanup_job_dirs()
+            if self.last_job_dir and self.last_job_dir in removed:
+                self.last_job_dir = None
+            self._ppk_cancel = None
             self.btn_solve.setEnabled(True)
+            self.btn_stop.setEnabled(False)
+            self.pbar.setVisible(False)
+            note = f"\n■ {msg}"
+            if removed:
+                note += "\nPoistettu työkansio: " + ", ".join(removed)
+            _append_log(note)
+
+        def err(msg: str) -> None:
+            if token.is_cancelled():
+                cancel("Laskenta pysäytettiin käyttäjän toimesta.")
+                return
+            self._ppk_cancel = None
+            self.btn_solve.setEnabled(True)
+            self.btn_stop.setEnabled(False)
             self.pbar.setVisible(False)
             _append_log(f"\nVIRHE:\n{msg}")
             QMessageBox.warning(self, APP_TITLE, msg)
 
-        def cancel(msg: str) -> None:
-            self.btn_solve.setEnabled(True)
-            self.pbar.setVisible(False)
-            _append_log(f"\n{msg}")
-
         self._run_bg(
-            lambda log_fn, gate: run_ppk_job(dict(params, _confirm_gate=gate), log_cb=log_fn),
+            lambda log_fn, gate: run_ppk_job(
+                dict(params, _confirm_gate=gate, _cancel_token=token), log_cb=log_fn
+            ),
             ok,
             err,
             on_log=on_log,
@@ -11158,6 +11492,7 @@ class PpkStudioWindow(QMainWindow):
             self.ed_mb_year.setText(str(d.year))
             self.ed_mb_doy.setText(f"{d.timetuple().tm_yday:03d}")
         self._save_ui_to_config()
+        self._refresh_mb_rover_header()
 
     def _mb_swepos_bounds(self) -> Tuple[float, float]:
         try:
@@ -11714,6 +12049,17 @@ class PpkStudioWindow(QMainWindow):
         if added:
             self._save_ui_to_config()
 
+    def _on_stop_multibase(self) -> None:
+        tok = self._mb_cancel
+        if tok is None or tok.is_cancelled():
+            return
+        self.btn_mb_stop.setEnabled(False)
+        tc = self.txt_mb_log.textCursor()
+        tc.movePosition(tc.MoveOperation.End)
+        tc.insertText("\n[Pysäytys] Pysäytetään verkkolaskenta ja poistetaan väliaikaiset tiedostot...\n")
+        self.txt_mb_log.setTextCursor(tc)
+        tok.cancel()
+
     def _on_solve_multibase(self) -> None:
         self._save_ui_to_config()
         station_configs = self._get_mb_station_configs()
@@ -11749,7 +12095,10 @@ class PpkStudioWindow(QMainWindow):
             "use_atx": self.chk_mb_use_atx.isChecked(),
             "atx_path": self.ed_mb_atx_path.text().strip() if self.chk_mb_use_atx.isChecked() else "",
         }
+        token = _CancelToken()
+        self._mb_cancel = token
         self.btn_mb_solve.setEnabled(False)
+        self.btn_mb_stop.setEnabled(True)
         self.mb_pbar.setVisible(True)
         self.txt_mb_log.setPlainText("Käynnistetään monen tukiaseman verkkopainotus...")
 
@@ -11763,7 +12112,9 @@ class PpkStudioWindow(QMainWindow):
                 sb.setValue(sb.maximum())
 
         def ok(res: Dict[str, Any]) -> None:
+            self._mb_cancel = None
             self.btn_mb_solve.setEnabled(True)
+            self.btn_mb_stop.setEnabled(False)
             self.mb_pbar.setVisible(False)
             self.last_mb_dir = res["job_dir"]
             s = res["solution"]
@@ -11804,18 +12155,33 @@ class PpkStudioWindow(QMainWindow):
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     self.tbl_mb.setItem(r_idx, c_idx, item)
 
-        def err(msg: str) -> None:
+        def cancel(msg: str) -> None:
+            removed = token.cleanup_job_dirs()
+            if getattr(self, "last_mb_dir", None) in removed:
+                self.last_mb_dir = None
+            self._mb_cancel = None
             self.btn_mb_solve.setEnabled(True)
+            self.btn_mb_stop.setEnabled(False)
+            self.mb_pbar.setVisible(False)
+            note = f"\n■ {msg}"
+            if removed:
+                note += "\nPoistettu työkansio: " + ", ".join(removed)
+            on_log(note)
+
+        def err(msg: str) -> None:
+            if token.is_cancelled():
+                cancel("Verkkolaskenta pysäytettiin käyttäjän toimesta.")
+                return
+            self._mb_cancel = None
+            self.btn_mb_solve.setEnabled(True)
+            self.btn_mb_stop.setEnabled(False)
             self.mb_pbar.setVisible(False)
             QMessageBox.critical(self, APP_TITLE, f"Verkkopainotus epäonnistui:\n{msg}")
 
-        def cancel(msg: str) -> None:
-            self.btn_mb_solve.setEnabled(True)
-            self.mb_pbar.setVisible(False)
-            on_log(f"\n{msg}")
-
         self._run_bg(
-            lambda emit, gate: run_multibase_network_job(dict(params, _confirm_gate=gate), emit),
+            lambda emit, gate: run_multibase_network_job(
+                dict(params, _confirm_gate=gate, _cancel_token=token), emit
+            ),
             ok,
             err,
             on_log=on_log,

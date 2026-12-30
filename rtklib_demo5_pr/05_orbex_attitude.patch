@@ -1,0 +1,363 @@
+diff --git a/src/postpos.c b/src/postpos.c
+--- a/src/postpos.c
++++ b/src/postpos.c
+@@ -693,6 +693,12 @@
+         if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
+         readrnxc(infile[i],nav);
+     }
++    /* read precise satellite attitude files (ORBEX) */
++    nav->patt=NULL; nav->natt=nav->nattmax=0;
++    for (i=0;i<n;i++) {
++        if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
++        readpatt(infile[i],nav,0);
++    }
+     /* read sbas message files */
+     for (i=0;i<n;i++) {
+         if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
+@@ -720,6 +726,7 @@
+ 
+     free(nav->peph); nav->peph=NULL; nav->ne=nav->nemax=0;
+     free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
++    free(nav->patt); nav->patt=NULL; nav->natt=nav->nattmax=0;
+     free(sbs->msgs); sbs->msgs=NULL; sbs->n =sbs->nmax =0;
+     for (i=0;i<nav->nt;i++) {
+         free(nav->tec[i].data);
+diff --git a/src/preceph.c b/src/preceph.c
+--- a/src/preceph.c
++++ b/src/preceph.c
+@@ -351,6 +351,250 @@
+     /* combine precise ephemeris */
+     if (nav->ne>0) combpeph(nav,opt);
+ }
++/* add precise satellite attitude epoch (ORBEX) ------------------------------*/
++static int addpatt(nav_t *nav, const patt_t *patt)
++{
++    patt_t *tmp;
++    int nmax;
++    if (nav->natt>=nav->nattmax) {
++        nmax=nav->nattmax?nav->nattmax*2:256;
++        if (!(tmp=(patt_t *)realloc(nav->patt,sizeof(patt_t)*nmax))) {
++            trace(1,"addpatt: malloc error n=%d\n",nmax);
++            free(nav->patt); nav->patt=NULL; nav->natt=nav->nattmax=0;
++            return 0;
++        }
++        nav->patt=tmp;
++        nav->nattmax=nmax;
++    }
++    nav->patt[nav->natt++]=*patt;
++    return 1;
++}
++/* read ORBEX body -----------------------------------------------------------*/
++static int readattb(FILE *fp, int index, nav_t *nav)
++{
++    char buff[1024],id[8]="",val[64]="";
++    patt_t *patt;
++    gtime_t t={0};
++    double ep[6],q[4],nrm;
++    int sec=0,has_ep=0,is_utc=0,frame_ok=1,nq,sat,k,ok=1,nread=0;
++
++    if (!fgets(buff,sizeof(buff),fp)||strncmp(buff,"%=ORBEX",7)!=0) {
++        trace(3,"readattb: not an ORBEX file\n");
++        return 0;
++    }
++    if (!(patt=(patt_t *)calloc(1,sizeof(patt_t)))) return 0;
++
++    while (fgets(buff,sizeof(buff),fp)) {
++        if (buff[0]=='*'||buff[0]=='\r'||buff[0]=='\n'||buff[0]=='\0') continue;
++        if (!strncmp(buff,"+FILE/DESCRIPTION",17)) {sec=1; continue;}
++        if (!strncmp(buff,"-FILE/DESCRIPTION",17)) {sec=0; continue;}
++        if (!strncmp(buff,"+EPHEMERIS/DATA",15))   {sec=2; continue;}
++        if (!strncmp(buff,"-EPHEMERIS/DATA",15)) {
++            if (has_ep&&frame_ok) {
++                if (!addpatt(nav,patt)) {ok=0; break;}
++                nread++;
++            }
++            has_ep=0; sec=0; continue;
++        }
++        if (sec==1) {
++            if (!strncmp(buff," TIME_SYSTEM",12)) {
++                if (sscanf(buff+12,"%63s",val)==1) {
++                    if (!strcmp(val,"UTC")) is_utc=1;
++                    else if (!strcmp(val,"GPS")||!strcmp(val,"GPST")) is_utc=0;
++                    else {
++                        trace(2,"readattb: unsupported TIME_SYSTEM %s\n",val);
++                        ok=0; break;
++                    }
++                }
++            }
++            else if (!strncmp(buff," FRAME_TYPE",11)) {
++                if (sscanf(buff+11,"%63s",val)==1&&strcmp(val,"ECEF")!=0) {
++                    trace(2,"readattb: unsupported FRAME_TYPE %s (need ECEF)\n",val);
++                    frame_ok=0;
++                }
++            }
++        }
++        else if (sec==2&&frame_ok) {
++            if (buff[0]=='#'&&buff[1]=='#') {
++                if (has_ep) {
++                    if (!addpatt(nav,patt)) {ok=0; break;}
++                    nread++;
++                }
++                memset(patt,0,sizeof(patt_t));
++                has_ep=0;
++                if (sscanf(buff+2,"%lf %lf %lf %lf %lf %lf",
++                           &ep[0],&ep[1],&ep[2],&ep[3],&ep[4],&ep[5])<6) continue;
++                t=epoch2time(ep);
++                if (is_utc) t=utc2gpst(t);
++                patt->time=t;
++                patt->index=index;
++                has_ep=1;
++            }
++            else if (has_ep&&!strncmp(buff," ATT ",5)) {
++                if (sscanf(buff+5,"%7s %d %lf %lf %lf %lf",
++                           id,&nq,&q[0],&q[1],&q[2],&q[3])<6||nq!=4) continue;
++                sat=satid2no(id);
++                if (sat<1||sat>MAXSAT) continue;
++                if (!isfinite(q[0])||!isfinite(q[1])||!isfinite(q[2])||!isfinite(q[3])) continue;
++                nrm=sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
++                if (fabs(nrm-1.0)>1E-3||nrm<=0.0) {
++                    trace(2,"readattb: non-unit quaternion %s norm=%.6f\n",id,nrm);
++                    continue;
++                }
++                for (k=0;k<4;k++) patt->q[sat-1][k]=q[k]/nrm;
++            }
++        }
++    }
++    if (ok&&has_ep&&frame_ok) {
++        if (!addpatt(nav,patt)) ok=0;
++        else nread++;
++    }
++    free(patt);
++    trace(3,"readattb: loaded %d epochs (ok=%d)\n",nread,ok);
++    return ok&&nread>0;
++}
++/* compare precise attitude epochs -------------------------------------------*/
++static int cmppatt(const void *p1, const void *p2)
++{
++    const patt_t *q1=(const patt_t *)p1,*q2=(const patt_t *)p2;
++    double tt=timediff(q1->time,q2->time);
++    if (fabs(tt)>1E-9) return tt<0.0?-1:1;
++    return q1->index-q2->index;
++}
++/* combine and deduplicate precise attitude epochs ---------------------------*/
++static void combpatt(nav_t *nav, int opt)
++{
++    int i,j,k,m;
++    (void)opt;
++    if (nav->natt<2) return;
++    qsort(nav->patt,nav->natt,sizeof(patt_t),cmppatt);
++    for (i=0,j=1;j<nav->natt;j++) {
++        if (fabs(timediff(nav->patt[i].time,nav->patt[j].time))<1E-9) {
++            for (k=0;k<MAXSAT;k++) {
++                if (nav->patt[j].q[k][0]!=0.0||nav->patt[j].q[k][1]!=0.0||
++                    nav->patt[j].q[k][2]!=0.0||nav->patt[j].q[k][3]!=0.0) {
++                    for (m=0;m<4;m++) nav->patt[i].q[k][m]=nav->patt[j].q[k][m];
++                }
++            }
++        }
++        else {
++            nav->patt[++i]=nav->patt[j];
++        }
++    }
++    nav->natt=i+1;
++    trace(4,"combpatt: natt=%d\n",nav->natt);
++}
++/* read ORBEX precise satellite attitude files -------------------------------
++* args   : char   *file       I   ORBEX file (.obx/.OBX, wildcard allowed)
++*          nav_t  *nav        IO  navigation data
++*          int    opt         I   reserved (0)
++* return : none
++*-----------------------------------------------------------------------------*/
++extern void readpatt(const char *file, nav_t *nav, int opt)
++{
++    FILE *fp;
++    char *efiles[MAXEXFILE];
++    int i,j=0,n,succ=0;
++    const char *ext;
++
++    trace(3,"readpatt: file=%s\n",file);
++    for (i=0;i<MAXEXFILE;i++) {
++        if (!(efiles[i]=(char *)malloc(1024))) {
++            for (i--;i>=0;i--) free(efiles[i]);
++            return;
++        }
++    }
++    n=expath(file,efiles,MAXEXFILE);
++    for (i=0;i<n;i++) {
++        if (!(ext=strrchr(efiles[i],'.'))||strlen(ext)!=4||
++            !((ext[1]=='o'||ext[1]=='O')&&(ext[2]=='b'||ext[2]=='B')&&(ext[3]=='x'||ext[3]=='X'))) {
++            continue;
++        }
++        if (!(fp=fopen(efiles[i],"r"))) {
++            trace(2,"readpatt: open error %s\n",efiles[i]);
++            continue;
++        }
++        if (readattb(fp,j++,nav)) succ=1;
++        fclose(fp);
++    }
++    for (i=0;i<MAXEXFILE;i++) free(efiles[i]);
++    if (succ&&nav->natt>0) combpatt(nav,opt);
++}
++/* interpolate ORBEX quaternion and return satellite body axes in ECEF -------
++* args   : gtime_t time       I   time (gpst)
++*          int     sat        I   satellite number (1..MAXSAT)
++*          nav_t  *nav        I   navigation data
++*          double *ex,*ey,*ez O   satellite body unit axes in ECEF
++* return : status (1:ok, 0:unavailable -> caller uses nominal yaw steering)
++*-----------------------------------------------------------------------------*/
++extern int pephatt(gtime_t time, int sat, const nav_t *nav,
++                   double *ex, double *ey, double *ez)
++{
++    double q0[4],q1[4],q[4],dt,u,dot,n0,n1,nq,theta,st,w0,w1;
++    int i=0,j,k,idx;
++
++    if (!nav||!nav->patt||nav->natt<2||sat<1||sat>MAXSAT) return 0;
++    if (timediff(time,nav->patt[0].time)<-MAXDTE||
++        timediff(time,nav->patt[nav->natt-1].time)>MAXDTE) return 0;
++
++    for (j=nav->natt-1;i<j;) {
++        k=(i+j)/2;
++        if (timediff(nav->patt[k].time,time)<0.0) i=k+1; else j=k;
++    }
++    idx=i<=0?0:i-1;
++    if (idx>=nav->natt-1) idx=nav->natt-2;
++
++    dt=timediff(nav->patt[idx+1].time,nav->patt[idx].time);
++    if (dt<=0.0||dt>120.0) return 0;
++    u=timediff(time,nav->patt[idx].time)/dt;
++    if (u<0.0||u>1.0) {
++        if (timediff(time,nav->patt[idx].time)<-MAXDTE||
++            timediff(time,nav->patt[idx+1].time)>MAXDTE) return 0;
++        u=u<0.0?0.0:1.0;
++    }
++
++    for (k=0;k<4;k++) {
++        q0[k]=nav->patt[idx].q[sat-1][k];
++        q1[k]=nav->patt[idx+1].q[sat-1][k];
++    }
++    n0=sqrt(q0[0]*q0[0]+q0[1]*q0[1]+q0[2]*q0[2]+q0[3]*q0[3]);
++    n1=sqrt(q1[0]*q1[0]+q1[1]*q1[1]+q1[2]*q1[2]+q1[3]*q1[3]);
++    if (n0<0.5||n1<0.5) return 0;
++
++    dot=0.0;
++    for (k=0;k<4;k++) dot+=(q0[k]/n0)*(q1[k]/n1);
++    if (dot<0.0) {
++        for (k=0;k<4;k++) q1[k]=-q1[k];
++        dot=-dot;
++    }
++    if (dot>1.0) dot=1.0;
++
++    if (dot>0.999995) {
++        w0=1.0-u; w1=u;
++    }
++    else {
++        theta=acos(dot);
++        st=sin(theta);
++        w0=sin((1.0-u)*theta)/st;
++        w1=sin(u*theta)/st;
++    }
++    for (k=0;k<4;k++) q[k]=w0*(q0[k]/n0)+w1*(q1[k]/n1);
++    nq=sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
++    if (!isfinite(nq)||nq<0.5) return 0;
++    for (k=0;k<4;k++) q[k]/=nq;
++
++    /* ORBEX quaternion transforms ECEF -> body; body axes in ECEF are columns of R(q) */
++    ex[0]=1.0-2.0*(q[2]*q[2]+q[3]*q[3]);
++    ex[1]=2.0*(q[1]*q[2]-q[0]*q[3]);
++    ex[2]=2.0*(q[1]*q[3]+q[0]*q[2]);
++    ey[0]=2.0*(q[1]*q[2]+q[0]*q[3]);
++    ey[1]=1.0-2.0*(q[1]*q[1]+q[3]*q[3]);
++    ey[2]=2.0*(q[2]*q[3]-q[0]*q[1]);
++    ez[0]=2.0*(q[1]*q[3]-q[0]*q[2]);
++    ez[1]=2.0*(q[2]*q[3]+q[0]*q[1]);
++    ez[2]=1.0-2.0*(q[1]*q[1]+q[2]*q[2]);
++    return 1;
++}
+ /* read satellite antenna parameters -------------------------------------------
+ * read satellite antenna parameters
+ * args   : char   *file       I   antenna parameter file
+@@ -748,17 +992,20 @@
+ 
+     dant[0]=dant[1]=dant[2]=0.0;
+ 
+-    /* sun position in ecef */
+-    sunmoonpos(gpst2utc(time),erpv,rsun,NULL,&gmst);
+-
+-    /* unit vectors of satellite fixed coordinates */
+-    for (i=0;i<3;i++) r[i]=-rs[i];
+-    if (!normv3(r,ez)) return;
+-    for (i=0;i<3;i++) r[i]=rsun[i]-rs[i];
+-    if (!normv3(r,es)) return;
+-    cross3(ez,es,r);
+-    if (!normv3(r,ey)) return;
+-    cross3(ey,ez,ex);
++    /* use measured ORBEX attitude when available, else nominal yaw-steering */
++    if (!pephatt(time,sat,nav,ex,ey,ez)) {
++        /* sun position in ecef */
++        sunmoonpos(gpst2utc(time),erpv,rsun,NULL,&gmst);
++
++        /* unit vectors of satellite fixed coordinates */
++        for (i=0;i<3;i++) r[i]=-rs[i];
++        if (!normv3(r,ez)) return;
++        for (i=0;i<3;i++) r[i]=rsun[i]-rs[i];
++        if (!normv3(r,es)) return;
++        cross3(ez,es,r);
++        if (!normv3(r,ey)) return;
++        cross3(ey,ez,ex);
++    }
+ 
+     /* iono-free LC coefficients */
+     sys=satsys(sat,NULL);
+diff --git a/src/rtkcmn.c b/src/rtkcmn.c
+--- a/src/rtkcmn.c
++++ b/src/rtkcmn.c
+@@ -3338,6 +3338,7 @@
+     if (opt&0x10) {free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;}
+     if (opt&0x20) {free(nav->alm ); nav->alm =NULL; nav->na=nav->namax=0;}
+     if (opt&0x40) {free(nav->tec ); nav->tec =NULL; nav->nt=nav->ntmax=0;}
++    if (opt&0x80) {free(nav->patt); nav->patt=NULL; nav->natt=nav->nattmax=0;}
+ }
+ 
+ /* execute command -------------------------------------------------------------
+diff --git a/src/rtklib.h b/src/rtklib.h
+--- a/src/rtklib.h
++++ b/src/rtklib.h
+@@ -714,6 +714,12 @@
+     float  std[MAXSAT][1]; /* satellite clock std (s) */
+ } pclk_t;
+ 
++typedef struct {        /* precise satellite attitude type (ORBEX) */
++    gtime_t time;       /* time (GPST) */
++    int index;          /* file index for multiple files */
++    double q[MAXSAT][4]; /* ECEF -> body unit quaternion {q0,q1,q2,q3} */
++} patt_t;
++
+ typedef struct {        /* SBAS ephemeris type */
+     int sat;            /* satellite number */
+     gtime_t t0;         /* reference epoch time (GPST) */
+@@ -869,6 +875,7 @@
+     int ns,nsmax;       /* number of sbas ephemeris */
+     int ne,nemax;       /* number of precise ephemeris */
+     int nc,ncmax;       /* number of precise clock */
++    int natt,nattmax;   /* number of precise attitude */
+     int na,namax;       /* number of almanac data */
+     int nt,ntmax;       /* number of tec grid data */
+     eph_t *eph;         /* GPS/QZS/GAL/BDS/IRN ephemeris */
+@@ -876,6 +883,7 @@
+     seph_t *seph;       /* SBAS ephemeris */
+     peph_t *peph;       /* precise ephemeris */
+     pclk_t *pclk;       /* precise clock */
++    patt_t *patt;       /* precise attitude */
+     alm_t *alm;         /* almanac data */
+     tec_t *tec;         /* tec grid data */
+     erp_t  erp;         /* earth rotation parameters */
+@@ -1688,6 +1696,9 @@
+ EXPORT void setseleph(int sys, int sel);
+ EXPORT int  getseleph(int sys);
+ EXPORT void readsp3(const char *file, nav_t *nav, int opt);
++EXPORT void readpatt(const char *file, nav_t *nav, int opt);
++EXPORT int  pephatt(gtime_t time, int sat, const nav_t *nav, double *ex,
++                    double *ey, double *ez);
+ EXPORT int  readsap(const char *file, gtime_t time, nav_t *nav);
+ EXPORT int  readdcb(const char *file, nav_t *nav, const sta_t *sta);
+ EXPORT double code2bias(const nav_t *nav, int sys, int sat, int code, int mode);
