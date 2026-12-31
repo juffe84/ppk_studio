@@ -19,10 +19,105 @@ index 29d6642..b352183 100644
      filopt_.trace  [0]='\0';
      elmask_=15.0;
 diff --git a/src/postpos.c b/src/postpos.c
-index c1202ed..65f2385 100644
+index c1202ed..bf3e970 100644
 --- a/src/postpos.c
 +++ b/src/postpos.c
-@@ -693,6 +693,12 @@ static void readpreceph(const char **infile, int n, const prcopt_t *prcopt,
+@@ -550,6 +550,71 @@ static int valcomb(const sol_t *solf, const sol_t *solb, double *rbf,
+     }
+     return 1;
+ }
++/* project symmetric 3x3 matrix to positive definite (eigenvalues >= min_eig) */
++static int comb_clamp_psd3(double *A, double min_eig)
++{
++    double M[3][3],V[3][3]={{1,0,0},{0,1,0},{0,0,1}},d[3];
++    int it,p,q,i,j,clamped=0;
++
++    for (i=0;i<3;i++) for (j=0;j<3;j++) {
++        double v=0.5*(A[i+j*3]+A[j+i*3]);
++        if (!isfinite(v)) return 0;
++        M[i][j]=v;
++    }
++    for (it=0;it<25;it++) {
++        double apq=fabs(M[0][1]);
++        double app,aqq,mpq,tau,t,c,s;
++        p=0; q=1;
++        if (fabs(M[0][2])>apq) { apq=fabs(M[0][2]); p=0; q=2; }
++        if (fabs(M[1][2])>apq) { apq=fabs(M[1][2]); p=1; q=2; }
++        if (apq<=1e-18*(fabs(M[0][0])+fabs(M[1][1])+fabs(M[2][2])+1e-18)) break;
++        app=M[p][p]; aqq=M[q][q]; mpq=M[p][q];
++        tau=(aqq-app)/(2.0*mpq);
++        t=(tau>=0.0?1.0:-1.0)/(fabs(tau)+sqrt(1.0+tau*tau));
++        c=1.0/sqrt(1.0+t*t); s=t*c;
++        M[p][p]=app-t*mpq; M[q][q]=aqq+t*mpq; M[p][q]=M[q][p]=0.0;
++        for (i=0;i<3;i++) if (i!=p&&i!=q) {
++            double mip=M[i][p],miq=M[i][q];
++            M[i][p]=M[p][i]=c*mip-s*miq;
++            M[i][q]=M[q][i]=s*mip+c*miq;
++        }
++        for (i=0;i<3;i++) {
++            double vip=V[i][p],viq=V[i][q];
++            V[i][p]=c*vip-s*viq;
++            V[i][q]=s*vip+c*viq;
++        }
++    }
++    for (i=0;i<3;i++) {
++        d[i]=M[i][i];
++        if (!isfinite(d[i])||d[i]<min_eig) { d[i]=min_eig; clamped=1; }
++    }
++    if (!clamped) {
++        for (i=0;i<3;i++) for (j=0;j<3;j++) A[i+j*3]=0.5*(A[i+j*3]+A[j+i*3]);
++        return 1;
++    }
++    for (i=0;i<3;i++) for (j=0;j<3;j++) {
++        A[i+j*3]=V[i][0]*d[0]*V[j][0]+V[i][1]*d[1]*V[j][1]+V[i][2]*d[2]*V[j][2];
++    }
++    return 1;
++}
++/* smoother wrapper ensuring PSD 3x3 covariances despite float qr rounding ----*/
++static int comb_smooth3(const double *xf, double *Qf, const double *xb,
++                        double *Qb, double *xs, double *Qs)
++{
++    double md_f=0.0,md_b=0.0,ef,eb;
++    int k;
++    for (k=0;k<3;k++) {
++        if (isfinite(Qf[k+k*3])&&fabs(Qf[k+k*3])>md_f) md_f=fabs(Qf[k+k*3]);
++        if (isfinite(Qb[k+k*3])&&fabs(Qb[k+k*3])>md_b) md_b=fabs(Qb[k+k*3]);
++    }
++    /* float qr truncation noise is ~1.2e-7 * max_diag; keep >= 1e-8 (0.1 mm)^2 */
++    ef=md_f*1e-6>1e-8?md_f*1e-6:1e-8;
++    eb=md_b*1e-6>1e-8?md_b*1e-6:1e-8;
++    if (!comb_clamp_psd3(Qf,ef)||!comb_clamp_psd3(Qb,eb)) return -1;
++    if (smoother(xf,Qf,xb,Qb,3,xs,Qs)) return -1;
++    if (!comb_clamp_psd3(Qs,1e-8)) return -1;
++    return 0;
++}
+ /* combine forward/backward solutions and save results ---------------------*/
+ static void combres(FILE *fp, FILE *fptm, const prcopt_t *popt, const solopt_t *sopt)
+ {
+@@ -606,11 +671,11 @@ static void combres(FILE *fp, FILE *fptm, const prcopt_t *popt, const solopt_t *
+             if (popt->mode==PMODE_MOVEB) {
+                 for (k=0;k<3;k++) rr_f[k]=solf[i].rr[k]-rbf[k+i*3];
+                 for (k=0;k<3;k++) rr_b[k]=solb[j].rr[k]-rbb[k+j*3];
+-                if (smoother(rr_f,Qf,rr_b,Qb,3,rr_s,Qs)) continue;
++                if (comb_smooth3(rr_f,Qf,rr_b,Qb,rr_s,Qs)) continue;
+                 for (k=0;k<3;k++) sols.rr[k]=rbs[k]+rr_s[k];
+             }
+             else {
+-                if (smoother(solf[i].rr,Qf,solb[j].rr,Qb,3,sols.rr,Qs)) continue;
++                if (comb_smooth3(solf[i].rr,Qf,solb[j].rr,Qb,sols.rr,Qs)) continue;
+             }
+             sols.qr[0]=(float)Qs[0];
+             sols.qr[1]=(float)Qs[4];
+@@ -631,7 +696,7 @@ static void combres(FILE *fp, FILE *fptm, const prcopt_t *popt, const solopt_t *
+                 Qb[1]=Qb[3]=solb[j].qv[3];
+                 Qb[5]=Qb[7]=solb[j].qv[4];
+                 Qb[2]=Qb[6]=solb[j].qv[5];
+-                if (smoother(solf[i].rr+3,Qf,solb[j].rr+3,Qb,3,sols.rr+3,Qs)) continue;
++                if (comb_smooth3(solf[i].rr+3,Qf,solb[j].rr+3,Qb,sols.rr+3,Qs)) continue;
+                 sols.qv[0]=(float)Qs[0];
+                 sols.qv[1]=(float)Qs[4];
+                 sols.qv[2]=(float)Qs[8];
+@@ -693,6 +758,12 @@ static void readpreceph(const char **infile, int n, const prcopt_t *prcopt,
          if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
          readrnxc(infile[i],nav);
      }
@@ -35,7 +130,7 @@ index c1202ed..65f2385 100644
      /* read sbas message files */
      for (i=0;i<n;i++) {
          if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
-@@ -720,6 +726,7 @@ static void freepreceph(nav_t *nav, sbs_t *sbs)
+@@ -720,6 +791,7 @@ static void freepreceph(nav_t *nav, sbs_t *sbs)
  
      free(nav->peph); nav->peph=NULL; nav->ne=nav->nemax=0;
      free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
@@ -43,7 +138,7 @@ index c1202ed..65f2385 100644
      free(sbs->msgs); sbs->msgs=NULL; sbs->n =sbs->nmax =0;
      for (i=0;i<nav->nt;i++) {
          free(nav->tec[i].data);
-@@ -993,6 +1000,70 @@ static void readotl(prcopt_t *popt, const char *file, const sta_t *sta)
+@@ -993,6 +1065,70 @@ static void readotl(prcopt_t *popt, const char *file, const sta_t *sta)
          readblq(file,sta[i].name,popt->odisp[i]);
      }
  }
@@ -114,7 +209,7 @@ index c1202ed..65f2385 100644
  /* write header to output file -----------------------------------------------*/
  static int outhead(const char *outfile, const char **infile, int n,
                     const prcopt_t *popt, const solopt_t *sopt)
-@@ -1049,7 +1120,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+@@ -1049,7 +1185,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      prcopt_t popt_=*popt;
      char tracefile[1024],statfile[1024],path[1024],outfiletm[1024]={0};
      const char *ext;
@@ -123,7 +218,7 @@ index c1202ed..65f2385 100644
  
      trace(3,"execses : n=%d outfile=%s\n",n,outfile);
  
-@@ -1115,15 +1186,33 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+@@ -1115,15 +1251,33 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      if (popt_.mode>PMODE_SINGLE&&*fopt->blq) {
          readotl(&popt_,fopt->blq,stas);
      }
@@ -157,7 +252,7 @@ index c1202ed..65f2385 100644
              free(rtk_ptr);
              return 0;
          }
-@@ -1131,6 +1220,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+@@ -1131,6 +1285,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      else if (PMODE_DGPS<=popt_.mode&&popt_.mode<=PMODE_STATIC_START) {
          if (!antpos(&popt_,2,&obss,&navs,stas,fopt->stapos)) {
              freeobsnav(&obss,&navs);
@@ -165,7 +260,7 @@ index c1202ed..65f2385 100644
              free(rtk_ptr);
              return 0;
          }
-@@ -1145,6 +1235,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+@@ -1145,6 +1300,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      /* write header to output file */
      if (flag&&!outhead(outfile,infile,n,&popt_,sopt)) {
          freeobsnav(&obss,&navs);
@@ -173,7 +268,7 @@ index c1202ed..65f2385 100644
          free(rtk_ptr);
          return 0;
      }
-@@ -1221,6 +1312,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+@@ -1221,6 +1377,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
          free(rbb);
      }
      /* free rtk, obs and nav data */
@@ -181,7 +276,7 @@ index c1202ed..65f2385 100644
      free(rtk_ptr);
      freeobsnav(&obss,&navs);
  
-@@ -1267,7 +1359,7 @@ static int execses_r(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+@@ -1267,7 +1424,7 @@ static int execses_r(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
                  /* execute processing session */
                  stat=execses(ts,te,ti,popt,sopt,fopt,flag,(const char **)ifile,index,n,ofile);
              }
@@ -190,7 +285,7 @@ index c1202ed..65f2385 100644
          }
          free(rov_); for (i=0;i<n;i++) free(ifile[i]);
      }
-@@ -1324,7 +1416,7 @@ static int execses_b(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
+@@ -1324,7 +1481,7 @@ static int execses_b(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
  
                  stat=execses_r(ts,te,ti,popt,sopt,fopt,flag,(const char **)ifile,index,n,(const char *)ofile,rov);
              }
@@ -199,7 +294,7 @@ index c1202ed..65f2385 100644
          }
          free(base_); for (i=0;i<n;i++) free(ifile[i]);
      }
-@@ -1459,7 +1551,7 @@ extern int postpos(gtime_t ts, gtime_t te, double ti, double tu,
+@@ -1459,7 +1616,7 @@ extern int postpos(gtime_t ts, gtime_t te, double ti, double tu,
              stat=execses_b(tts,tte,ti,popt,sopt,fopt,flag,(const char **)ifile,index,nf,(const char *)ofile,
                             rov,base);
  
@@ -736,7 +831,7 @@ index aff1734..14b45ab 100644
  EXPORT int  readdcb(const char *file, nav_t *nav, const sta_t *sta);
  EXPORT double code2bias(const nav_t *nav, int sys, int sat, int code, int mode);
 diff --git a/src/rtkpos.c b/src/rtkpos.c
-index d164f7e..5bfc306 100644
+index d164f7e..e124c8b 100644
 --- a/src/rtkpos.c
 +++ b/src/rtkpos.c
 @@ -49,6 +49,7 @@
@@ -1633,7 +1728,7 @@ index d164f7e..5bfc306 100644
              }
              else nb=0;
          }
-@@ -1895,12 +2257,195 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+@@ -1895,12 +2257,217 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
      }
      free(ix);
      free(y); free(DP); free(b); free(db); free(Qb); free(Qab); free(QQ);
@@ -1643,6 +1738,7 @@ index d164f7e..5bfc306 100644
  }
  
 +/* per-thread confirmation state for leave-one-out partial AR ----------------*/
++#define LO_DT_HIST 7
 +typedef struct {
 +    const rtk_t *rtk;
 +    int valid;
@@ -1650,6 +1746,9 @@ index d164f7e..5bfc306 100644
 +    int dir;
 +    int last_epoch;
 +    gtime_t last_sol_time;
++    double dt_hist[LO_DT_HIST];
++    int dt_cnt;
++    int dt_pos;
 +    double nom_dt;
 +    gtime_t since;
 +    gtime_t last;
@@ -1657,6 +1756,20 @@ index d164f7e..5bfc306 100644
 +} lo_confirm_t;
 +
 +static THREADLOCAL lo_confirm_t g_lo_confirm = {0};
++
++static double lo_dt_median(const lo_confirm_t *c)
++{
++    double tmp[LO_DT_HIST],v;
++    int i,j,n=c->dt_cnt;
++    if (n<=0) return 0.0;
++    for (i=0;i<n;i++) tmp[i]=c->dt_hist[i];
++    for (i=1;i<n;i++) {
++        v=tmp[i];
++        for (j=i-1;j>=0&&tmp[j]>v;j--) tmp[j+1]=tmp[j];
++        tmp[j+1]=v;
++    }
++    return (n&1)?tmp[n/2]:0.5*(tmp[n/2-1]+tmp[n/2]);
++}
 +
 +static void lo_confirm_track_epoch(const rtk_t *rtk)
 +{
@@ -1678,12 +1791,16 @@ index d164f7e..5bfc306 100644
 +    if (g_lo_confirm.dir!=0&&dir!=0&&dir!=g_lo_confirm.dir) {
 +        g_lo_confirm.valid=0;
 +        g_lo_confirm.nom_dt=0.0;
++        g_lo_confirm.dt_cnt=0;
++        g_lo_confirm.dt_pos=0;
 +    }
 +    if (dir!=0) g_lo_confirm.dir=dir;
-+    /* Update nominal sampling interval only from normal steps (never inflate on gaps) */
++    /* Update rolling median nominal interval from normal steps (ignore gaps > 60s) */
 +    if (fabs(dt_step)>0.0&&fabs(dt_step)<=60.0) {
-+        if (g_lo_confirm.nom_dt<=0.0||fabs(dt_step)<g_lo_confirm.nom_dt)
-+            g_lo_confirm.nom_dt=fabs(dt_step);
++        g_lo_confirm.dt_hist[g_lo_confirm.dt_pos]=fabs(dt_step);
++        g_lo_confirm.dt_pos=(g_lo_confirm.dt_pos+1)%LO_DT_HIST;
++        if (g_lo_confirm.dt_cnt<LO_DT_HIST) g_lo_confirm.dt_cnt++;
++        g_lo_confirm.nom_dt=lo_dt_median(&g_lo_confirm);
 +    }
 +    g_lo_confirm.last_epoch=rtk->epoch;
 +    g_lo_confirm.last_sol_time=rtk->sol.time;
@@ -1830,7 +1947,7 @@ index d164f7e..5bfc306 100644
  {
      int gps1=-1,glo1=-1,sbas1=-1,gps2,glo2,sbas2,nb,rerun,dly;
  
-@@ -1913,17 +2458,20 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -1913,17 +2480,20 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
      trace(3,"prevRatios= %.3f %.3f\n",rtk->sol.prev_ratio1,rtk->sol.prev_ratio2);
      trace(3,"num ambiguities used last AR: %d\n",rtk->nb_ar);
  
@@ -1852,7 +1969,7 @@ index d164f7e..5bfc306 100644
      for (int i=0;i<ns;i++) {
        for (int f=0;f<nf;f++) {
          if (rtk->ssat[sat[i]-1].fix[f]==2) {
-@@ -1932,7 +2480,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -1932,7 +2502,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
          }
        }
      }
@@ -1861,7 +1978,7 @@ index d164f7e..5bfc306 100644
        // Find the position of the last excluded sat.
        int i = 0;
        if (rtk->excsat != 0) {
-@@ -1948,8 +2496,10 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -1948,8 +2518,10 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
        // Find the next sat used last time for AR.
        for (; i < ns; i++) {
          for (int f = 0; f < nf; f++) {
@@ -1873,7 +1990,7 @@ index d164f7e..5bfc306 100644
              excsat = sat[i];
              break;
            }
-@@ -1975,7 +2525,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -1975,7 +2547,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
         (rtk->opt.glomodear != GLO_ARMODE_FIXHOLD || rtk->holdamb);
      sbas1=(rtk->opt.navsys&SYS_GLO)?glo1:((rtk->opt.navsys&SYS_SBS)?1:0);
      /* first attempt to resolve ambiguities */
@@ -1882,7 +1999,7 @@ index d164f7e..5bfc306 100644
      float ratio1=rtk->sol.ratio;
      /* reject bad satellites if AR filtering enabled */
      if (rtk->opt.arfilter) {
-@@ -2000,7 +2550,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -2000,7 +2572,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
          if (rerun) {
              trace(3,"rerun AR with new sats removed\n");
              /* try again with new sats removed */
@@ -1891,7 +2008,7 @@ index d164f7e..5bfc306 100644
          }
      }
      rtk->sol.prev_ratio1=ratio1;
-@@ -2014,7 +2564,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -2014,7 +2586,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
  
          /* if modes changed since initial AR run or haven't run yet,re-run with new modes */
          if (glo1!=glo2||gps1!=gps2)
@@ -1900,7 +2017,7 @@ index d164f7e..5bfc306 100644
      }
      /* Restore excluded sat if still no fix or significant increase in ar ratio */
      if (excsat && (rtk->sol.ratio < rtk->sol.thres) &&
-@@ -2023,6 +2573,13 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -2023,6 +2595,13 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
        trace(3, "AR: restore sat %d\n", excsat);
      }
  
@@ -1914,7 +2031,7 @@ index d164f7e..5bfc306 100644
      rtk->sol.prev_ratio1=ratio1>0?ratio1:rtk->sol.ratio;
      rtk->sol.prev_ratio2=rtk->sol.ratio;
  
-@@ -2031,20 +2588,25 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+@@ -2031,20 +2610,25 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
  
  /* validation of solution ----------------------------------------------------*/
  static int valpos(rtk_t *rtk, const double *v, const double *R, const int *vflg,
@@ -1945,7 +2062,7 @@ index d164f7e..5bfc306 100644
          freq=vflg[i]&0xF;
          stype=type==0?"L":(type==1?"P":"C");
          errmsg(rtk,"large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)\n",
-@@ -2095,6 +2657,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+@@ -2095,6 +2679,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
  
      /* calculate [range - measured pseudorange] for base station (phase and code)
           output is in y[nu:nu+nr], see call for rover below for more details                                                 */
@@ -1954,7 +2071,7 @@ index d164f7e..5bfc306 100644
      trace(3,"base station:\n");
      if (!zdres(1,obs+nu,nr,rs+nu*6,dts+nu*2,var+nu,svh+nu,nav,rtk->rb,opt,
                 y+nu*nf*2,e+nu*3,azel+nu*2,freq+nu*nf)) {
-@@ -2103,6 +2667,10 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+@@ -2103,6 +2689,10 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
          free(rs); free(dts); free(var); free(y); free(e); free(azel); free(freq);
          return 0;
      }
@@ -1965,7 +2082,7 @@ index d164f7e..5bfc306 100644
      /* time diff between base and rover observations */
      if (opt->intpref) {
           /* time-interpolation of base residuals */
-@@ -2128,7 +2696,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+@@ -2128,7 +2718,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
      }
      /* update kalman filter states (pos,vel,acc,ionosp, troposp, sat phase biases) */
      trace(4,"before udstate: x="); tracemat(4,rtk->x,1,NR(opt),13,4);
@@ -1974,7 +2091,7 @@ index d164f7e..5bfc306 100644
      trace(4,"after udstate x="); tracemat(4,rtk->x,1,NR(opt),13,4);
  
      for (i=0;i<ns;i++) for (j=0;j<nf;j++) {
-@@ -2202,8 +2770,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+@@ -2202,8 +2792,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
          /* calc double diff residuals again after kalman filter update for float solution */
          nv=ddres(rtk,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
          
@@ -1985,7 +2102,7 @@ index d164f7e..5bfc306 100644
  
              /* copy states */
              matcpy(rtk->x,xp,rtk->nx,1);
-@@ -2238,16 +2806,28 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+@@ -2238,16 +2828,28 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
      /* resolve integer ambiguity by LAMBDA */
      if (stat==SOLQ_FLOAT) {
          /* if valid fixed solution, process it */
@@ -2017,7 +2134,7 @@ index d164f7e..5bfc306 100644
  
                      /* hold integer ambiguity if meet minfix count */
                      if (++rtk->nfix>=rtk->opt.minfix) {
-@@ -2255,7 +2835,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+@@ -2255,7 +2857,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
                          // order for glomodear fix-and-hold to be applied here,
                          // to prevent glomodear alone forcing fix-and-hold.
                          if (rtk->opt.modear==ARMODE_FIXHOLD)
@@ -2026,7 +2143,7 @@ index d164f7e..5bfc306 100644
                          /* switch to kinematic after qualify for hold if in static-start mode */
                          if (rtk->opt.mode==PMODE_STATIC_START) {
                              rtk->opt.mode=PMODE_KINEMA;
-@@ -2310,7 +2890,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+@@ -2310,7 +2912,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
      if (stat!=SOLQ_FIX) rtk->nfix=0;
      trace(3,"sol_rr= ");tracemat(3,rtk->sol.rr,1,6,15,3);
      /* save phase measurements */
@@ -2035,7 +2152,7 @@ index d164f7e..5bfc306 100644
          if (obs[i].L[j]==0.0) continue;
          rtk->ssat[obs[i].sat-1].pt[obs[i].rcv-1][j]=obs[i].time;
          rtk->ssat[obs[i].sat-1].ph[obs[i].rcv-1][j]=obs[i].L[j];
-@@ -2369,6 +2949,7 @@ extern void rtkinit(rtk_t *rtk, const prcopt_t *opt)
+@@ -2369,6 +2971,7 @@ extern void rtkinit(rtk_t *rtk, const prcopt_t *opt)
      rtk->initial_mode=rtk->opt.mode;
      rtk->sol.thres=(float)opt->thresar[0];
      rtk->intpres_nb=0;

@@ -550,6 +550,71 @@ static int valcomb(const sol_t *solf, const sol_t *solb, double *rbf,
     }
     return 1;
 }
+/* project symmetric 3x3 matrix to positive definite (eigenvalues >= min_eig) */
+static int comb_clamp_psd3(double *A, double min_eig)
+{
+    double M[3][3],V[3][3]={{1,0,0},{0,1,0},{0,0,1}},d[3];
+    int it,p,q,i,j,clamped=0;
+
+    for (i=0;i<3;i++) for (j=0;j<3;j++) {
+        double v=0.5*(A[i+j*3]+A[j+i*3]);
+        if (!isfinite(v)) return 0;
+        M[i][j]=v;
+    }
+    for (it=0;it<25;it++) {
+        double apq=fabs(M[0][1]);
+        double app,aqq,mpq,tau,t,c,s;
+        p=0; q=1;
+        if (fabs(M[0][2])>apq) { apq=fabs(M[0][2]); p=0; q=2; }
+        if (fabs(M[1][2])>apq) { apq=fabs(M[1][2]); p=1; q=2; }
+        if (apq<=1e-18*(fabs(M[0][0])+fabs(M[1][1])+fabs(M[2][2])+1e-18)) break;
+        app=M[p][p]; aqq=M[q][q]; mpq=M[p][q];
+        tau=(aqq-app)/(2.0*mpq);
+        t=(tau>=0.0?1.0:-1.0)/(fabs(tau)+sqrt(1.0+tau*tau));
+        c=1.0/sqrt(1.0+t*t); s=t*c;
+        M[p][p]=app-t*mpq; M[q][q]=aqq+t*mpq; M[p][q]=M[q][p]=0.0;
+        for (i=0;i<3;i++) if (i!=p&&i!=q) {
+            double mip=M[i][p],miq=M[i][q];
+            M[i][p]=M[p][i]=c*mip-s*miq;
+            M[i][q]=M[q][i]=s*mip+c*miq;
+        }
+        for (i=0;i<3;i++) {
+            double vip=V[i][p],viq=V[i][q];
+            V[i][p]=c*vip-s*viq;
+            V[i][q]=s*vip+c*viq;
+        }
+    }
+    for (i=0;i<3;i++) {
+        d[i]=M[i][i];
+        if (!isfinite(d[i])||d[i]<min_eig) { d[i]=min_eig; clamped=1; }
+    }
+    if (!clamped) {
+        for (i=0;i<3;i++) for (j=0;j<3;j++) A[i+j*3]=0.5*(A[i+j*3]+A[j+i*3]);
+        return 1;
+    }
+    for (i=0;i<3;i++) for (j=0;j<3;j++) {
+        A[i+j*3]=V[i][0]*d[0]*V[j][0]+V[i][1]*d[1]*V[j][1]+V[i][2]*d[2]*V[j][2];
+    }
+    return 1;
+}
+/* smoother wrapper ensuring PSD 3x3 covariances despite float qr rounding ----*/
+static int comb_smooth3(const double *xf, double *Qf, const double *xb,
+                        double *Qb, double *xs, double *Qs)
+{
+    double md_f=0.0,md_b=0.0,ef,eb;
+    int k;
+    for (k=0;k<3;k++) {
+        if (isfinite(Qf[k+k*3])&&fabs(Qf[k+k*3])>md_f) md_f=fabs(Qf[k+k*3]);
+        if (isfinite(Qb[k+k*3])&&fabs(Qb[k+k*3])>md_b) md_b=fabs(Qb[k+k*3]);
+    }
+    /* float qr truncation noise is ~1.2e-7 * max_diag; keep >= 1e-8 (0.1 mm)^2 */
+    ef=md_f*1e-6>1e-8?md_f*1e-6:1e-8;
+    eb=md_b*1e-6>1e-8?md_b*1e-6:1e-8;
+    if (!comb_clamp_psd3(Qf,ef)||!comb_clamp_psd3(Qb,eb)) return -1;
+    if (smoother(xf,Qf,xb,Qb,3,xs,Qs)) return -1;
+    if (!comb_clamp_psd3(Qs,1e-8)) return -1;
+    return 0;
+}
 /* combine forward/backward solutions and save results ---------------------*/
 static void combres(FILE *fp, FILE *fptm, const prcopt_t *popt, const solopt_t *sopt)
 {
@@ -606,11 +671,11 @@ static void combres(FILE *fp, FILE *fptm, const prcopt_t *popt, const solopt_t *
             if (popt->mode==PMODE_MOVEB) {
                 for (k=0;k<3;k++) rr_f[k]=solf[i].rr[k]-rbf[k+i*3];
                 for (k=0;k<3;k++) rr_b[k]=solb[j].rr[k]-rbb[k+j*3];
-                if (smoother(rr_f,Qf,rr_b,Qb,3,rr_s,Qs)) continue;
+                if (comb_smooth3(rr_f,Qf,rr_b,Qb,rr_s,Qs)) continue;
                 for (k=0;k<3;k++) sols.rr[k]=rbs[k]+rr_s[k];
             }
             else {
-                if (smoother(solf[i].rr,Qf,solb[j].rr,Qb,3,sols.rr,Qs)) continue;
+                if (comb_smooth3(solf[i].rr,Qf,solb[j].rr,Qb,sols.rr,Qs)) continue;
             }
             sols.qr[0]=(float)Qs[0];
             sols.qr[1]=(float)Qs[4];
@@ -631,7 +696,7 @@ static void combres(FILE *fp, FILE *fptm, const prcopt_t *popt, const solopt_t *
                 Qb[1]=Qb[3]=solb[j].qv[3];
                 Qb[5]=Qb[7]=solb[j].qv[4];
                 Qb[2]=Qb[6]=solb[j].qv[5];
-                if (smoother(solf[i].rr+3,Qf,solb[j].rr+3,Qb,3,sols.rr+3,Qs)) continue;
+                if (comb_smooth3(solf[i].rr+3,Qf,solb[j].rr+3,Qb,sols.rr+3,Qs)) continue;
                 sols.qv[0]=(float)Qs[0];
                 sols.qv[1]=(float)Qs[4];
                 sols.qv[2]=(float)Qs[8];

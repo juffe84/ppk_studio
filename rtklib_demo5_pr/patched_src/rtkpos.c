@@ -2263,6 +2263,7 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
 }
 
 /* per-thread confirmation state for leave-one-out partial AR ----------------*/
+#define LO_DT_HIST 7
 typedef struct {
     const rtk_t *rtk;
     int valid;
@@ -2270,6 +2271,9 @@ typedef struct {
     int dir;
     int last_epoch;
     gtime_t last_sol_time;
+    double dt_hist[LO_DT_HIST];
+    int dt_cnt;
+    int dt_pos;
     double nom_dt;
     gtime_t since;
     gtime_t last;
@@ -2277,6 +2281,20 @@ typedef struct {
 } lo_confirm_t;
 
 static THREADLOCAL lo_confirm_t g_lo_confirm = {0};
+
+static double lo_dt_median(const lo_confirm_t *c)
+{
+    double tmp[LO_DT_HIST],v;
+    int i,j,n=c->dt_cnt;
+    if (n<=0) return 0.0;
+    for (i=0;i<n;i++) tmp[i]=c->dt_hist[i];
+    for (i=1;i<n;i++) {
+        v=tmp[i];
+        for (j=i-1;j>=0&&tmp[j]>v;j--) tmp[j+1]=tmp[j];
+        tmp[j+1]=v;
+    }
+    return (n&1)?tmp[n/2]:0.5*(tmp[n/2-1]+tmp[n/2]);
+}
 
 static void lo_confirm_track_epoch(const rtk_t *rtk)
 {
@@ -2298,12 +2316,16 @@ static void lo_confirm_track_epoch(const rtk_t *rtk)
     if (g_lo_confirm.dir!=0&&dir!=0&&dir!=g_lo_confirm.dir) {
         g_lo_confirm.valid=0;
         g_lo_confirm.nom_dt=0.0;
+        g_lo_confirm.dt_cnt=0;
+        g_lo_confirm.dt_pos=0;
     }
     if (dir!=0) g_lo_confirm.dir=dir;
-    /* Update nominal sampling interval only from normal steps (never inflate on gaps) */
+    /* Update rolling median nominal interval from normal steps (ignore gaps > 60s) */
     if (fabs(dt_step)>0.0&&fabs(dt_step)<=60.0) {
-        if (g_lo_confirm.nom_dt<=0.0||fabs(dt_step)<g_lo_confirm.nom_dt)
-            g_lo_confirm.nom_dt=fabs(dt_step);
+        g_lo_confirm.dt_hist[g_lo_confirm.dt_pos]=fabs(dt_step);
+        g_lo_confirm.dt_pos=(g_lo_confirm.dt_pos+1)%LO_DT_HIST;
+        if (g_lo_confirm.dt_cnt<LO_DT_HIST) g_lo_confirm.dt_cnt++;
+        g_lo_confirm.nom_dt=lo_dt_median(&g_lo_confirm);
     }
     g_lo_confirm.last_epoch=rtk->epoch;
     g_lo_confirm.last_sol_time=rtk->sol.time;

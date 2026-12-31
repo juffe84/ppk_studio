@@ -212,13 +212,14 @@ Fixes applied after independent review of patches `01`–`07` and `ppk_studio.py
   - `pephatt()` now allows `natt >= 1`, rejects timestamps outside `[patt[0].time - DTTOL, patt[natt-1].time + DTTOL]` (instead of `±900 s`), returns exact samples within `DTTOL` even if an adjacent epoch is missing, and interpolates only across bracketing intervals `0 < dt <= 120 s` with `0 <= u <= 1`.
 - **`06_fix_consistency.patch`**:
   - Added pure C99 symmetric 3×3 Jacobi projection `clamp_psd3(pa_tmp, 1e-10)` (`0.01 mm` std floor) before scaling so negative/indefinite pre-existing `rtk->Pa` blocks cannot yield zero/negative variances (demo5 `test7`: `85/114` zero-SD FIX rows and `17/114` all-zero rows reduced to `0/114`). Already-PD blocks are preserved unchanged up to symmetrization.
+  - Added `comb_clamp_psd3()` and `comb_smooth3()` in `postpos.c` (`combres()`, both position `qr` and velocity `qv`) with floor `max(1e-8, 1e-6 * max_diag)` on `Qf`/`Qb` before `smoother()` (protecting against `float` `qr` truncation noise `~1.2e-7 * max_diag`) and `1e-8` (`0.1 mm`) floor on `Qs` afterward (demo5 `test18`: `55/119` zero-SD FIX rows and `46/119` all-zero rows reduced to `0/119`).
 - **`07_ar_leave_out.patch`**:
   - Enforces `mindropsats` (`nc >= mindropsats`) and post-drop `minfixsats` (`nc - 1 >= minfixsats`) before attempting leave-one-out.
   - Checks all pairs `(pi, pj)` of passing subsets against `disagree_m = 0.05 m` (blocks `73.75 mm` extreme-pair disagreement).
-  - Tracks nominal step interval `nom_dt` (updated only on `0 < |dt_step| <= 60 s`, never inflated by gaps), resets `g_lo_confirm` on `rtkinit()`, pointer/mode/direction change, `epoch <= last_epoch`, gaps `> max(1.5, 1.5 * nom_dt)`, skip/failure paths, and full-AR success.
+  - Tracks nominal step interval `nom_dt` via a 7-sample rolling median (updated only on `0 < |dt_step| <= 60 s`, never inflated by gaps or latched to a single `1 s` glitch), resets `g_lo_confirm` on `rtkinit()`, pointer/mode/direction change, `epoch <= last_epoch`, gaps `> max(1.5, 1.5 * nom_dt)`, skip/failure paths, and full-AR success.
   - Removed trailing whitespace on the disabled `excsat` guard line.
 - **`ppk_studio.py`**:
-  - Respects `rnx2rtkp`'s `MAXFILE = 16` input limit by capping broadcast nav files first (`max(0, 16 - 2 - len(precise_navs))`) so `SP3`/`INX`/`OBX` products are not silently dropped.
+  - Respects `rnx2rtkp`'s `MAXFILE = 16` input limit by capping broadcast nav files first (`max(0, 16 - 2 - len(precise_navs))`) so `SP3`/`INX`/`OBX` products are not silently dropped; logs via `emit(...)` in `_prepare_ppk_inputs()`.
 
 ### Known Remaining Items (Unchanged / Upstream)
 - `02` VMF3 table reduction still uses the rover RINEX header height (sensitive if the header height is far off or the rover moves vertically).
