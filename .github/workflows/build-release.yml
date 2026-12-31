@@ -258,7 +258,7 @@ jobs:
           # Guard POSIX-only SIGHUP/SIGPIPE for MinGW-w64 Windows build
           sed -i 's|signal(SIGHUP ,SIG_IGN);|#ifdef SIGHUP\n    signal(SIGHUP ,SIG_IGN);\n#endif|' rtklib_src/app/consapp/str2str/str2str.c
           sed -i 's|signal(SIGPIPE,SIG_IGN);|#ifdef SIGPIPE\n    signal(SIGPIPE,SIG_IGN);\n#endif|' rtklib_src/app/consapp/str2str/str2str.c
-          gcc -O2 -static -DWIN32 -DWIN_STATIC -DSVR_REUSEADDR -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=6 -DNEXOBS=3 \
+          gcc -std=gnu11 -O2 -static -DWIN32 -DWIN_STATIC -DSVR_REUSEADDR -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=6 -DNEXOBS=3 \
             -I rtklib_src/src \
             rtklib_src/app/consapp/str2str/str2str.c \
             rtklib_src/src/stream.c rtklib_src/src/streamsvr.c rtklib_src/src/rtkcmn.c \
