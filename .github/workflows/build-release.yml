@@ -273,6 +273,8 @@ jobs:
             -o rtklib_bin/str2str.exe -lws2_32 -lwinmm -ladvapi32 -lm
           ls -lh rtklib_bin/
           FFLAGS="-O2 -static -static-libgfortran -static-libgcc"
+          # Remove dead undefined $(LIB) rule in arsig/Makefile (rejected by MSYS2 GNU make 4.4)
+          sed -i '/^\$(LIB) : \$(OBJ)/,+1d' pride_src/src/arsig/Makefile
           make -C pride_src/src/lib -j4 FFLAGS="$FFLAGS"
           for mod in spp orbit tedit lsq redig arsig otl; do
             make -C "pride_src/src/${mod}" -j4 FFLAGS="$FFLAGS"
