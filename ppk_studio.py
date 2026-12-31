@@ -4701,9 +4701,10 @@ def _copy_clean_rinex_obs(
                                 step = 0
                         except ValueError:
                             pass
-                    elif strip_ant_quotes and lbl == "ANT # / TYPE":
-                        ant_part = line[:60].replace('"', " ")
-                        line = ant_part.ljust(60) + line[60:]
+                    elif strip_ant_quotes and lbl == "ANT # / TYPE" and '"' in line[:60]:
+                        ser_part = line[:20].replace('"', "").strip()[:20].ljust(20)
+                        type_part = line[20:60].replace('"', "").strip()[:20].ljust(20)
+                        line = ser_part + type_part + (" " * 20) + line[60:]
                     elif step > 0 and lbl == "INTERVAL":
                         line = f"{step:10.3f}".ljust(60) + line[60:]
                         saw_interval = True
