@@ -533,52 +533,55 @@ extern int pephatt(gtime_t time, int sat, const nav_t *nav,
     double q0[4],q1[4],q[4],dt,u,dot,n0,n1,nq,theta,st,w0,w1;
     int i=0,j,k,idx;
 
-    if (!nav||!nav->patt||nav->natt<2||sat<1||sat>MAXSAT) return 0;
-    if (timediff(time,nav->patt[0].time)<-MAXDTE||
-        timediff(time,nav->patt[nav->natt-1].time)>MAXDTE) return 0;
+    if (!nav||!nav->patt||nav->natt<1||sat<1||sat>MAXSAT) return 0;
+    if (timediff(time,nav->patt[0].time)<-DTTOL||
+        timediff(time,nav->patt[nav->natt-1].time)>DTTOL) return 0;
 
     for (j=nav->natt-1;i<j;) {
         k=(i+j)/2;
         if (timediff(nav->patt[k].time,time)<0.0) i=k+1; else j=k;
     }
-    idx=i<=0?0:i-1;
-    if (idx>=nav->natt-1) idx=nav->natt-2;
-
-    dt=timediff(nav->patt[idx+1].time,nav->patt[idx].time);
-    if (dt<=0.0||dt>120.0) return 0;
-    u=timediff(time,nav->patt[idx].time)/dt;
-    if (u<0.0||u>1.0) {
-        if (timediff(time,nav->patt[idx].time)<-MAXDTE||
-            timediff(time,nav->patt[idx+1].time)>MAXDTE) return 0;
-        u=u<0.0?0.0:1.0;
+    if (fabs(timediff(nav->patt[i].time,time))<=DTTOL) {
+        for (k=0;k<4;k++) q[k]=nav->patt[i].q[sat-1][k];
     }
-
-    for (k=0;k<4;k++) {
-        q0[k]=nav->patt[idx].q[sat-1][k];
-        q1[k]=nav->patt[idx+1].q[sat-1][k];
-    }
-    n0=sqrt(q0[0]*q0[0]+q0[1]*q0[1]+q0[2]*q0[2]+q0[3]*q0[3]);
-    n1=sqrt(q1[0]*q1[0]+q1[1]*q1[1]+q1[2]*q1[2]+q1[3]*q1[3]);
-    if (n0<0.5||n1<0.5) return 0;
-
-    dot=0.0;
-    for (k=0;k<4;k++) dot+=(q0[k]/n0)*(q1[k]/n1);
-    if (dot<0.0) {
-        for (k=0;k<4;k++) q1[k]=-q1[k];
-        dot=-dot;
-    }
-    if (dot>1.0) dot=1.0;
-
-    if (dot>0.999995) {
-        w0=1.0-u; w1=u;
+    else if (i>0&&fabs(timediff(nav->patt[i-1].time,time))<=DTTOL) {
+        for (k=0;k<4;k++) q[k]=nav->patt[i-1].q[sat-1][k];
     }
     else {
-        theta=acos(dot);
-        st=sin(theta);
-        w0=sin((1.0-u)*theta)/st;
-        w1=sin(u*theta)/st;
+        if (i<=0||i>=nav->natt) return 0;
+        idx=i-1;
+        dt=timediff(nav->patt[idx+1].time,nav->patt[idx].time);
+        if (dt<=0.0||dt>120.0) return 0;
+        u=timediff(time,nav->patt[idx].time)/dt;
+        if (u<0.0||u>1.0) return 0;
+
+        for (k=0;k<4;k++) {
+            q0[k]=nav->patt[idx].q[sat-1][k];
+            q1[k]=nav->patt[idx+1].q[sat-1][k];
+        }
+        n0=sqrt(q0[0]*q0[0]+q0[1]*q0[1]+q0[2]*q0[2]+q0[3]*q0[3]);
+        n1=sqrt(q1[0]*q1[0]+q1[1]*q1[1]+q1[2]*q1[2]+q1[3]*q1[3]);
+        if (n0<0.5||n1<0.5) return 0;
+
+        dot=0.0;
+        for (k=0;k<4;k++) dot+=(q0[k]/n0)*(q1[k]/n1);
+        if (dot<0.0) {
+            for (k=0;k<4;k++) q1[k]=-q1[k];
+            dot=-dot;
+        }
+        if (dot>1.0) dot=1.0;
+
+        if (dot>0.999995) {
+            w0=1.0-u; w1=u;
+        }
+        else {
+            theta=acos(dot);
+            st=sin(theta);
+            w0=sin((1.0-u)*theta)/st;
+            w1=sin(u*theta)/st;
+        }
+        for (k=0;k<4;k++) q[k]=w0*(q0[k]/n0)+w1*(q1[k]/n1);
     }
-    for (k=0;k<4;k++) q[k]=w0*(q0[k]/n0)+w1*(q1[k]/n1);
     nq=sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
     if (!isfinite(nq)||nq<0.5) return 0;
     for (k=0;k<4;k++) q[k]/=nq;

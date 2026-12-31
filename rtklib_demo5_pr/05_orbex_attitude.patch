@@ -1,7 +1,8 @@
 diff --git a/src/postpos.c b/src/postpos.c
+index 497b3ed..65f2385 100644
 --- a/src/postpos.c
 +++ b/src/postpos.c
-@@ -693,6 +693,12 @@
+@@ -693,6 +693,12 @@ static void readpreceph(const char **infile, int n, const prcopt_t *prcopt,
          if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
          readrnxc(infile[i],nav);
      }
@@ -14,7 +15,7 @@ diff --git a/src/postpos.c b/src/postpos.c
      /* read sbas message files */
      for (i=0;i<n;i++) {
          if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
-@@ -720,6 +726,7 @@
+@@ -720,6 +726,7 @@ static void freepreceph(nav_t *nav, sbs_t *sbs)
  
      free(nav->peph); nav->peph=NULL; nav->ne=nav->nemax=0;
      free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
@@ -23,9 +24,10 @@ diff --git a/src/postpos.c b/src/postpos.c
      for (i=0;i<nav->nt;i++) {
          free(nav->tec[i].data);
 diff --git a/src/preceph.c b/src/preceph.c
+index 0777c9d..839086e 100644
 --- a/src/preceph.c
 +++ b/src/preceph.c
-@@ -351,6 +351,250 @@
+@@ -351,6 +351,253 @@ extern void readsp3(const char *file, nav_t *nav, int opt)
      /* combine precise ephemeris */
      if (nav->ne>0) combpeph(nav,opt);
  }
@@ -211,52 +213,55 @@ diff --git a/src/preceph.c b/src/preceph.c
 +    double q0[4],q1[4],q[4],dt,u,dot,n0,n1,nq,theta,st,w0,w1;
 +    int i=0,j,k,idx;
 +
-+    if (!nav||!nav->patt||nav->natt<2||sat<1||sat>MAXSAT) return 0;
-+    if (timediff(time,nav->patt[0].time)<-MAXDTE||
-+        timediff(time,nav->patt[nav->natt-1].time)>MAXDTE) return 0;
++    if (!nav||!nav->patt||nav->natt<1||sat<1||sat>MAXSAT) return 0;
++    if (timediff(time,nav->patt[0].time)<-DTTOL||
++        timediff(time,nav->patt[nav->natt-1].time)>DTTOL) return 0;
 +
 +    for (j=nav->natt-1;i<j;) {
 +        k=(i+j)/2;
 +        if (timediff(nav->patt[k].time,time)<0.0) i=k+1; else j=k;
 +    }
-+    idx=i<=0?0:i-1;
-+    if (idx>=nav->natt-1) idx=nav->natt-2;
-+
-+    dt=timediff(nav->patt[idx+1].time,nav->patt[idx].time);
-+    if (dt<=0.0||dt>120.0) return 0;
-+    u=timediff(time,nav->patt[idx].time)/dt;
-+    if (u<0.0||u>1.0) {
-+        if (timediff(time,nav->patt[idx].time)<-MAXDTE||
-+            timediff(time,nav->patt[idx+1].time)>MAXDTE) return 0;
-+        u=u<0.0?0.0:1.0;
++    if (fabs(timediff(nav->patt[i].time,time))<=DTTOL) {
++        for (k=0;k<4;k++) q[k]=nav->patt[i].q[sat-1][k];
 +    }
-+
-+    for (k=0;k<4;k++) {
-+        q0[k]=nav->patt[idx].q[sat-1][k];
-+        q1[k]=nav->patt[idx+1].q[sat-1][k];
-+    }
-+    n0=sqrt(q0[0]*q0[0]+q0[1]*q0[1]+q0[2]*q0[2]+q0[3]*q0[3]);
-+    n1=sqrt(q1[0]*q1[0]+q1[1]*q1[1]+q1[2]*q1[2]+q1[3]*q1[3]);
-+    if (n0<0.5||n1<0.5) return 0;
-+
-+    dot=0.0;
-+    for (k=0;k<4;k++) dot+=(q0[k]/n0)*(q1[k]/n1);
-+    if (dot<0.0) {
-+        for (k=0;k<4;k++) q1[k]=-q1[k];
-+        dot=-dot;
-+    }
-+    if (dot>1.0) dot=1.0;
-+
-+    if (dot>0.999995) {
-+        w0=1.0-u; w1=u;
++    else if (i>0&&fabs(timediff(nav->patt[i-1].time,time))<=DTTOL) {
++        for (k=0;k<4;k++) q[k]=nav->patt[i-1].q[sat-1][k];
 +    }
 +    else {
-+        theta=acos(dot);
-+        st=sin(theta);
-+        w0=sin((1.0-u)*theta)/st;
-+        w1=sin(u*theta)/st;
++        if (i<=0||i>=nav->natt) return 0;
++        idx=i-1;
++        dt=timediff(nav->patt[idx+1].time,nav->patt[idx].time);
++        if (dt<=0.0||dt>120.0) return 0;
++        u=timediff(time,nav->patt[idx].time)/dt;
++        if (u<0.0||u>1.0) return 0;
++
++        for (k=0;k<4;k++) {
++            q0[k]=nav->patt[idx].q[sat-1][k];
++            q1[k]=nav->patt[idx+1].q[sat-1][k];
++        }
++        n0=sqrt(q0[0]*q0[0]+q0[1]*q0[1]+q0[2]*q0[2]+q0[3]*q0[3]);
++        n1=sqrt(q1[0]*q1[0]+q1[1]*q1[1]+q1[2]*q1[2]+q1[3]*q1[3]);
++        if (n0<0.5||n1<0.5) return 0;
++
++        dot=0.0;
++        for (k=0;k<4;k++) dot+=(q0[k]/n0)*(q1[k]/n1);
++        if (dot<0.0) {
++            for (k=0;k<4;k++) q1[k]=-q1[k];
++            dot=-dot;
++        }
++        if (dot>1.0) dot=1.0;
++
++        if (dot>0.999995) {
++            w0=1.0-u; w1=u;
++        }
++        else {
++            theta=acos(dot);
++            st=sin(theta);
++            w0=sin((1.0-u)*theta)/st;
++            w1=sin(u*theta)/st;
++        }
++        for (k=0;k<4;k++) q[k]=w0*(q0[k]/n0)+w1*(q1[k]/n1);
 +    }
-+    for (k=0;k<4;k++) q[k]=w0*(q0[k]/n0)+w1*(q1[k]/n1);
 +    nq=sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
 +    if (!isfinite(nq)||nq<0.5) return 0;
 +    for (k=0;k<4;k++) q[k]/=nq;
@@ -276,7 +281,7 @@ diff --git a/src/preceph.c b/src/preceph.c
  /* read satellite antenna parameters -------------------------------------------
  * read satellite antenna parameters
  * args   : char   *file       I   antenna parameter file
-@@ -748,17 +992,20 @@
+@@ -748,17 +995,20 @@ extern void satantoff(gtime_t time, const double *rs, int sat, const nav_t *nav,
  
      dant[0]=dant[1]=dant[2]=0.0;
  
@@ -309,9 +314,10 @@ diff --git a/src/preceph.c b/src/preceph.c
      /* iono-free LC coefficients */
      sys=satsys(sat,NULL);
 diff --git a/src/rtkcmn.c b/src/rtkcmn.c
+index bd9b1fc..dba4247 100644
 --- a/src/rtkcmn.c
 +++ b/src/rtkcmn.c
-@@ -3338,6 +3338,7 @@
+@@ -3338,6 +3338,7 @@ extern void freenav(nav_t *nav, int opt)
      if (opt&0x10) {free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;}
      if (opt&0x20) {free(nav->alm ); nav->alm =NULL; nav->na=nav->namax=0;}
      if (opt&0x40) {free(nav->tec ); nav->tec =NULL; nav->nt=nav->ntmax=0;}
@@ -320,9 +326,10 @@ diff --git a/src/rtkcmn.c b/src/rtkcmn.c
  
  /* execute command -------------------------------------------------------------
 diff --git a/src/rtklib.h b/src/rtklib.h
+index 8fb358e..14b45ab 100644
 --- a/src/rtklib.h
 +++ b/src/rtklib.h
-@@ -714,6 +714,12 @@
+@@ -714,6 +714,12 @@ typedef struct {        /* precise clock type */
      float  std[MAXSAT][1]; /* satellite clock std (s) */
  } pclk_t;
  
@@ -335,7 +342,7 @@ diff --git a/src/rtklib.h b/src/rtklib.h
  typedef struct {        /* SBAS ephemeris type */
      int sat;            /* satellite number */
      gtime_t t0;         /* reference epoch time (GPST) */
-@@ -869,6 +875,7 @@
+@@ -869,6 +875,7 @@ typedef struct {        /* navigation data type */
      int ns,nsmax;       /* number of sbas ephemeris */
      int ne,nemax;       /* number of precise ephemeris */
      int nc,ncmax;       /* number of precise clock */
@@ -343,7 +350,7 @@ diff --git a/src/rtklib.h b/src/rtklib.h
      int na,namax;       /* number of almanac data */
      int nt,ntmax;       /* number of tec grid data */
      eph_t *eph;         /* GPS/QZS/GAL/BDS/IRN ephemeris */
-@@ -876,6 +883,7 @@
+@@ -876,6 +883,7 @@ typedef struct {        /* navigation data type */
      seph_t *seph;       /* SBAS ephemeris */
      peph_t *peph;       /* precise ephemeris */
      pclk_t *pclk;       /* precise clock */
@@ -351,7 +358,7 @@ diff --git a/src/rtklib.h b/src/rtklib.h
      alm_t *alm;         /* almanac data */
      tec_t *tec;         /* tec grid data */
      erp_t  erp;         /* earth rotation parameters */
-@@ -1688,6 +1696,9 @@
+@@ -1688,6 +1696,9 @@ EXPORT void satposs(gtime_t time, const obsd_t *obs, int n, const nav_t *nav,
  EXPORT void setseleph(int sys, int sel);
  EXPORT int  getseleph(int sys);
  EXPORT void readsp3(const char *file, nav_t *nav, int opt);

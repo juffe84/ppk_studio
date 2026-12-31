@@ -5267,8 +5267,17 @@ def _prepare_ppk_inputs(
         "-sys",
         systems,
     ]
-    brdc_navs = [n for n in nav_list if not is_precise_orbit_file(n) and not is_ionex_file(n) and not is_orbex_file(n)][:12]
     precise_navs = [n for n in nav_list if is_precise_orbit_file(n) or is_ionex_file(n) or is_orbex_file(n)]
+    # rnx2rtkp enforces MAXFILE=16 total inputs (rover + base + brdc + precise)
+    max_brdc = max(0, 16 - 2 - len(precise_navs))
+    all_brdc = [n for n in nav_list if not is_precise_orbit_file(n) and not is_ionex_file(n) and not is_orbex_file(n)]
+    if len(precise_navs) > 14:
+        precise_navs = precise_navs[:14]
+        if log_cb:
+            log_cb("[Varoitus] rnx2rtkp enimmäismäärä on 16 syöttötiedostoa; osaa tarkoista tuotteista ei voitu välittää.")
+    brdc_navs = all_brdc[:max_brdc]
+    if len(all_brdc) > len(brdc_navs) and log_cb:
+        log_cb(f"[Info] rnx2rtkp 16 tiedoston raja: rajattiin brdc-tiedostot {len(all_brdc)} → {len(brdc_navs)}, jotta tarkat tuotteet (SP3/INX/OBX) mahtuvat mukaan.")
     input_files = [str(rover_obs_run), str(base_obs_run)] + [str(n) for n in (brdc_navs + precise_navs)]
     return {
         "job_dir": job_dir,

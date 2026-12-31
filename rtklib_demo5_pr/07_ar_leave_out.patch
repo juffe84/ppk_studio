@@ -1,0 +1,245 @@
+diff --git a/src/rtkpos.c b/src/rtkpos.c
+index 86db3a9..5bfc306 100644
+--- a/src/rtkpos.c
++++ b/src/rtkpos.c
+@@ -2262,6 +2262,187 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+     return nb; /* number of ambiguities */
+ }
+ 
++/* per-thread confirmation state for leave-one-out partial AR ----------------*/
++typedef struct {
++    const rtk_t *rtk;
++    int valid;
++    int mode;
++    int dir;
++    int last_epoch;
++    gtime_t last_sol_time;
++    double nom_dt;
++    gtime_t since;
++    gtime_t last;
++    double corr[3];
++} lo_confirm_t;
++
++static THREADLOCAL lo_confirm_t g_lo_confirm = {0};
++
++static void lo_confirm_track_epoch(const rtk_t *rtk)
++{
++    double dt_step;
++    int dir=0;
++
++    if (rtk->epoch<=1||g_lo_confirm.rtk!=rtk||g_lo_confirm.mode!=rtk->opt.mode||
++        rtk->epoch<=g_lo_confirm.last_epoch) {
++        memset(&g_lo_confirm,0,sizeof(g_lo_confirm));
++        g_lo_confirm.rtk=rtk;
++        g_lo_confirm.mode=rtk->opt.mode;
++        g_lo_confirm.last_epoch=rtk->epoch;
++        g_lo_confirm.last_sol_time=rtk->sol.time;
++        return;
++    }
++    dt_step=timediff(rtk->sol.time,g_lo_confirm.last_sol_time);
++    if (dt_step>0.0) dir=1;
++    else if (dt_step<0.0) dir=-1;
++    if (g_lo_confirm.dir!=0&&dir!=0&&dir!=g_lo_confirm.dir) {
++        g_lo_confirm.valid=0;
++        g_lo_confirm.nom_dt=0.0;
++    }
++    if (dir!=0) g_lo_confirm.dir=dir;
++    /* Update nominal sampling interval only from normal steps (never inflate on gaps) */
++    if (fabs(dt_step)>0.0&&fabs(dt_step)<=60.0) {
++        if (g_lo_confirm.nom_dt<=0.0||fabs(dt_step)<g_lo_confirm.nom_dt)
++            g_lo_confirm.nom_dt=fabs(dt_step);
++    }
++    g_lo_confirm.last_epoch=rtk->epoch;
++    g_lo_confirm.last_sol_time=rtk->sol.time;
++}
++
++/* leave-one-out partial AR when full AR fails -------------------------------*/
++static int resamb_leave_one_out(rtk_t *rtk, double *bias, double *xa,
++                                int gps, int glo, int sbs, int nf,
++                                const double *el_base)
++{
++    static const double disagree_m=0.05;
++    static const double confirm_s=1.0;
++    int saved_lock[MAXSAT][NFREQ];
++    unsigned char saved_fix[MAXSAT][NFREQ];
++    int cands[MAXSAT],nc=0,best_s=0,best_nb=0,pass_cnt=0,nb=0;
++    int *ix_tmp,s,f,ci,pi,pj,disagree=0,min_drop;
++    float orig_ratio=rtk->sol.ratio,orig_thres=rtk->sol.thres;
++    float best_ratio=-1.0f;
++    int orig_nb_ar=rtk->nb_ar;
++    double best_xa[3]={0},pass_xa[MAXSAT][3];
++
++    for (s=0;s<MAXSAT;s++) {
++        for (f=0;f<NFREQ;f++) {
++            saved_lock[s][f]=rtk->ssat[s].lock[f];
++            saved_fix[s][f]=rtk->ssat[s].fix[f];
++        }
++    }
++    ix_tmp=imat(rtk->nx,2);
++    ddidx(rtk,ix_tmp,gps,glo,sbs,el_base);
++    free(ix_tmp);
++    for (s=0;s<MAXSAT;s++) {
++        for (f=0;f<nf;f++) {
++            if (rtk->ssat[s].fix[f]==2) { cands[nc++]=s+1; break; }
++        }
++    }
++    /* Respect mindropsats AND guarantee at least minfixsats remain after dropping 1 sat */
++    min_drop=rtk->opt.mindropsats>0?rtk->opt.mindropsats:0;
++    if (nc<min_drop||nc-1<rtk->opt.minfixsats) {
++        g_lo_confirm.valid=0;
++        goto restore_fail;
++    }
++
++    for (ci=0;ci<nc;ci++) {
++        int cand=cands[ci],lk_bak[NFREQ],nbt;
++        float rt,th;
++        for (f=0;f<nf;f++) {
++            lk_bak[f]=rtk->ssat[cand-1].lock[f];
++            rtk->ssat[cand-1].lock[f]=-1;
++        }
++        nbt=resamb_LAMBDA(rtk,bias,xa,gps,glo,sbs,el_base);
++        rt=rtk->sol.ratio;
++        th=rtk->sol.thres;
++        if (nbt>1&&rt>=th) {
++            if (pass_cnt<MAXSAT) {
++                pass_xa[pass_cnt][0]=rtk->xa[0];
++                pass_xa[pass_cnt][1]=rtk->xa[1];
++                pass_xa[pass_cnt][2]=rtk->xa[2];
++                pass_cnt++;
++            }
++            if (rt>best_ratio) {
++                best_ratio=rt;
++                best_s=cand;
++                best_nb=nbt;
++                best_xa[0]=rtk->xa[0];
++                best_xa[1]=rtk->xa[1];
++                best_xa[2]=rtk->xa[2];
++            }
++        }
++        for (f=0;f<nf;f++) rtk->ssat[cand-1].lock[f]=lk_bak[f];
++    }
++    if (best_nb<=1||best_s<=0) {
++        g_lo_confirm.valid=0;
++        goto restore_fail;
++    }
++
++    /* All-pairs check: refuse fix if ANY two passing subsets disagree by >5 cm */
++    for (pi=0;pi<pass_cnt&&!disagree;pi++) {
++        for (pj=pi+1;pj<pass_cnt;pj++) {
++            double dx=pass_xa[pi][0]-pass_xa[pj][0];
++            double dy=pass_xa[pi][1]-pass_xa[pj][1];
++            double dz=pass_xa[pi][2]-pass_xa[pj][2];
++            if (dx*dx+dy*dy+dz*dz>disagree_m*disagree_m) {
++                disagree=1;
++                break;
++            }
++        }
++    }
++    if (disagree) {
++        trace(3,"AR leave-out: subsets disagree (>%.2fm)\n",disagree_m);
++        g_lo_confirm.valid=0;
++        goto restore_fail;
++    }
++    /* Require consistent correction across >=1s using prior nominal dt (never post-gap tt) */
++    {
++        double corr[3]={best_xa[0]-rtk->x[0],best_xa[1]-rtk->x[1],best_xa[2]-rtk->x[2]};
++        double max_gap=g_lo_confirm.nom_dt>1.0?1.5*g_lo_confirm.nom_dt:1.5;
++        if (!g_lo_confirm.valid||
++            fabs(timediff(rtk->sol.time,g_lo_confirm.last))>max_gap||
++            sqrt(SQR(corr[0]-g_lo_confirm.corr[0])+
++                 SQR(corr[1]-g_lo_confirm.corr[1])+
++                 SQR(corr[2]-g_lo_confirm.corr[2]))>disagree_m) {
++            g_lo_confirm.since=rtk->sol.time;
++            g_lo_confirm.valid=1;
++        }
++        g_lo_confirm.corr[0]=corr[0];
++        g_lo_confirm.corr[1]=corr[1];
++        g_lo_confirm.corr[2]=corr[2];
++        g_lo_confirm.last=rtk->sol.time;
++        if (fabs(timediff(rtk->sol.time,g_lo_confirm.since))<confirm_s-1e-3) {
++            trace(3,"AR leave-out: awaiting confirmation (sat=%d ratio=%.2f)\n",
++                  best_s,best_ratio);
++            goto restore_fail;
++        }
++    }
++    /* Recompute winning subset cleanly, then restore satellite lock counts */
++    for (f=0;f<nf;f++) rtk->ssat[best_s-1].lock[f]=-1;
++    nb=resamb_LAMBDA(rtk,bias,xa,gps,glo,sbs,el_base);
++    for (s=0;s<MAXSAT;s++) {
++        for (f=0;f<NFREQ;f++) rtk->ssat[s].lock[f]=saved_lock[s][f];
++    }
++    if (nb>1) {
++        trace(3,"AR leave-out: accepted excluding sat=%d (nb=%d ratio=%.2f)\n",
++              best_s,nb,rtk->sol.ratio);
++        return nb;
++    }
++    g_lo_confirm.valid=0;
++
++restore_fail:
++    for (s=0;s<MAXSAT;s++) {
++        for (f=0;f<NFREQ;f++) {
++            rtk->ssat[s].lock[f]=saved_lock[s][f];
++            rtk->ssat[s].fix[f]=saved_fix[s][f];
++        }
++    }
++    rtk->sol.ratio=orig_ratio;
++    rtk->sol.thres=orig_thres;
++    rtk->nb_ar=orig_nb_ar;
++    return 0;
++}
+ /* resolve integer ambiguity by LAMBDA using partial fix techniques and multiple attempts -----------------------*/
+ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sat,
+                              int nf, int ns, const double *el_base)
+@@ -2277,17 +2458,20 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+     trace(3,"prevRatios= %.3f %.3f\n",rtk->sol.prev_ratio1,rtk->sol.prev_ratio2);
+     trace(3,"num ambiguities used last AR: %d\n",rtk->nb_ar);
+ 
++    lo_confirm_track_epoch(rtk);
++
+     /* skip AR if don't meet criteria */
+     if (rtk->opt.mode<=PMODE_DGPS||rtk->opt.modear==ARMODE_OFF||
+         rtk->opt.thresar[0]<1.0||posvar>rtk->opt.thresar[1]) {
+         trace(3,"Skip AR\n");
++        g_lo_confirm.valid=0;
+         rtk->sol.ratio=0.0;
+         rtk->sol.prev_ratio1=rtk->sol.prev_ratio2=0.0;
+         rtk->nb_ar=0;
+         return 0;
+     }
+     // If no fix on previous sample and enough sats, exclude next sat in list.
+-    int lockc[NFREQ],excsat=0,nbsat=0;
++    int lockc[NFREQ]={0},excsat=0,nbsat=0;
+     for (int i=0;i<ns;i++) {
+       for (int f=0;f<nf;f++) {
+         if (rtk->ssat[sat[i]-1].fix[f]==2) {
+@@ -2296,7 +2480,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+         }
+       }
+     }
+-    if (rtk->sol.prev_ratio2<rtk->sol.thres&&nbsat>=rtk->opt.mindropsats) { 
++    if (0&&rtk->sol.prev_ratio2<rtk->sol.thres&&nbsat>=rtk->opt.mindropsats) {
+       // Find the position of the last excluded sat.
+       int i = 0;
+       if (rtk->excsat != 0) {
+@@ -2389,6 +2573,13 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
+       trace(3, "AR: restore sat %d\n", excsat);
+     }
+ 
++    if (nb<=0) {
++        nb=resamb_leave_one_out(rtk,bias,xa,gps1,glo1,sbas1,nf,el_base);
++    }
++    else {
++        g_lo_confirm.valid=0;
++    }
++
+     rtk->sol.prev_ratio1=ratio1>0?ratio1:rtk->sol.ratio;
+     rtk->sol.prev_ratio2=rtk->sol.ratio;
+ 
+@@ -2758,6 +2949,7 @@ extern void rtkinit(rtk_t *rtk, const prcopt_t *opt)
+     rtk->initial_mode=rtk->opt.mode;
+     rtk->sol.thres=(float)opt->thresar[0];
+     rtk->intpres_nb=0;
++    if (g_lo_confirm.rtk==rtk) memset(&g_lo_confirm,0,sizeof(g_lo_confirm));
+ }
+ /* free rtk control ------------------------------------------------------------
+ * free memory for rtk control struct

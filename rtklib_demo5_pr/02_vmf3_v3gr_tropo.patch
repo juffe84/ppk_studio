@@ -1,7 +1,8 @@
 diff --git a/src/options.c b/src/options.c
+index 29d6642..b352183 100644
 --- a/src/options.c
 +++ b/src/options.c
-@@ -195,6 +195,7 @@
+@@ -195,6 +195,7 @@ EXPORT opt_t sysopts[]={
      {"file-dcbfile",    2,  (void *)&filopt_.dcb,        ""     },
      {"file-eopfile",    2,  (void *)&filopt_.eop,        ""     },
      {"file-blqfile",    2,  (void *)&filopt_.blq,        ""     },
@@ -9,7 +10,7 @@ diff --git a/src/options.c b/src/options.c
      {"file-tempdir",    2,  (void *)&filopt_.tempdir,    ""     },
      {"file-geexefile",  2,  (void *)&filopt_.geexe,      ""     },
      {"file-solstatfile",2,  (void *)&filopt_.solstat,    ""     },
-@@ -530,6 +531,7 @@
+@@ -530,6 +531,7 @@ extern void resetsysopts(void)
      filopt_.geoid  [0]='\0';
      filopt_.dcb    [0]='\0';
      filopt_.blq    [0]='\0';
@@ -18,9 +19,10 @@ diff --git a/src/options.c b/src/options.c
      filopt_.trace  [0]='\0';
      elmask_=15.0;
 diff --git a/src/postpos.c b/src/postpos.c
+index c1202ed..497b3ed 100644
 --- a/src/postpos.c
 +++ b/src/postpos.c
-@@ -993,6 +993,70 @@
+@@ -993,6 +993,70 @@ static void readotl(prcopt_t *popt, const char *file, const sta_t *sta)
          readblq(file,sta[i].name,popt->odisp[i]);
      }
  }
@@ -91,7 +93,7 @@ diff --git a/src/postpos.c b/src/postpos.c
  /* write header to output file -----------------------------------------------*/
  static int outhead(const char *outfile, const char **infile, int n,
                     const prcopt_t *popt, const solopt_t *sopt)
-@@ -1049,7 +1113,7 @@
+@@ -1049,7 +1113,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      prcopt_t popt_=*popt;
      char tracefile[1024],statfile[1024],path[1024],outfiletm[1024]={0};
      const char *ext;
@@ -100,7 +102,7 @@ diff --git a/src/postpos.c b/src/postpos.c
  
      trace(3,"execses : n=%d outfile=%s\n",n,outfile);
  
-@@ -1115,15 +1179,33 @@
+@@ -1115,15 +1179,33 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      if (popt_.mode>PMODE_SINGLE&&*fopt->blq) {
          readotl(&popt_,fopt->blq,stas);
      }
@@ -134,7 +136,7 @@ diff --git a/src/postpos.c b/src/postpos.c
              free(rtk_ptr);
              return 0;
          }
-@@ -1131,6 +1213,7 @@
+@@ -1131,6 +1213,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      else if (PMODE_DGPS<=popt_.mode&&popt_.mode<=PMODE_STATIC_START) {
          if (!antpos(&popt_,2,&obss,&navs,stas,fopt->stapos)) {
              freeobsnav(&obss,&navs);
@@ -142,7 +144,7 @@ diff --git a/src/postpos.c b/src/postpos.c
              free(rtk_ptr);
              return 0;
          }
-@@ -1145,6 +1228,7 @@
+@@ -1145,6 +1228,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
      /* write header to output file */
      if (flag&&!outhead(outfile,infile,n,&popt_,sopt)) {
          freeobsnav(&obss,&navs);
@@ -150,7 +152,7 @@ diff --git a/src/postpos.c b/src/postpos.c
          free(rtk_ptr);
          return 0;
      }
-@@ -1221,6 +1305,7 @@
+@@ -1221,6 +1305,7 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
          free(rbb);
      }
      /* free rtk, obs and nav data */
@@ -158,7 +160,7 @@ diff --git a/src/postpos.c b/src/postpos.c
      free(rtk_ptr);
      freeobsnav(&obss,&navs);
  
-@@ -1267,7 +1352,7 @@
+@@ -1267,7 +1352,7 @@ static int execses_r(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
                  /* execute processing session */
                  stat=execses(ts,te,ti,popt,sopt,fopt,flag,(const char **)ifile,index,n,ofile);
              }
@@ -167,7 +169,7 @@ diff --git a/src/postpos.c b/src/postpos.c
          }
          free(rov_); for (i=0;i<n;i++) free(ifile[i]);
      }
-@@ -1324,7 +1409,7 @@
+@@ -1324,7 +1409,7 @@ static int execses_b(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
  
                  stat=execses_r(ts,te,ti,popt,sopt,fopt,flag,(const char **)ifile,index,n,(const char *)ofile,rov);
              }
@@ -176,7 +178,7 @@ diff --git a/src/postpos.c b/src/postpos.c
          }
          free(base_); for (i=0;i<n;i++) free(ifile[i]);
      }
-@@ -1459,7 +1544,7 @@
+@@ -1459,7 +1544,7 @@ extern int postpos(gtime_t ts, gtime_t te, double ti, double tu,
              stat=execses_b(tts,tte,ti,popt,sopt,fopt,flag,(const char **)ifile,index,nf,(const char *)ofile,
                             rov,base);
  
@@ -186,9 +188,10 @@ diff --git a/src/postpos.c b/src/postpos.c
          for (i=0;i<MAXINFILE;i++) free(ifile[i]);
      }
 diff --git a/src/rtklib.h b/src/rtklib.h
+index aff1734..b5b580c 100644
 --- a/src/rtklib.h
 +++ b/src/rtklib.h
-@@ -1041,6 +1041,14 @@
+@@ -1041,6 +1041,14 @@ typedef struct {        /* SNR mask type */
      double mask[MAXFREQ][9]; /* mask (dBHz) at 5,10,...85 deg */
  } snrmask_t;
  
@@ -203,7 +206,7 @@ diff --git a/src/rtklib.h b/src/rtklib.h
  typedef struct {        /* processing options type */
      int mode;           /* positioning mode (PMODE_???) */
      int soltype;        /* solution type (0:forward,1:backward,2:combined) */
-@@ -1105,6 +1113,8 @@
+@@ -1105,6 +1113,8 @@ typedef struct {        /* processing options type */
      double odisp[2][2][11][3]; // Ocean tide loading parameters {rov,base}{amp,phase}
      int  freqopt;       /* disable L2-AR */
      char pppopt[256];   /* ppp option */
@@ -212,7 +215,7 @@ diff --git a/src/rtklib.h b/src/rtklib.h
  } prcopt_t;
  
  typedef struct {        /* solution options type */
-@@ -1138,6 +1148,7 @@
+@@ -1138,6 +1148,7 @@ typedef struct {        /* file options type */
      char dcb    [MAXSTRPATH]; /* dcb data file */
      char eop    [MAXSTRPATH]; /* eop data file */
      char blq    [MAXSTRPATH]; /* ocean tide loading blq file */
@@ -221,6 +224,7 @@ diff --git a/src/rtklib.h b/src/rtklib.h
      char geexe  [MAXSTRPATH]; /* google earth exec file */
      char solstat[MAXSTRPATH]; /* solution statistics file */
 diff --git a/src/rtkpos.c b/src/rtkpos.c
+index cb8575a..488cc26 100644
 --- a/src/rtkpos.c
 +++ b/src/rtkpos.c
 @@ -49,6 +49,7 @@
@@ -231,7 +235,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  
  /* algorithm configuration -------------------------------------------------- */
  #define STD_PREC_VAR_THRESH 0  /* pos variance threshold to skip standard precision */
-@@ -1143,6 +1144,94 @@
+@@ -1141,6 +1142,94 @@ static void zdres_sat(int base, double r, const obsd_t *obs, const nav_t *nav,
          O   y[(0:1)+i*2] = zero diff residuals {phase,code} (m)
          O   e    = line of sight unit vectors to sats
          O   azel = [az, el] to sats                                           */
@@ -326,7 +330,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  static int zdres(int base, const obsd_t *obs, int n, const double *rs,
                   const double *dts, const double *var, const int *svh,
                   const nav_t *nav, const double *rr, const prcopt_t *opt,
-@@ -1183,10 +1272,28 @@
+@@ -1181,10 +1270,28 @@ static int zdres(int base, const obsd_t *obs, int n, const double *rs,
          /* adjust range for satellite clock-bias */
          r+=-CLIGHT*dts[i*2];
  
@@ -359,7 +363,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  
          /* calc receiver antenna phase center correction */
          antmodel(opt->pcvr+base,opt->antdel[base],azel+i*2,opt->posopt[1],
-@@ -1287,7 +1394,15 @@
+@@ -1285,7 +1392,15 @@ static double prectrop(gtime_t time, const double *pos, int r,
      int i=IT(r,opt);
  
      /* wet mapping function */
@@ -376,17 +380,21 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  
      if (opt->tropopt>=TROPOPT_ESTG&&azel[1]>0.0) {
  
-@@ -1667,7 +1782,7 @@
+@@ -1665,8 +1780,9 @@ static int ar_sat_ok(const rtk_t *rtk, int s, int f, int m, int sbs)
      if (rtk->opt.ionoopt==IONOOPT_IFLC) {
          const ambc_t *a=rtk->ambc+s;
          int f2=seliflc(rtk->opt.nf,ss->sys);
 -        if ((ss->slip[f2]&LLI_HALFC)||a->LC[1]<=0.0||a->LC[2]<=0.0||
+-            fabs(a->LC[1]-a->LC[2])<1.0||mw_meanvar(a)<0.0) return 0;
 +        if ((ss->slip[f2]&LLI_HALFC)||!isfinite(a->LC[0])||!isfinite(a->LC[1])||!isfinite(a->LC[2])||a->LC[1]<=0.0||a->LC[2]<=0.0||
-             fabs(a->LC[1]-a->LC[2])<1.0||mw_meanvar(a)<0.0) return 0;
++            fabs(a->LC[1]-a->LC[2])<1.0||mw_meanvar(a)<0.0||
++            fabs(timediff(rtk->sol.time,a->epoch[0]))>120.0) return 0;
      }
      return 1;
+ }
 diff --git a/src/vmf3_coeffs.h b/src/vmf3_coeffs.h
 new file mode 100644
+index 0000000..2944eae
 --- /dev/null
 +++ b/src/vmf3_coeffs.h
 @@ -0,0 +1,781 @@

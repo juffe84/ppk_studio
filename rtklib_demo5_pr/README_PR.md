@@ -1,15 +1,17 @@
 # RTKLIB `demo5` Upstream Patch Package
 
-This directory contains clean, verified `git diff` patches generated against `rtklibexplorer/RTKLIB` (`main` / `demo5`, base commit `c89aadd8`), adding five modular capabilities for long-baseline and multi-GNSS PPK processing:
+This directory contains clean, verified `git diff` patches generated against `rtklibexplorer/RTKLIB` (`main` / `demo5`, base commit `c89aadd8`), adding seven modular capabilities for long-baseline and multi-GNSS PPK processing:
 
 1. **`01_mw_iflc_ar.patch`** — Melbourne–Wübbena Wide-Lane (`L5`) + Narrow-Lane (`L3`) Integer Ambiguity Resolution for `IONOOPT_IFLC` (`pos1-ionoopt=dual-freq`).
 2. **`02_vmf3_v3gr_tropo.patch`** — External station-specific TU Wien `VMF3 / V3GR` Numerical Weather Model troposphere table support (`file-vmffile`), including true degree/order-12 `VMF3` spherical-harmonic mapping (`src/vmf3_coeffs.h`), dynamic table storage/validation, and Chen & Herring (1997) N/E gradients.
 3. **`03_galileo_rec_antex.patch`** — Galileo receiver ANTEX PCO/PCV support (`E01`, `E07`→E5b slot 1, `E05`, `E06`→slot 3 when `NFREQ >= 4`) via `antmodel_sys()` with clean fallback to GPS `G01/G02/G05`.
 4. **`04_azel_per_rcv.patch`** — Separate rover and base elevation handling inside `src/rtkpos.c` (`varerr()`, `udion()`, MW `udbias()` gate/SNR/`codevar`, `ar_sat_ok()`, `holdamb()`, `manage_amb_LAMBDA()`) without altering `ssat_t` ABI (inspired by `ourairquality/RTKLIB` commit `195e5527`).
 5. **`05_orbex_attitude.patch`** — ORBEX (`%=ORBEX`, `.obx`/`.OBX`) precise satellite attitude quaternion reader, bug-free epoch merger, SLERP interpolator, and integration directly into `satantoff()` with nominal yaw-steering fallback (inspired by `ourairquality/RTKLIB` commit `bbfeab47`, fixing its `combpatt()` out-of-bounds index bug and wiring `pephatt()` into `satantoff()`).
-6. **`all_rtklib_changes.patch`** — Combined diff of all five features across `src/`.
+6. **`06_fix_consistency.patch`** — Honest fixed-position covariance scaling (`rtk->Pa[0..2,0..2]`) from ambiguity misfit (`dot(y, db) / nb`) and 3D fix–float position NIS (`χ²(3, 0.999) = 16.266`) without altering ABI or adding hard false rejections (inspired by `rsasaki0109/gnssplusplus-library` `rtk_fix_consistency.cpp`).
+7. **`07_ar_leave_out.patch`** — Systematic single-satellite leave-one-out partial AR fallback (`resamb_leave_one_out()`) with `5 cm` subset-disagreement and `dt`-scaled `1.0 s` confirmation guards (inspired by `rsasaki0109/gnssplusplus-library` `rtk_ar_leave_out.cpp`).
+8. **`all_rtklib_changes.patch`** — Combined diff of all seven features across `src/`.
 
-All patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02` → `03` → `04` → `05`) via `git apply --check`.
+All patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02` → `03` → `04` → `05` → `06` → `07`) via `git apply --check`.
 
 ---
 
@@ -150,6 +152,82 @@ On long baselines (500–5,000+ km), Earth curvature changes a satellite's eleva
 
 ---
 
+## Patch 6: Fix–Float Covariance Consistency (`06_fix_consistency.patch`)
+
+**Modified file:** `src/rtkpos.c` *(inspired by `rsasaki0109/gnssplusplus-library` `rtk_fix_consistency.cpp`, zero ABI change)*
+
+### Problem Addressed
+When unmodeled biases (e.g., broadcast ionosphere/ephemeris errors or degraded troposphere) slip past LAMBDA ratio testing, `rtk->Pa = rtk->P - Qab*Qb^-1*Qab'` still reports sub-millimeter formal uncertainty — causing `combres()` and Multibase `1/σ²` weighting to heavily trust bad baselines (e.g., `MRAI` `brdc` reporting `0.56 mm` `sdU` despite a `−26.1 mm` error).
+
+### Implementation Summary
+- Adds `ldlt3_solve()` (pure C99, zero heap alloc, `1e-14` pivot floor) and `apply_fix_cov_consistency()` called in `resamb_LAMBDA()` right after `rtk->Pa` is computed.
+- Computes `misfit = dot(y, db) / nb` (fallback `s[0]/nb`), 3D `jump = rtk->xa[0..2] - rtk->x[0..2]`, `dcov = Qab3 * Qb^-1 * Qab3'`, and `position_nis = jump' * dcov^-1 * jump`.
+- Symmetrizes only the 3×3 position block `rtk->Pa[0..2, 0..2]`, scales by `max(1.0, misfit)`, and adds `jump * jump'` when `position_nis > 16.266` (`χ²(3, 0.999)`). Does **not** alter `rtk->P`, `rtk->xa`, GLONASS `icbias` states, or fix acceptance.
+- Hard rejection thresholds (`misfit > 4.0`, `NIS > 16.27`) were benchmarked and intentionally **omitted** from defaults because they destroy valid `brdc` and `IFLC+Saas` fixes (`VAA_BRDC_MRAI` `64.7% → 0.0%`, `0SOV_IFSAAS_BURT` `74.6% → 24.5%`, `0SOV_IFVMF_KLIN` `100% → 98.5%`).
+
+### Key A/B Results (`01..05` → `01..06`)
+| Case | Actual error | `sdE/N/U` (`01..05` → `01..06`) | Note |
+|---|---|---|---|
+| `0SOV_ZTD_BLKS_25km` | `0.0 mm` | `2.10/1.39/4.93` → `2.10/1.39/4.93 mm` | Unchanged on clean `est-ztd` |
+| `0SOV_IFVMF_BURT_798k` | `−8.2 mm U` | `1.98/1.42/2.21` → `3.41/2.73/4.42 mm` | Honest 2× inflation |
+| `0SOV_BRDC_BLKS_25km` | `+10.4/+6.1/−6.1 mm` | `0.40/0.23/0.36` → `11.70/3.23/5.20 mm` | Matches true error |
+| `VAA_BRDC_MRAI_23km` | `−14.6/+13.6/−26.1 mm` | `0.39/0.32/0.56` → `6.72/6.40/5.82 mm` | ~120× lower Multibase weight |
+| `KIN_VAA_BRDC_VAA2_13k` | `rms3D 30.1 mm` | `sdU 11.36` → `32.02 mm` | 3σ coverage `89.5% → 100.0%` |
+
+---
+
+## Patch 7: Leave-One-Out Partial AR (`07_ar_leave_out.patch`)
+
+**Modified file:** `src/rtkpos.c` *(inspired by `rsasaki0109/gnssplusplus-library` `rtk_ar_leave_out.cpp`, zero ABI change)*
+
+### Problem Addressed & Implementation Summary
+- Supersedes `demo5`'s blind round-robin `excsat` (which tests only one satellite per epoch and can take minutes on 30 s data) with same-epoch systematic single-satellite leave-one-out (`resamb_leave_one_out()`) invoked only when full AR + `arfilter` fail.
+- Enforces two safety guards:
+  1. **Subset agreement:** refuses to fix if two passing leave-one-out subsets disagree by `> 0.05 m` in 3D.
+  2. **`dt`-scaled confirmation window:** requires consistent correction (`<= 0.05 m`) across `confirm_s = 1.0 s` with `max_gap = max(1.5, 1.5 * |rtk->tt|)`, using `THREADLOCAL` state keyed to `(rtk, mode, epoch)`. (Testing showed `confirm_s = 0` admitted a `124.4 mm` wrong fix on `KIN_VAA_IFSAAS_VAA2`, eliminated by `confirm_s = 1.0 s`.)
+- Leave-2-out was benchmarked and omitted because it added CPU cost without improving FIX% or accuracy over leave-1-out.
+
+### Key A/B Results (`01..05` → `01..07`)
+| Case | FIX% (`01..05` → `01..07`) | Error / 3σ (`01..05` → `01..07`) |
+|---|---|---|
+| `0SOV_ZTD_BLKS_25km` | `100.00% → 100.00%` | `0.0 → 0.0 mm` |
+| `0SOV_IFVMF_BURT_798k` | `99.55% → 100.00%` | `d3 11.1 → 11.1 mm` |
+| `0SOV_BRDC_BLKS_25km` | `66.81% → 68.26%` | `d3 13.5 → 13.5 mm` (`sdE/N/U 11.7/3.2/5.2`) |
+| `LUL_IFVMF_WUTH_1295k` | `83.32% → 84.82%` | `d3 5.3 → 5.3 mm` (`4` disagreements blocked) |
+| `KIN_VAA_IFSAAS_VAA2` | `99.86% → 100.00%` | `max3D 61.4 → 61.4 mm`, `w10 = 0` |
+| `KIN_VAA_BRDC_VAA2_13k` | `78.85% → 78.22%` | `rms3D 30.1 → 29.5 mm`, `max3D 122.3 → 102.2`, `w5 94 → 87`, `w10 2 → 1`, `3σ 89.5% → 100.0%` |
+
+---
+
+## Code-Review Fixes (2026-12-31)
+
+Fixes applied after independent review of patches `01`–`07` and `ppk_studio.py`:
+
+- **`01_mw_iflc_ar.patch`**:
+  - `valpos()` now applies a `1e-3 m` residual tolerance to zero-variance exact baseline constraints (`type == 3`) instead of accepting arbitrary residuals (e.g., `42 m`).
+  - `relpos()` snapshots `rejc[MAXSAT][NFREQ]` before the fixed `ddres()` call and rejects the fixed candidate if any `fix[f] == 2` locked phase observation was dropped (`!vsat[f]`), outlier-rejected (`rejc > rejc_bak`), or if `n_lk == 0` (blocks the `0759/3040` `rejphase=0.12` `00:13:30` `Q=1 -> Q=2` case and synthetic `2.10 m` outliers).
+- **`02_vmf3_v3gr_tropo.patch` / `04_azel_per_rcv.patch`**:
+  - Added MW staleness check `fabs(timediff(rtk->sol.time, a->epoch[0])) > 120.0` to `ar_sat_ok()` (carried through `04` context).
+- **`05_orbex_attitude.patch`**:
+  - `pephatt()` now allows `natt >= 1`, rejects timestamps outside `[patt[0].time - DTTOL, patt[natt-1].time + DTTOL]` (instead of `±900 s`), returns exact samples within `DTTOL` even if an adjacent epoch is missing, and interpolates only across bracketing intervals `0 < dt <= 120 s` with `0 <= u <= 1`.
+- **`06_fix_consistency.patch`**:
+  - Added pure C99 symmetric 3×3 Jacobi projection `clamp_psd3(pa_tmp, 1e-10)` (`0.01 mm` std floor) before scaling so negative/indefinite pre-existing `rtk->Pa` blocks cannot yield zero/negative variances (demo5 `test7`: `85/114` zero-SD FIX rows and `17/114` all-zero rows reduced to `0/114`). Already-PD blocks are preserved unchanged up to symmetrization.
+- **`07_ar_leave_out.patch`**:
+  - Enforces `mindropsats` (`nc >= mindropsats`) and post-drop `minfixsats` (`nc - 1 >= minfixsats`) before attempting leave-one-out.
+  - Checks all pairs `(pi, pj)` of passing subsets against `disagree_m = 0.05 m` (blocks `73.75 mm` extreme-pair disagreement).
+  - Tracks nominal step interval `nom_dt` (updated only on `0 < |dt_step| <= 60 s`, never inflated by gaps), resets `g_lo_confirm` on `rtkinit()`, pointer/mode/direction change, `epoch <= last_epoch`, gaps `> max(1.5, 1.5 * nom_dt)`, skip/failure paths, and full-AR success.
+  - Removed trailing whitespace on the disabled `excsat` guard line.
+- **`ppk_studio.py`**:
+  - Respects `rnx2rtkp`'s `MAXFILE = 16` input limit by capping broadcast nav files first (`max(0, 16 - 2 - len(precise_navs))`) so `SP3`/`INX`/`OBX` products are not silently dropped.
+
+### Known Remaining Items (Unchanged / Upstream)
+- `02` VMF3 table reduction still uses the rover RINEX header height (sensitive if the header height is far off or the rover moves vertically).
+- `postpos.c` static `combined` mode upstream in `demo5` merges forward and backward FIX solutions without calling `valcomb()`.
+- `01` `restamb()` leaves non-locked ambiguities at their float estimates when `elmaskar > elmin` (kept conservative so unverified fixes are rejected).
+- Unused Qt-RTKPOST `navi_post_opt.cpp` initialization is outside the CLI workflow.
+
+---
+
 ## Observed Validation Results (`rnx2rtkp` Static PPK, 24 h, `G,E`, `l1+l2`, `Rapid` `.sp3` + `VMF3`)
 
 24 h continuous static PPK across 12 baselines (`8.5–1037.4 km`, `86,131` epochs per baseline, `pos1-ionoopt=dual-freq`, `pos2-armode=continuous`, `stats-eratio1=300`, `stats-eratio2=300`, `pos1-elmask=15`, `pos1-tidecorr=solid`, `pos1-posopt1=on`, `pos1-posopt2=on`, `igs20.atx`, `custom` rover L1/L2 PCO+PCV calibration, `V3GR/VMF3` 6 h table, and `NKG2020` `SWEREF99 <-> ITRF2020 [IGC20]` frame alignment). Offsets `dE`, `dN`, and `dH` are in meters relative to the `8.5 km` reference baseline:
@@ -183,12 +261,14 @@ cd RTKLIB
 # Apply either combined:
 git apply /path/to/ppk_studio/rtklib_demo5_pr/all_rtklib_changes.patch
 
-# Or individually as five separate PRs (apply in order):
+# Or individually as seven separate PRs (apply in order):
 git apply /path/to/ppk_studio/rtklib_demo5_pr/01_mw_iflc_ar.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/02_vmf3_v3gr_tropo.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/03_galileo_rec_antex.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/04_azel_per_rcv.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/05_orbex_attitude.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/06_fix_consistency.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/07_ar_leave_out.patch
 
 # Build rnx2rtkp
 cd app/consapp/rnx2rtkp/gcc

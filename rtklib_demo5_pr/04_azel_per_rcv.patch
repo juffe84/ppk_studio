@@ -1,7 +1,8 @@
 diff --git a/src/rtkpos.c b/src/rtkpos.c
+index a750d74..9d4e8b6 100644
 --- a/src/rtkpos.c
 +++ b/src/rtkpos.c
-@@ -399,14 +399,15 @@
+@@ -399,14 +399,15 @@ static double gfobs(const obsd_t *obs, int i, int j, int k, const nav_t *nav)
      return L1*CLIGHT/freq1-L2*CLIGHT/freq2;
  }
  /* single-differenced measurement error variance -----------------------------*/
@@ -19,7 +20,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      int nf=NF(opt),frq,code;
  
      frq=f%nf;code=f<nf?0:1;
-@@ -431,8 +432,8 @@
+@@ -431,8 +432,8 @@ static double varerr(int sat, int sys, double el, double snr_rover, double snr_b
      b=fact*opt->err[2];  /* el term */
      c=opt->err[3]*bl/1E4; /* baseline term */
      d=CLIGHT*opt->sclkstab*dt; /* clock term */
@@ -30,7 +31,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      if (opt->err[6]>0) {  /* add SNR term */
          e=fact*opt->err[6];
          var+=e*e*(pow(10,0.1*MAX(snr_max-snr_rover,0))+
-@@ -569,7 +570,8 @@
+@@ -569,7 +570,8 @@ static void udpos(rtk_t *rtk, double tt)
      free(ix); free(F); free(P); free(FP); free(x); free(xp);
  }
  /* temporal update of ionospheric parameters ---------------------------------*/
@@ -40,7 +41,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  {
      double el,fact;
      int i,j;
-@@ -591,8 +593,10 @@
+@@ -591,8 +593,10 @@ static void udion(rtk_t *rtk, double tt, double bl, const int *sat, int ns)
              initx(rtk,1E-6,SQR(rtk->opt.std[1]*bl/1E4),j);
          }
          else {
@@ -52,7 +53,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
              fact=cos(el);
              rtk->P[j+j*rtk->nx]+=SQR(rtk->opt.prn[1]*bl/1E4*fact)*fabs(tt);
          }
-@@ -853,7 +857,8 @@
+@@ -853,7 +857,8 @@ static int mw_pair(const rtk_t *rtk, int i, int j)
  }
  /* temporal update of phase biases -------------------------------------------*/
  static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
@@ -62,7 +63,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  {
      double cp,pr,cp1,cp2,pr1,pr2,*bias,*mw_ep,offset,freqi,freq1,freq2,C1,C2,d1,d2;
      int i,j,k,m,slip,rejc,reset,nf=NF(&rtk->opt),f2,n_mw;
-@@ -969,15 +974,18 @@
+@@ -969,15 +974,18 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
                  mw_ep[i]=(cp1-cp2)-((freq1-freq2)/CLIGHT)*((freq1*pr1+freq2*pr2)/(freq1+freq2));
                  {
                      ambc_t *a=rtk->ambc+sat[i]-1;
@@ -84,7 +85,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                      }
                      if (a->n[0]>0&&(fabs(a->LC[1]-freq1)>=1.0||fabs(a->LC[2]-freq2)>=1.0)) reset_mw(a);
                      if (a->n[0]>0&&(fabs(timediff(obs[iu[i]].time,a->epoch[0]))>120.0||
-@@ -1010,7 +1018,7 @@
+@@ -1010,7 +1018,7 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
              }
              for (i=0;i<ns;i++) {
                  ambc_t *a=rtk->ambc+sat[i]-1;
@@ -93,7 +94,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                  if (!mw_ok[i]) continue;
                  if (a->n[0]>0&&(fabs(timediff(obs[iu[i]].time,a->epoch[0]))<DTTOL||
                      fabs(timediff(obs[ir[i]].time,a->epoch[2]))<DTTOL)) continue;
-@@ -1024,9 +1032,13 @@
+@@ -1024,9 +1032,13 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
                  n_mw=++a->n[0];
                  d1=mw_ep[i]-a->LC[0]; a->LC[0]+=d1/n_mw;
                  d2=mw_ep[i]-a->LC[0]; a->LCv[0]+=d1*d2;
@@ -110,7 +111,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
              }
          }
          /* correct phase-bias offset to ensure phase-code coherency */
-@@ -1051,7 +1063,8 @@
+@@ -1051,7 +1063,8 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
  }
  /* Temporal update of states --------------------------------------------------*/
  static void udstate(rtk_t *rtk, const obsd_t *obs, const int *sat,
@@ -120,7 +121,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  {
      trace(3,"udstate : ns=%d\n",ns);
      
-@@ -1064,7 +1077,7 @@
+@@ -1064,7 +1077,7 @@ static void udstate(rtk_t *rtk, const obsd_t *obs, const int *sat,
      if (rtk->opt.ionoopt==IONOOPT_EST || rtk->opt.tropopt>=TROPOPT_EST) {
          double dr[3], bl=baseline(rtk->x,rtk->rb,dr);
          if (rtk->opt.ionoopt==IONOOPT_EST) {
@@ -129,7 +130,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
          }
          /* Temporal update of tropospheric parameters */
          if (rtk->opt.tropopt>=TROPOPT_EST) {
-@@ -1077,7 +1090,7 @@
+@@ -1077,7 +1090,7 @@ static void udstate(rtk_t *rtk, const obsd_t *obs, const int *sat,
      }
      /* Temporal update of phase-bias */
      if (rtk->opt.mode>PMODE_DGPS) {
@@ -138,7 +139,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      }
  }
  /* UD (undifferenced) phase/code residual for satellite ----------------------*/
-@@ -1502,7 +1515,7 @@
+@@ -1502,7 +1515,7 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
                  if (rtk->ssat[sat[j]-1].slip[frq]&LLI_SLIP) continue;
                  if (rtk->ssat[sat[j]-1].lock[frq]<0) continue;
  
@@ -147,7 +148,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                                rtk->ssat[sat[j]-1].snr_rover[frq],
                                rtk->ssat[sat[j]-1].snr_base[frq],
                                bl,dt,f,opt,&obs[iu[j]]);
-@@ -1521,7 +1534,7 @@
+@@ -1521,7 +1534,7 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
                      if (!test_sys(sysj,m)||sysj==SYS_SBS) continue;
                      if (!validobs(iu[j],ir[j],f,nf,y)) continue;
              
@@ -156,7 +157,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                                    rtk->ssat[sat[j]-1].snr_rover[frq],
                                    rtk->ssat[sat[j]-1].snr_base[frq],
                                    bl,dt,f,opt,&obs[iu[j]]);
-@@ -1649,11 +1662,11 @@
+@@ -1649,11 +1662,11 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
                  }
  
                  /* single-differenced measurement error variances (m) */
@@ -170,7 +171,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                                  rtk->ssat[sat[j]-1].snr_rover[frq],
                                  rtk->ssat[sat[j]-1].snr_base[frq],
                                  bl,dt,f,opt,&obs[iu[j]]);
-@@ -1771,12 +1784,13 @@
+@@ -1771,12 +1784,13 @@ static double intpres(gtime_t time, const obsd_t *obs, int n, const nav_t *nav,
    return fabs(ttb) < fabs(tt) ? ttb : tt;
  }
  /* index for single to double-difference transformation matrix (D') --------------------*/
@@ -186,7 +187,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      if (rtk->opt.ionoopt==IONOOPT_IFLC) {
          const ambc_t *a=rtk->ambc+s;
          int f2=seliflc(rtk->opt.nf,ss->sys);
-@@ -1785,7 +1799,7 @@
+@@ -1786,7 +1800,7 @@ static int ar_sat_ok(const rtk_t *rtk, int s, int f, int m, int sbs)
      }
      return 1;
  }
@@ -195,7 +196,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  {
      int i,j,m,f,best,count,score,nb=0,nf=NF(&rtk->opt),nofix;
      for (i=0;i<MAXSAT;i++) for (f=0;f<NFREQ;f++) rtk->ssat[i].fix[f]=0;
-@@ -1797,9 +1811,9 @@
+@@ -1798,9 +1812,9 @@ static int ddidx(rtk_t *rtk, int *ix, int gps, int glo, int sbs)
              for (i=0;i<MAXSAT;i++) {
                  if (!test_sys(rtk->ssat[i].sys,m)||rtk->x[IB(i+1,f,&rtk->opt)]==0.0||!rtk->ssat[i].vsat[f]) continue;
                  rtk->ssat[i].fix[f]=1;
@@ -207,7 +208,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                      (rtk->opt.ionoopt!=IONOOPT_IFLC||mw_pair(rtk,i,j))) count++;
                  if (count>score) {best=i;score=count;}
                  if (rtk->opt.ionoopt!=IONOOPT_IFLC) break; /* retain upstream reference order */
-@@ -1807,7 +1821,7 @@
+@@ -1808,7 +1822,7 @@ static int ddidx(rtk_t *rtk, int *ix, int gps, int glo, int sbs)
              if (best<0||score<=0) continue;
              rtk->ssat[best].fix[f]=2;
              for (j=0;j<MAXSAT;j++) {
@@ -216,7 +217,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                      (rtk->opt.ionoopt==IONOOPT_IFLC&&!mw_pair(rtk,best,j))) continue;
                  ix[nb*2]=IB(best+1,f,&rtk->opt);
                  ix[nb*2+1]=IB(j+1,f,&rtk->opt); nb++;
-@@ -1827,7 +1841,7 @@
+@@ -1828,7 +1842,7 @@ static void restamb(rtk_t *rtk, const double *bias, const int *ix, int nb, doubl
      for (i=0;i<nb;i++) xa[ix[2*i+1]]=xa[ix[2*i]]-bias[i];
  }
  /* hold integer ambiguity ----------------------------------------------------*/
@@ -225,7 +226,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  {
      double *v,*H,*R;
      int i,j,n,m,f,info,index[MAXSAT];
-@@ -1842,8 +1856,10 @@
+@@ -1843,8 +1857,10 @@ static void holdamb(rtk_t *rtk, const double *xa)
      for (m=0;m<6;m++) for (f=0;f<nf;f++) {
  
          for (n=i=0;i<MAXSAT;i++) {
@@ -237,7 +238,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
                  continue;
              }
              index[n]=IB(i+1,f,&rtk->opt);
-@@ -1942,7 +1958,8 @@
+@@ -1943,7 +1959,8 @@ static void holdamb(rtk_t *rtk, const double *xa)
      }
  }
  /* resolve integer ambiguity by LAMBDA ---------------------------------------*/
@@ -247,7 +248,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  {
      prcopt_t *opt=&rtk->opt;
      int i,j,nb,nb1,info,nx=rtk->nx,na=rtk->na;
-@@ -1957,7 +1974,7 @@
+@@ -1958,7 +1975,7 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
      /* Create index of single to double-difference transformation matrix (D')
            used to translate phase biases to double difference */
      ix=imat(nx,2);
@@ -256,7 +257,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  
      /* count unique sats used for AR on at least one frequency */
      int ns=0,f;
-@@ -2110,7 +2127,8 @@
+@@ -2111,7 +2128,8 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
  }
  
  /* resolve integer ambiguity by LAMBDA using partial fix techniques and multiple attempts -----------------------*/
@@ -266,7 +267,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  {
      int gps1=-1,glo1=-1,sbas1=-1,gps2,glo2,sbas2,nb,rerun,dly;
  
-@@ -2158,8 +2176,10 @@
+@@ -2159,8 +2177,10 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
        // Find the next sat used last time for AR.
        for (; i < ns; i++) {
          for (int f = 0; f < nf; f++) {
@@ -278,7 +279,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
              excsat = sat[i];
              break;
            }
-@@ -2185,7 +2205,7 @@
+@@ -2186,7 +2206,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
         (rtk->opt.glomodear != GLO_ARMODE_FIXHOLD || rtk->holdamb);
      sbas1=(rtk->opt.navsys&SYS_GLO)?glo1:((rtk->opt.navsys&SYS_SBS)?1:0);
      /* first attempt to resolve ambiguities */
@@ -287,7 +288,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      float ratio1=rtk->sol.ratio;
      /* reject bad satellites if AR filtering enabled */
      if (rtk->opt.arfilter) {
-@@ -2210,7 +2230,7 @@
+@@ -2211,7 +2231,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
          if (rerun) {
              trace(3,"rerun AR with new sats removed\n");
              /* try again with new sats removed */
@@ -296,7 +297,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
          }
      }
      rtk->sol.prev_ratio1=ratio1;
-@@ -2224,7 +2244,7 @@
+@@ -2225,7 +2245,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
  
          /* if modes changed since initial AR run or haven't run yet,re-run with new modes */
          if (glo1!=glo2||gps1!=gps2)
@@ -305,7 +306,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      }
      /* Restore excluded sat if still no fix or significant increase in ar ratio */
      if (excsat && (rtk->sol.ratio < rtk->sol.thres) &&
-@@ -2309,6 +2329,8 @@
+@@ -2311,6 +2331,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
  
      /* calculate [range - measured pseudorange] for base station (phase and code)
           output is in y[nu:nu+nr], see call for rover below for more details                                                 */
@@ -314,7 +315,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      trace(3,"base station:\n");
      if (!zdres(1,obs+nu,nr,rs+nu*6,dts+nu*2,var+nu,svh+nu,nav,rtk->rb,opt,
                 y+nu*nf*2,e+nu*3,azel+nu*2,freq+nu*nf)) {
-@@ -2317,6 +2339,10 @@
+@@ -2319,6 +2341,10 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
          free(rs); free(dts); free(var); free(y); free(e); free(azel); free(freq);
          return 0;
      }
@@ -325,7 +326,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      /* time diff between base and rover observations */
      if (opt->intpref) {
           /* time-interpolation of base residuals */
-@@ -2342,7 +2368,7 @@
+@@ -2344,7 +2370,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
      }
      /* update kalman filter states (pos,vel,acc,ionosp, troposp, sat phase biases) */
      trace(4,"before udstate: x="); tracemat(4,rtk->x,1,NR(opt),13,4);
@@ -334,7 +335,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
      trace(4,"after udstate x="); tracemat(4,rtk->x,1,NR(opt),13,4);
  
      for (i=0;i<ns;i++) for (j=0;j<nf;j++) {
-@@ -2452,7 +2478,7 @@
+@@ -2454,7 +2480,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
      /* resolve integer ambiguity by LAMBDA */
      if (stat==SOLQ_FLOAT) {
          /* if valid fixed solution, process it */
@@ -343,7 +344,7 @@ diff --git a/src/rtkpos.c b/src/rtkpos.c
  
              /* find zero-diff residuals for fixed solution */
              if (zdres(0,obs,nu,rs,dts,var,svh,nav,xa,opt,y,e,azel,freq)) {
-@@ -2469,7 +2495,7 @@
+@@ -2483,7 +2509,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
                          // order for glomodear fix-and-hold to be applied here,
                          // to prevent glomodear alone forcing fix-and-hold.
                          if (rtk->opt.modear==ARMODE_FIXHOLD)

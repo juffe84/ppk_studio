@@ -67,8 +67,12 @@ jobs:
                git -C rtklib_src apply --check "$PATCH_DIR/04_azel_per_rcv.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/04_azel_per_rcv.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/05_orbex_attitude.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/05_orbex_attitude.patch"; then
-              echo "Applied 01 + 02 + 03 + 04 + 05 patches cleanly onto latest upstream HEAD."
+               git -C rtklib_src apply "$PATCH_DIR/05_orbex_attitude.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/06_fix_consistency.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/06_fix_consistency.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/07_ar_leave_out.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch"; then
+              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 patches cleanly onto latest upstream HEAD."
             else
               echo "::warning::Patches conflicted with latest upstream HEAD; falling back to pinned $BASE_SHA..."
               rm -rf rtklib_src
@@ -86,8 +90,12 @@ jobs:
                git -C rtklib_src apply --check "$PATCH_DIR/04_azel_per_rcv.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/04_azel_per_rcv.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/05_orbex_attitude.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/05_orbex_attitude.patch"; then
-              echo "Applied 01 + 02 + 03 + 04 + 05 patches cleanly onto pinned $BASE_SHA."
+               git -C rtklib_src apply "$PATCH_DIR/05_orbex_attitude.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/06_fix_consistency.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/06_fix_consistency.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/07_ar_leave_out.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch"; then
+              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 patches cleanly onto pinned $BASE_SHA."
             else
               echo "::warning::Patch application failed on pinned $BASE_SHA; using vendored patched_src backup files..."
               git -C rtklib_src checkout -- .
@@ -104,6 +112,8 @@ jobs:
           grep -q "antmodel_sys" rtklib_src/src/rtkpos.c
           grep -q "el_base" rtklib_src/src/rtkpos.c
           grep -q "pephatt" rtklib_src/src/preceph.c
+          grep -q "apply_fix_cov_consistency" rtklib_src/src/rtkpos.c
+          grep -q "resamb_leave_one_out" rtklib_src/src/rtkpos.c
           test -f rtklib_src/src/vmf3_coeffs.h
 
       - name: Build RTKLIB binaries (Linux)

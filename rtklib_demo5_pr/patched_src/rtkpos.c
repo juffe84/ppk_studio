@@ -1795,7 +1795,8 @@ static int ar_sat_ok(const rtk_t *rtk, int s, int f, int m, int sbs, const doubl
         const ambc_t *a=rtk->ambc+s;
         int f2=seliflc(rtk->opt.nf,ss->sys);
         if ((ss->slip[f2]&LLI_HALFC)||!isfinite(a->LC[0])||!isfinite(a->LC[1])||!isfinite(a->LC[2])||a->LC[1]<=0.0||a->LC[2]<=0.0||
-            fabs(a->LC[1]-a->LC[2])<1.0||mw_meanvar(a)<0.0) return 0;
+            fabs(a->LC[1]-a->LC[2])<1.0||mw_meanvar(a)<0.0||
+            fabs(timediff(rtk->sol.time,a->epoch[0]))>120.0) return 0;
     }
     return 1;
 }
@@ -1957,6 +1958,140 @@ static void holdamb(rtk_t *rtk, const double *xa, const double *el_base)
         }
     }
 }
+/* solve symmetric 3x3 positive-definite system A * x = b via LDL^T ----------*/
+static int ldlt3_solve(const double *A, const double *b, double *x)
+{
+    double a00=A[0], a10=0.5*(A[1]+A[3]), a20=0.5*(A[2]+A[6]);
+    double a11=A[4], a21=0.5*(A[5]+A[7]), a22=A[8];
+    double d0,d1,d2,l10,l20,l21,y0,y1,y2;
+
+    if (!isfinite(a00)||!isfinite(a10)||!isfinite(a20)||
+        !isfinite(a11)||!isfinite(a21)||!isfinite(a22)||
+        !isfinite(b[0])||!isfinite(b[1])||!isfinite(b[2])) return 0;
+    d0=a00;
+    if (!(d0>1e-14)) return 0;
+    l10=a10/d0;
+    l20=a20/d0;
+    d1=a11-l10*l10*d0;
+    if (!(d1>1e-14)) return 0;
+    l21=(a21-l20*l10*d0)/d1;
+    d2=a22-l20*l20*d0-l21*l21*d1;
+    if (!(d2>1e-14)) return 0;
+    y0=b[0];
+    y1=b[1]-l10*y0;
+    y2=b[2]-l20*y0-l21*y1;
+    y2/=d2; y1/=d1; y0/=d0;
+    x[2]=y2;
+    x[1]=y1-l21*x[2];
+    x[0]=y0-l10*x[1]-l20*x[2];
+    return isfinite(x[0])&&isfinite(x[1])&&isfinite(x[2]);
+}
+/* project symmetric 3x3 matrix to positive definite (eigenvalues >= min_eig) */
+static void clamp_psd3(double *A, double min_eig)
+{
+    double M[3][3],V[3][3]={{1,0,0},{0,1,0},{0,0,1}},d[3];
+    int it,p,q,i,j,clamped=0;
+
+    for (i=0;i<3;i++) for (j=0;j<3;j++) M[i][j]=0.5*(A[i+j*3]+A[j+i*3]);
+    for (it=0;it<25;it++) {
+        double apq=fabs(M[0][1]);
+        double app,aqq,mpq,tau,t,c,s;
+        p=0; q=1;
+        if (fabs(M[0][2])>apq) { apq=fabs(M[0][2]); p=0; q=2; }
+        if (fabs(M[1][2])>apq) { apq=fabs(M[1][2]); p=1; q=2; }
+        if (apq<=1e-18*(fabs(M[0][0])+fabs(M[1][1])+fabs(M[2][2])+1e-18)) break;
+        app=M[p][p]; aqq=M[q][q]; mpq=M[p][q];
+        tau=(aqq-app)/(2.0*mpq);
+        t=(tau>=0.0?1.0:-1.0)/(fabs(tau)+sqrt(1.0+tau*tau));
+        c=1.0/sqrt(1.0+t*t); s=t*c;
+        M[p][p]=app-t*mpq; M[q][q]=aqq+t*mpq; M[p][q]=M[q][p]=0.0;
+        for (i=0;i<3;i++) if (i!=p&&i!=q) {
+            double mip=M[i][p],miq=M[i][q];
+            M[i][p]=M[p][i]=c*mip-s*miq;
+            M[i][q]=M[q][i]=s*mip+c*miq;
+        }
+        for (i=0;i<3;i++) {
+            double vip=V[i][p],viq=V[i][q];
+            V[i][p]=c*vip-s*viq;
+            V[i][q]=s*vip+c*viq;
+        }
+    }
+    for (i=0;i<3;i++) {
+        d[i]=M[i][i];
+        if (!isfinite(d[i])||d[i]<min_eig) { d[i]=min_eig; clamped=1; }
+    }
+    if (!clamped) {
+        for (i=0;i<3;i++) for (j=0;j<3;j++) A[i+j*3]=0.5*(A[i+j*3]+A[j+i*3]);
+        return;
+    }
+    for (i=0;i<3;i++) for (j=0;j<3;j++) {
+        A[i+j*3]=V[i][0]*d[0]*V[j][0]+V[i][1]*d[1]*V[j][1]+V[i][2]*d[2]*V[j][2];
+    }
+}
+/* scale fixed position covariance by fix-float consistency -----------------*/
+static void apply_fix_cov_consistency(rtk_t *rtk, const double *y,
+                                      const double *db, const double *Qab,
+                                      const double *QQ, int na, int nb,
+                                      double s0)
+{
+    static const double chi2_3_999=16.266023;
+    static const double min_var=1e-10; /* (0.01 mm)^2 floor against negative Pa */
+    double misfit_db=0.0,misfit,scale,dcov[9],jump[3],dinv_j[3],pa_tmp[9];
+    double pos_nis=0.0;
+    int i,j,k,nis_ok=0,add_jump=0;
+
+    if (na<3||nb<=0) return;
+    for (j=0;j<3;j++) for (i=0;i<3;i++) {
+        double p0=0.5*(rtk->Pa[i+j*na]+rtk->Pa[j+i*na]);
+        if (!isfinite(p0)) return;
+        pa_tmp[i+j*3]=p0;
+    }
+    clamp_psd3(pa_tmp,min_var);
+
+    for (i=0;i<nb;i++) misfit_db+=y[i]*db[i];
+    if (isfinite(misfit_db)&&misfit_db>=0.0) misfit=misfit_db/(double)nb;
+    else if (isfinite(s0)&&s0>=0.0) misfit=s0/(double)nb;
+    else {
+        for (j=0;j<3;j++) for (i=0;i<3;i++) rtk->Pa[i+j*na]=pa_tmp[i+j*3];
+        return;
+    }
+    if (!isfinite(misfit)) {
+        for (j=0;j<3;j++) for (i=0;i<3;i++) rtk->Pa[i+j*na]=pa_tmp[i+j*3];
+        return;
+    }
+
+    for (i=0;i<3;i++) {
+        jump[i]=rtk->xa[i]-rtk->x[i];
+        if (!isfinite(jump[i])) {
+            for (j=0;j<3;j++) for (i=0;i<3;i++) rtk->Pa[i+j*na]=pa_tmp[i+j*3];
+            return;
+        }
+    }
+    for (j=0;j<3;j++) for (i=0;i<3;i++) {
+        double acc=0.0;
+        for (k=0;k<nb;k++) acc+=QQ[i+k*na]*Qab[j+k*na];
+        dcov[i+j*3]=acc;
+    }
+    if (ldlt3_solve(dcov,jump,dinv_j)) {
+        double nv=jump[0]*dinv_j[0]+jump[1]*dinv_j[1]+jump[2]*dinv_j[2];
+        if (isfinite(nv)) {
+            pos_nis=nv>0.0?nv:0.0;
+            nis_ok=1;
+        }
+    }
+    scale=misfit>1.0?misfit:1.0;
+    add_jump=nis_ok&&pos_nis>chi2_3_999;
+    for (j=0;j<3;j++) for (i=0;i<3;i++) {
+        double pij=pa_tmp[i+j*3]*scale+(add_jump?jump[i]*jump[j]:0.0);
+        if (!isfinite(pij)) return;
+        pa_tmp[i+j*3]=pij;
+    }
+    for (j=0;j<3;j++) for (i=0;i<3;i++) rtk->Pa[i+j*na]=pa_tmp[i+j*3];
+    if (scale>1.0||add_jump) {
+        trace(3,"resamb : fix cov consistency scale=%.2f nis=%.2f jump=%d\n",
+              scale,pos_nis,add_jump);
+    }
+}
 /* resolve integer ambiguity by LAMBDA ---------------------------------------*/
 static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,int sbs,
                          const double *el_base)
@@ -2099,6 +2234,7 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
                 /* covariance of fixed solution (Qa=Qa-Qab*Qb^-1*Qab') */
                 matmul("NN",na,nb,nb,Qab,Qb ,QQ);  /* QQ = Qab*Qb^-1 */
                 matmulm("NT",na,na,nb,QQ ,Qab,rtk->Pa); /* rtk->Pa = rtk->P-QQ*Qab' */
+                apply_fix_cov_consistency(rtk,y,db,Qab,QQ,na,nb,s[0]);
                 
                 trace(3,"resamb : validation ok (nb=%d ratio=%.2f thresh=%.2f s=%.2f/%.2f)\n",
                       nb,s[0]==0.0?0.0:s[1]/s[0],rtk->sol.thres,s[0],s[1]);
@@ -2126,6 +2262,187 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
     return nb; /* number of ambiguities */
 }
 
+/* per-thread confirmation state for leave-one-out partial AR ----------------*/
+typedef struct {
+    const rtk_t *rtk;
+    int valid;
+    int mode;
+    int dir;
+    int last_epoch;
+    gtime_t last_sol_time;
+    double nom_dt;
+    gtime_t since;
+    gtime_t last;
+    double corr[3];
+} lo_confirm_t;
+
+static THREADLOCAL lo_confirm_t g_lo_confirm = {0};
+
+static void lo_confirm_track_epoch(const rtk_t *rtk)
+{
+    double dt_step;
+    int dir=0;
+
+    if (rtk->epoch<=1||g_lo_confirm.rtk!=rtk||g_lo_confirm.mode!=rtk->opt.mode||
+        rtk->epoch<=g_lo_confirm.last_epoch) {
+        memset(&g_lo_confirm,0,sizeof(g_lo_confirm));
+        g_lo_confirm.rtk=rtk;
+        g_lo_confirm.mode=rtk->opt.mode;
+        g_lo_confirm.last_epoch=rtk->epoch;
+        g_lo_confirm.last_sol_time=rtk->sol.time;
+        return;
+    }
+    dt_step=timediff(rtk->sol.time,g_lo_confirm.last_sol_time);
+    if (dt_step>0.0) dir=1;
+    else if (dt_step<0.0) dir=-1;
+    if (g_lo_confirm.dir!=0&&dir!=0&&dir!=g_lo_confirm.dir) {
+        g_lo_confirm.valid=0;
+        g_lo_confirm.nom_dt=0.0;
+    }
+    if (dir!=0) g_lo_confirm.dir=dir;
+    /* Update nominal sampling interval only from normal steps (never inflate on gaps) */
+    if (fabs(dt_step)>0.0&&fabs(dt_step)<=60.0) {
+        if (g_lo_confirm.nom_dt<=0.0||fabs(dt_step)<g_lo_confirm.nom_dt)
+            g_lo_confirm.nom_dt=fabs(dt_step);
+    }
+    g_lo_confirm.last_epoch=rtk->epoch;
+    g_lo_confirm.last_sol_time=rtk->sol.time;
+}
+
+/* leave-one-out partial AR when full AR fails -------------------------------*/
+static int resamb_leave_one_out(rtk_t *rtk, double *bias, double *xa,
+                                int gps, int glo, int sbs, int nf,
+                                const double *el_base)
+{
+    static const double disagree_m=0.05;
+    static const double confirm_s=1.0;
+    int saved_lock[MAXSAT][NFREQ];
+    unsigned char saved_fix[MAXSAT][NFREQ];
+    int cands[MAXSAT],nc=0,best_s=0,best_nb=0,pass_cnt=0,nb=0;
+    int *ix_tmp,s,f,ci,pi,pj,disagree=0,min_drop;
+    float orig_ratio=rtk->sol.ratio,orig_thres=rtk->sol.thres;
+    float best_ratio=-1.0f;
+    int orig_nb_ar=rtk->nb_ar;
+    double best_xa[3]={0},pass_xa[MAXSAT][3];
+
+    for (s=0;s<MAXSAT;s++) {
+        for (f=0;f<NFREQ;f++) {
+            saved_lock[s][f]=rtk->ssat[s].lock[f];
+            saved_fix[s][f]=rtk->ssat[s].fix[f];
+        }
+    }
+    ix_tmp=imat(rtk->nx,2);
+    ddidx(rtk,ix_tmp,gps,glo,sbs,el_base);
+    free(ix_tmp);
+    for (s=0;s<MAXSAT;s++) {
+        for (f=0;f<nf;f++) {
+            if (rtk->ssat[s].fix[f]==2) { cands[nc++]=s+1; break; }
+        }
+    }
+    /* Respect mindropsats AND guarantee at least minfixsats remain after dropping 1 sat */
+    min_drop=rtk->opt.mindropsats>0?rtk->opt.mindropsats:0;
+    if (nc<min_drop||nc-1<rtk->opt.minfixsats) {
+        g_lo_confirm.valid=0;
+        goto restore_fail;
+    }
+
+    for (ci=0;ci<nc;ci++) {
+        int cand=cands[ci],lk_bak[NFREQ],nbt;
+        float rt,th;
+        for (f=0;f<nf;f++) {
+            lk_bak[f]=rtk->ssat[cand-1].lock[f];
+            rtk->ssat[cand-1].lock[f]=-1;
+        }
+        nbt=resamb_LAMBDA(rtk,bias,xa,gps,glo,sbs,el_base);
+        rt=rtk->sol.ratio;
+        th=rtk->sol.thres;
+        if (nbt>1&&rt>=th) {
+            if (pass_cnt<MAXSAT) {
+                pass_xa[pass_cnt][0]=rtk->xa[0];
+                pass_xa[pass_cnt][1]=rtk->xa[1];
+                pass_xa[pass_cnt][2]=rtk->xa[2];
+                pass_cnt++;
+            }
+            if (rt>best_ratio) {
+                best_ratio=rt;
+                best_s=cand;
+                best_nb=nbt;
+                best_xa[0]=rtk->xa[0];
+                best_xa[1]=rtk->xa[1];
+                best_xa[2]=rtk->xa[2];
+            }
+        }
+        for (f=0;f<nf;f++) rtk->ssat[cand-1].lock[f]=lk_bak[f];
+    }
+    if (best_nb<=1||best_s<=0) {
+        g_lo_confirm.valid=0;
+        goto restore_fail;
+    }
+
+    /* All-pairs check: refuse fix if ANY two passing subsets disagree by >5 cm */
+    for (pi=0;pi<pass_cnt&&!disagree;pi++) {
+        for (pj=pi+1;pj<pass_cnt;pj++) {
+            double dx=pass_xa[pi][0]-pass_xa[pj][0];
+            double dy=pass_xa[pi][1]-pass_xa[pj][1];
+            double dz=pass_xa[pi][2]-pass_xa[pj][2];
+            if (dx*dx+dy*dy+dz*dz>disagree_m*disagree_m) {
+                disagree=1;
+                break;
+            }
+        }
+    }
+    if (disagree) {
+        trace(3,"AR leave-out: subsets disagree (>%.2fm)\n",disagree_m);
+        g_lo_confirm.valid=0;
+        goto restore_fail;
+    }
+    /* Require consistent correction across >=1s using prior nominal dt (never post-gap tt) */
+    {
+        double corr[3]={best_xa[0]-rtk->x[0],best_xa[1]-rtk->x[1],best_xa[2]-rtk->x[2]};
+        double max_gap=g_lo_confirm.nom_dt>1.0?1.5*g_lo_confirm.nom_dt:1.5;
+        if (!g_lo_confirm.valid||
+            fabs(timediff(rtk->sol.time,g_lo_confirm.last))>max_gap||
+            sqrt(SQR(corr[0]-g_lo_confirm.corr[0])+
+                 SQR(corr[1]-g_lo_confirm.corr[1])+
+                 SQR(corr[2]-g_lo_confirm.corr[2]))>disagree_m) {
+            g_lo_confirm.since=rtk->sol.time;
+            g_lo_confirm.valid=1;
+        }
+        g_lo_confirm.corr[0]=corr[0];
+        g_lo_confirm.corr[1]=corr[1];
+        g_lo_confirm.corr[2]=corr[2];
+        g_lo_confirm.last=rtk->sol.time;
+        if (fabs(timediff(rtk->sol.time,g_lo_confirm.since))<confirm_s-1e-3) {
+            trace(3,"AR leave-out: awaiting confirmation (sat=%d ratio=%.2f)\n",
+                  best_s,best_ratio);
+            goto restore_fail;
+        }
+    }
+    /* Recompute winning subset cleanly, then restore satellite lock counts */
+    for (f=0;f<nf;f++) rtk->ssat[best_s-1].lock[f]=-1;
+    nb=resamb_LAMBDA(rtk,bias,xa,gps,glo,sbs,el_base);
+    for (s=0;s<MAXSAT;s++) {
+        for (f=0;f<NFREQ;f++) rtk->ssat[s].lock[f]=saved_lock[s][f];
+    }
+    if (nb>1) {
+        trace(3,"AR leave-out: accepted excluding sat=%d (nb=%d ratio=%.2f)\n",
+              best_s,nb,rtk->sol.ratio);
+        return nb;
+    }
+    g_lo_confirm.valid=0;
+
+restore_fail:
+    for (s=0;s<MAXSAT;s++) {
+        for (f=0;f<NFREQ;f++) {
+            rtk->ssat[s].lock[f]=saved_lock[s][f];
+            rtk->ssat[s].fix[f]=saved_fix[s][f];
+        }
+    }
+    rtk->sol.ratio=orig_ratio;
+    rtk->sol.thres=orig_thres;
+    rtk->nb_ar=orig_nb_ar;
+    return 0;
+}
 /* resolve integer ambiguity by LAMBDA using partial fix techniques and multiple attempts -----------------------*/
 static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sat,
                              int nf, int ns, const double *el_base)
@@ -2141,17 +2458,20 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
     trace(3,"prevRatios= %.3f %.3f\n",rtk->sol.prev_ratio1,rtk->sol.prev_ratio2);
     trace(3,"num ambiguities used last AR: %d\n",rtk->nb_ar);
 
+    lo_confirm_track_epoch(rtk);
+
     /* skip AR if don't meet criteria */
     if (rtk->opt.mode<=PMODE_DGPS||rtk->opt.modear==ARMODE_OFF||
         rtk->opt.thresar[0]<1.0||posvar>rtk->opt.thresar[1]) {
         trace(3,"Skip AR\n");
+        g_lo_confirm.valid=0;
         rtk->sol.ratio=0.0;
         rtk->sol.prev_ratio1=rtk->sol.prev_ratio2=0.0;
         rtk->nb_ar=0;
         return 0;
     }
     // If no fix on previous sample and enough sats, exclude next sat in list.
-    int lockc[NFREQ],excsat=0,nbsat=0;
+    int lockc[NFREQ]={0},excsat=0,nbsat=0;
     for (int i=0;i<ns;i++) {
       for (int f=0;f<nf;f++) {
         if (rtk->ssat[sat[i]-1].fix[f]==2) {
@@ -2160,7 +2480,7 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
         }
       }
     }
-    if (rtk->sol.prev_ratio2<rtk->sol.thres&&nbsat>=rtk->opt.mindropsats) { 
+    if (0&&rtk->sol.prev_ratio2<rtk->sol.thres&&nbsat>=rtk->opt.mindropsats) {
       // Find the position of the last excluded sat.
       int i = 0;
       if (rtk->excsat != 0) {
@@ -2253,6 +2573,13 @@ static int manage_amb_LAMBDA(rtk_t *rtk, double *bias, double *xa, const int *sa
       trace(3, "AR: restore sat %d\n", excsat);
     }
 
+    if (nb<=0) {
+        nb=resamb_leave_one_out(rtk,bias,xa,gps1,glo1,sbas1,nf,el_base);
+    }
+    else {
+        g_lo_confirm.valid=0;
+    }
+
     rtk->sol.prev_ratio1=ratio1>0?ratio1:rtk->sol.ratio;
     rtk->sol.prev_ratio2=rtk->sol.ratio;
 
@@ -2275,7 +2602,8 @@ static int valpos(rtk_t *rtk, const double *v, const double *R, const int *vflg,
         /* Allow zero variance only on exact baseline-length constraints (type 3). */
         bad_num=!isfinite(v[i])||!isfinite(R[i+i*nv])||R[i+i*nv]<0.0||
                 (R[i+i*nv]==0.0&&type!=3);
-        if (!bad_num&&(R[i+i*nv]==0.0||v[i]*v[i]<=fact*R[i+i*nv])) continue;
+        if (!bad_num&&((R[i+i*nv]==0.0&&fabs(v[i])<=1e-3)||
+            (R[i+i*nv]>0.0&&v[i]*v[i]<=fact*R[i+i*nv]))) continue;
         if (bad_num||strict) stat=0;
         sat1=(vflg[i]>>16)&0xFF;
         sat2=(vflg[i]>> 8)&0xFF;
@@ -2482,12 +2810,24 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
 
             /* find zero-diff residuals for fixed solution */
             if (zdres(0,obs,nu,rs,dts,var,svh,nav,xa,opt,y,e,azel,freq)) {
+                int rejc_bak[MAXSAT][NFREQ],fix_ok=1,n_lk=0;
+                for (i=0;i<MAXSAT;i++) for (f=0;f<nf;f++) rejc_bak[i][f]=rtk->ssat[i].rejc[f];
 
                 /* post-fit residuals for fixed solution (xa includes fixed phase biases, rtk->xa does not) */
                 nv=ddres(rtk,obs,dt,xa,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
 
+                /* ensure no locked phase observation was dropped or outlier-rejected by ddres() */
+                for (i=0;i<MAXSAT;i++) for (f=0;f<nf;f++) {
+                    if (rtk->ssat[i].fix[f]!=2) continue;
+                    n_lk++;
+                    if (!rtk->ssat[i].vsat[f]||rtk->ssat[i].rejc[f]>rejc_bak[i][f]) {
+                        errmsg(rtk,"locked sat rejected in fixed check (sat=%2d F=%d)\n",i+1,f+1);
+                        fix_ok=0;
+                    }
+                }
+
                 /* validation of fixed solution by post-fit residuals */
-                if (valpos(rtk,v,R,vflg,nv,4.0,1)) {
+                if (fix_ok&&n_lk>0&&valpos(rtk,v,R,vflg,nv,4.0,1)) {
 
                     /* hold integer ambiguity if meet minfix count */
                     if (++rtk->nfix>=rtk->opt.minfix) {
@@ -2609,6 +2949,7 @@ extern void rtkinit(rtk_t *rtk, const prcopt_t *opt)
     rtk->initial_mode=rtk->opt.mode;
     rtk->sol.thres=(float)opt->thresar[0];
     rtk->intpres_nb=0;
+    if (g_lo_confirm.rtk==rtk) memset(&g_lo_confirm,0,sizeof(g_lo_confirm));
 }
 /* free rtk control ------------------------------------------------------------
 * free memory for rtk control struct
