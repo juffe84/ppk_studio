@@ -112,6 +112,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_delta_h": True,
     "ppk_auto_frame": True,
     "ppk_use_vmf3": True,
+    "ppk_trop_model": "VMF3 (TU Wien)",
     "ppk_use_otl": False,
     "ppk_use_spole": False,
     "ppk_use_iono2": False,
@@ -3092,6 +3093,195 @@ def write_vmf3_station_file(
 
 
 # ---------------------------------------------------------------------------
+# MET Norway MEPS 2.5 km weather model (pure Python OPeNDAP .ascii)
+# ---------------------------------------------------------------------------
+_MEPS_OPENDAP_BASE = "https://thredds.met.no/thredds/dodsC/meps25epsarchive"
+_MEPS_X0 = -1060084.0
+_MEPS_Y0 = -1332517.9
+_MEPS_DX = 2500.0
+_MEPS_DY = 2500.0
+_MEPS_NX = 949
+_MEPS_NY = 1069
+_MEPS_R = 6371000.0
+_MEPS_LAT0 = math.radians(63.3)
+_MEPS_LON0 = math.radians(15.0)
+_MEPS_LOCK = threading.Lock()
+
+
+def _meps_latlon_to_idx(lat_deg: float, lon_deg: float) -> Tuple[int, int]:
+    """Convert WGS84 lat/lon to nearest MEPS 2.5 km grid index (yi, xi)."""
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    n = math.sin(_MEPS_LAT0)
+    f = (math.cos(_MEPS_LAT0) * (math.tan(math.pi / 4.0 + _MEPS_LAT0 / 2.0) ** n)) / n
+    rho0 = _MEPS_R * f / (math.tan(math.pi / 4.0 + _MEPS_LAT0 / 2.0) ** n)
+    rho = _MEPS_R * f / (math.tan(math.pi / 4.0 + lat / 2.0) ** n)
+    theta = n * (lon - _MEPS_LON0)
+    xm = rho * math.sin(theta)
+    ym = rho0 - rho * math.cos(theta)
+    xi = int(round((xm - _MEPS_X0) / _MEPS_DX))
+    yi = int(round((ym - _MEPS_Y0) / _MEPS_DY))
+    if not (0 <= xi < _MEPS_NX and 0 <= yi < _MEPS_NY):
+        raise ValueError(f"Koordinaatti ({lat_deg:.3f}, {lon_deg:.3f}) on MEPS 2.5 km -alueen ulkopuolella.")
+    return yi, xi
+
+
+def _parse_opendap_ascii_scalars(text: str) -> Dict[str, float]:
+    """Parse single-point OPeNDAP .ascii response into {var_name: float}."""
+    out: Dict[str, float] = {}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i].strip()
+        m = re.match(r"^(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)(?:\[.*\])$", ln)
+        if m and i + 1 < len(lines):
+            key = m.group(1)
+            if key in (
+                "surface_air_pressure",
+                "surface_geopotential",
+                "air_temperature_2m",
+                "lwe_thickness_of_atmosphere_mass_content_of_water_vapor",
+            ):
+                nxt = lines[i + 1].strip()
+                nums = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", nxt)
+                if nums:
+                    out[key] = float(nums[-1])
+                    i += 2
+                    continue
+        i += 1
+    return out
+
+
+def _fetch_meps_point_epoch(
+    ep_dt: dt.datetime,
+    yi: int,
+    xi: int,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, float]:
+    """Fetch one 3-hourly MEPS analysis point via OPeNDAP .ascii with local JSON cache."""
+    ymd = ep_dt.strftime("%Y%m%d")
+    hh = f"{ep_dt.hour:02d}"
+    cache_dir = WORK_DIR / "products" / "meps" / ep_dt.strftime("%Y") / ymd
+    cache_file = cache_dir / f"meps_{ymd}T{hh}Z_y{yi}_x{xi}.json"
+    with _MEPS_LOCK:
+        if cache_file.is_file():
+            try:
+                return json.loads(cache_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"meps_det_2_5km_{ymd}T{hh}Z.nc"
+        q_vars = (
+            f"surface_air_pressure%5B0:1:0%5D%5B0:1:0%5D%5B{yi}:1:{yi}%5D%5B{xi}:1:{xi}%5D,"
+            f"surface_geopotential%5B0:1:0%5D%5B0:1:0%5D%5B{yi}:1:{yi}%5D%5B{xi}:1:{xi}%5D,"
+            f"air_temperature_2m%5B0:1:0%5D%5B0:1:0%5D%5B{yi}:1:{yi}%5D%5B{xi}:1:{xi}%5D,"
+            f"lwe_thickness_of_atmosphere_mass_content_of_water_vapor%5B0:1:0%5D%5B0:1:0%5D%5B{yi}:1:{yi}%5D%5B{xi}:1:{xi}%5D"
+        )
+        url = f"{_MEPS_OPENDAP_BASE}/{ep_dt:%Y}/{ep_dt:%m}/{ep_dt:%d}/{fname}.ascii?{q_vars}"
+        req = urllib.request.Request(url, headers={"User-Agent": "GNSS-PPK-Studio/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+        vals = _parse_opendap_ascii_scalars(body)
+        for req_k in (
+            "surface_air_pressure",
+            "surface_geopotential",
+            "air_temperature_2m",
+            "lwe_thickness_of_atmosphere_mass_content_of_water_vapor",
+        ):
+            if req_k not in vals or not math.isfinite(vals[req_k]) or abs(vals[req_k]) > 1e20:
+                raise RuntimeError(f"MEPS-muuttuja {req_k} puuttuu tai on virheellinen ({ymd} {hh}Z).")
+        cache_file.write_text(json.dumps(vals), encoding="utf-8")
+        return vals
+
+
+def _meps_to_zhd_zwd(vals: Dict[str, float], lat_deg: float, h_ell: float) -> Tuple[float, float]:
+    """Compute station ZHD and ZWD (meters) from MEPS surface variables + IWV."""
+    p_pa = vals["surface_air_pressure"]
+    h_mod = vals["surface_geopotential"] / 9.80665
+    t_k = vals["air_temperature_2m"]
+    iwv = vals["lwe_thickness_of_atmosphere_mass_content_of_water_vapor"]  # kg/m^2 == mm
+    # Barometric pressure reduction from model orography h_mod to station height h_ell
+    dh = h_ell - h_mod
+    t_use = max(200.0, t_k - 0.0065 * dh)
+    p_hpa = (p_pa / 100.0) * math.exp(-9.80665 * dh / (287.05 * 0.5 * (t_k + t_use)))
+    # Saastamoinen hydrostatic delay (ZHD)
+    lat_r = math.radians(lat_deg)
+    zhd = 0.0022768 * p_hpa / (1.0 - 0.00266 * math.cos(2.0 * lat_r) - 0.00028 * (h_ell / 1000.0))
+    # Bevis weighted mean temperature & Askne-Nordius formula (SI units: k2'=0.221 K/Pa, k3=3739 K^2/Pa):
+    # ZWD [m] = 1e-6 * Rv * (k2' + k3 / Tm) * IWV [kg/m^2]
+    tm = 70.2 + 0.72 * t_use
+    zwd = max(0.0, 1e-6 * 461.5 * (0.221 + 3739.0 / tm) * iwv)
+    return zhd, zwd
+
+
+def write_meps_station_file(
+    out_path: pathlib.Path,
+    t_start: dt.datetime,
+    t_end: dt.datetime,
+    rover_xyz: Tuple[float, float, float],
+    base_xyz: Tuple[float, float, float],
+    log_cb: Optional[Callable[[str], None]] = None,
+    err_out: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Generate station-specific 3-hourly MEPS 2.5 km table (vmf_trop.dat) for RTKLIB rnx2rtkp."""
+    try:
+        for xyz in (rover_xyz, base_xyz):
+            if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz) or math.sqrt(sum(v * v for v in xyz)) < 3.0e6:
+                raise ValueError("MEPS tarvitsee molempien asemien kelvolliset likimääräiset ECEF-koordinaatit.")
+        if t_start.tzinfo is not None:
+            t_start = t_start.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        if t_end.tzinfo is not None:
+            t_end = t_end.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        t0 = t_start - dt.timedelta(minutes=5)
+        t1 = t_end + dt.timedelta(minutes=5)
+        cur = dt.datetime(t0.year, t0.month, t0.day, (t0.hour // 3) * 3, 0, 0)
+        end_bound = dt.datetime(t1.year, t1.month, t1.day, (t1.hour // 3) * 3, 0, 0)
+        if t1 > end_bound or end_bound == cur:
+            end_bound += dt.timedelta(hours=3)
+        ep_list: List[dt.datetime] = []
+        while cur <= end_bound:
+            ep_list.append(cur)
+            cur += dt.timedelta(hours=3)
+        if not ep_list:
+            raise RuntimeError("MEPS-aikavälille ei löytynyt yhtään 3 h -epookkia.")
+
+        r_lat, r_lon, r_h = ecef_to_llh(*rover_xyz)
+        b_lat, b_lon, b_h = ecef_to_llh(*base_xyz)
+        r_yi, r_xi = _meps_latlon_to_idx(r_lat, r_lon)
+        b_yi, b_xi = _meps_latlon_to_idx(b_lat, b_lon)
+        if log_cb:
+            log_cb(f"[MEPS] Haetaan {len(ep_list)} x 3 h sääanalyysia MET Norwaylta...")
+
+        # Standard Nordic winter/summer VMF-like mapping coefficients (no horizontal gradients)
+        ah_def, aw_def = 0.00120, 0.00055
+        lines = ["# MET Norway MEPS 2.5km 3h (MJD zhd_m zwd_m ah aw Gn_h_mm Ge_h_mm Gn_w_mm Ge_w_mm)"]
+        for sta_idx, (lat_d, lon_d, h_m, yi, xi) in (
+            (0, (r_lat, r_lon, r_h, r_yi, r_xi)),
+            (1, (b_lat, b_lon, b_h, b_yi, b_xi)),
+        ):
+            lines.append(f"STA {sta_idx} {lat_d:.6f} {lon_d:.6f} {h_m:.3f}")
+            for ep_dt in ep_list:
+                vals = _fetch_meps_point_epoch(ep_dt, yi, xi, log_cb=log_cb)
+                zhd, zwd = _meps_to_zhd_zwd(vals, lat_d, h_m)
+                mjd = (ep_dt - dt.datetime(1858, 11, 17)).total_seconds() / 86400.0
+                lines.append(f"{mjd:.6f} {zhd:.6f} {zwd:.6f} {ah_def:.8f} {aw_def:.8f} 0.0000 0.0000 0.0000 0.0000")
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if log_cb:
+            log_cb(
+                f"[MEPS] Valmis ({len(ep_list)} x 3 h): "
+                f"Rover ZHD={lines[2].split()[1]} ZWD={lines[2].split()[2]} m | "
+                f"Base ZHD={lines[3 + len(ep_list)].split()[1]} ZWD={lines[3 + len(ep_list)].split()[2]} m"
+            )
+        return str(out_path)
+    except Exception as exc:
+        if err_out is not None:
+            err_out.append(str(exc))
+        if log_cb:
+            log_cb(f"⚠ [MEPS] Säämallia ei voitu käyttää ({exc}) -> käytetään Saastamoista.")
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Ocean Tide Loading (OTL / FES2014b via EPNCB BLQ)
 # ---------------------------------------------------------------------------
 _OTL_BLQ_URL = "https://epncb.oma.be/pub/station/general/EPN_FES2014b.BLQ"
@@ -4103,6 +4293,7 @@ def _run_stream_proc(
     on_line: Optional[Callable[[str], None]] = None,
     prefix: str = "",
     cancel_token: Optional["_CancelToken"] = None,
+    cwd: Optional[str] = None,
 ) -> Tuple[int, str]:
     if cancel_token is not None:
         cancel_token.check()
@@ -4111,6 +4302,8 @@ def _run_stream_proc(
         "stderr": subprocess.STDOUT,
         "bufsize": 0,
     }
+    if cwd:
+        kwargs["cwd"] = cwd
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -4801,7 +4994,8 @@ def _prepare_ppk_inputs(
 
     atx_log_label = "pois (valinnainen)" if not use_atx else (pathlib.Path(atx_path).name if atx_path else "ei")
     sat_atx_label = pathlib.Path(sat_atx_path).name if sat_atx_path else "ei"
-    vmf_log_label = "+VMF3(V3GR)" if use_vmf3 else ""
+    trop_model_req = str(params.get("trop_model") or "VMF3 (TU Wien)")
+    vmf_log_label = f"+MEPS(2.5km)" if (use_vmf3 and trop_model_req.startswith("MEPS")) else ("+VMF3(V3GR)" if use_vmf3 else "")
     otl_log_label = "+OTL(FES2014b)" if use_otl else ""
     spole_log_label = "+spole(ERP)" if use_spole else ""
     ho_log_label = ("+I2" if use_iono2 else "") + ("+PHW" if use_phw else "")
@@ -4999,6 +5193,7 @@ def _prepare_ppk_inputs(
 
     vmf_file: Optional[str] = None
     if use_vmf3:
+        trop_model = str(params.get("trop_model") or "VMF3 (TU Wien)")
         t1_cands = [t for t in (ov_t1, r_t1, b_t1) if t is not None]
         t2_cands = [t for t in (ov_t2, r_t2, b_t2) if t is not None]
         vmf_t1 = min(t1_cands) if t1_cands else None
@@ -5010,29 +5205,49 @@ def _prepare_ppk_inputs(
         vmf_reason = ""
         if vmf_t1 is None or vmf_t2 is None:
             vmf_reason = "Havaintoaikaväli puuttuu."
-            emit("⚠ [VMF3] Havaintoaikaväli puuttuu -> käytetään Saastamoista.")
+            emit("⚠ [Säämalli] Havaintoaikaväli puuttuu -> käytetään Saastamoista.")
         elif not xyz_ok:
             vmf_reason = "Roverin likimääräiset koordinaatit puuttuvat."
-            emit("⚠ [VMF3] Roverin likimääräiset koordinaatit puuttuvat -> käytetään Saastamoista.")
+            emit("⚠ [Säämalli] Roverin likimääräiset koordinaatit puuttuvat -> käytetään Saastamoista.")
         else:
+            r_xyz_t = (float(r_xyz_v[0]), float(r_xyz_v[1]), float(r_xyz_v[2]))
             vmf_errs: List[str] = []
-            vmf_file = write_vmf3_station_file(
-                job_dir / "vmf_trop.dat", vmf_t1, vmf_t2,
-                (float(r_xyz_v[0]), float(r_xyz_v[1]), float(r_xyz_v[2])),
-                ref_xyz, log_cb=emit, err_out=vmf_errs,
-            )
+            if trop_model.startswith("MEPS"):
+                vmf_file = write_meps_station_file(
+                    job_dir / "vmf_trop.dat", vmf_t1, vmf_t2,
+                    r_xyz_t, ref_xyz, log_cb=emit, err_out=vmf_errs,
+                )
+            elif trop_model.startswith("Auto"):
+                vmf_file = write_vmf3_station_file(
+                    job_dir / "vmf_trop.dat", vmf_t1, vmf_t2,
+                    r_xyz_t, ref_xyz, log_cb=emit, err_out=vmf_errs,
+                )
+                if vmf_file is None:
+                    emit("-> [Auto] VMF3 ei saatavilla, kokeillaan MEPS 2.5 km (MET Norway)...")
+                    vmf_errs_m: List[str] = []
+                    vmf_file = write_meps_station_file(
+                        job_dir / "vmf_trop.dat", vmf_t1, vmf_t2,
+                        r_xyz_t, ref_xyz, log_cb=emit, err_out=vmf_errs_m,
+                    )
+                    if vmf_file is None and vmf_errs_m:
+                        vmf_errs.extend(vmf_errs_m)
+            else:
+                vmf_file = write_vmf3_station_file(
+                    job_dir / "vmf_trop.dat", vmf_t1, vmf_t2,
+                    r_xyz_t, ref_xyz, log_cb=emit, err_out=vmf_errs,
+                )
             if vmf_file is None:
-                vmf_reason = vmf_errs[0] if vmf_errs else "VMF3-säätaulukon luonti epäonnistui."
+                vmf_reason = "; ".join(vmf_errs) if vmf_errs else "Säätaulukon luonti epäonnistui."
         if vmf_file is None and confirm_gate is not None:
             ok = confirm_gate.ask(
                 "vmf3",
-                "VMF3-säämalli puuttuu",
-                f"VMF3-säämallia ei voitu käyttää:\n{vmf_reason}\n\n"
-                "Haluatko jatkaa ilman VMF3-säämallia (käytetään Saastamoista)?",
+                "Säämalli puuttuu",
+                f"Valittua säämallia ({trop_model}) ei voitu käyttää:\n{vmf_reason}\n\n"
+                "Haluatko jatkaa ilman säämallia (käytetään Saastamoista)?",
             )
             if not ok:
-                raise _UserCancelledError("Laskenta peruutettu: VMF3-säämalli puuttui.")
-            emit("-> Jatketaan käyttäjän valinnan mukaan ilman VMF3-säämallia (Saastamoinen).")
+                raise _UserCancelledError("Laskenta peruutettu: säämalli puuttui.")
+            emit("-> Jatketaan käyttäjän valinnan mukaan ilman säämallia (Saastamoinen).")
 
     blq_file: Optional[str] = None
     if use_otl:
@@ -6684,14 +6899,17 @@ def run_multibase_network_job(
                     spole_disabled = True
                     emit("-> Jatketaan käyttäjän valinnan mukaan ilman pole tide (spole) -korjausta.")
 
-    if need_any_vmf3:
+    trop_model_req = str(params.get("trop_model") or "VMF3 (TU Wien)")
+    if need_any_vmf3 and not trop_model_req.startswith("MEPS"):
         t1_s, t2_s = rover_hdr.get("first_obs"), rover_hdr.get("last_obs")
         vt1 = dt.datetime.strptime(t1_s, "%Y-%m-%d %H:%M:%S") if t1_s else dt.datetime.now(dt.timezone.utc)
         vt2 = dt.datetime.strptime(t2_s, "%Y-%m-%d %H:%M:%S") if t2_s else vt1
         try:
             download_vmf3_for_span(vt1, vt2, log_cb=emit)
         except Exception as exc:
-            if confirm_gate is not None:
+            if trop_model_req.startswith("Auto"):
+                emit(f"⚠ [Auto] VMF3 ei saatavilla ({exc}) -> käytetään MEPS 2.5 km (MET Norway).")
+            elif confirm_gate is not None:
                 emit(f"⚠ [VMF3] Esilataus epäonnistui ({exc})")
                 ok = confirm_gate.ask(
                     "vmf3",
@@ -6705,6 +6923,8 @@ def run_multibase_network_job(
                 emit("-> Jatketaan käyttäjän valinnan mukaan ilman VMF3-säämallia (Saastamoinen).")
             else:
                 emit(f"⚠ [VMF3] Esilataus epäonnistui ({exc}) -> yritetään aseman laskennassa tai Saastamoisella.")
+    elif need_any_vmf3 and trop_model_req.startswith("MEPS"):
+        emit("[MEPS] Valittu säämalli: MEPS 2.5 km (MET Norway) — ohitetaan TU Wien VMF3 -esilataus.")
 
     if need_any_otl:
         try:
@@ -6801,6 +7021,7 @@ def run_multibase_network_job(
             "use_atx": st_atx,
             "atx_path": params.get("atx_path") or "",
             "use_vmf3": st_vmf3,
+            "trop_model": trop_model_req,
             "use_otl": st_otl,
             "use_spole": st_spole,
             "use_iono2": st_iono2,
@@ -7217,6 +7438,711 @@ def calibrate_rover_l1_l2_atx(
         "if_fix_pct": res_if["fix_pct"],
         "l2_pco_mm": {"n": l2_n_mm, "e": l2_e_mm, "u": l2_u_mm},
     }
+
+
+# ---------------------------------------------------------------------------
+# PRIDE-PPPAR (Single-station PPP-AR, zero base stations, CODE Bern products)
+# ---------------------------------------------------------------------------
+_CODE_BERN_BASE_URL = "https://www.aiub.unibe.ch/download/CODE"
+_BKG_BRDC_BASE_URL = "https://igs.bkg.bund.de/root_ftp/IGS/BRDC"
+
+
+def find_pride_pppar_paths() -> Dict[str, Optional[pathlib.Path]]:
+    """Locate PRIDE-PPPAR bin/ and table/ directories (supports PyInstaller frozen bundles)."""
+    roots: List[pathlib.Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = pathlib.Path(sys.executable).resolve().parent
+        roots.append(exe_dir / "pride_pppar")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            roots.append(pathlib.Path(meipass) / "pride_pppar")
+    here = pathlib.Path(__file__).resolve().parent
+    roots.extend(
+        [
+            here / "pride_pppar",
+            here.parent / "pride_pppar",
+            WORK_DIR / "pride_pppar",
+        ]
+    )
+    candidates: List[Tuple[pathlib.Path, pathlib.Path]] = [(r / "bin", r / "table") for r in roots]
+    candidates.append((pathlib.Path("/tmp/pride_bin"), pathlib.Path("/tmp/pride_pppar/table")))
+    required_bins = ("sp3orb", "otl", "tedit", "lsq", "redig", "arsig")
+    exe_suf = ".exe" if os.name == "nt" else ""
+    for bin_dir, tab_dir in candidates:
+        if (
+            bin_dir.is_dir()
+            and tab_dir.is_dir()
+            and all((bin_dir / (b + exe_suf)).is_file() for b in required_bins)
+        ):
+            return {"bin": bin_dir, "table": tab_dir}
+    return {"bin": None, "table": None}
+
+
+def _http_download_file(
+    url: str,
+    dest: pathlib.Path,
+    timeout: int = 120,
+    cancel_token: Optional[_CancelToken] = None,
+) -> None:
+    if cancel_token is not None:
+        cancel_token.check()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "PPK-Studio/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as fout:
+            while True:
+                if cancel_token is not None:
+                    cancel_token.check()
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        tmp.replace(dest)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _download_code_bern_products(
+    year: int,
+    doy: int,
+    cache_dir: pathlib.Path,
+    emit: Callable[[str], None],
+    cancel_token: Optional[_CancelToken] = None,
+) -> Dict[str, pathlib.Path]:
+    """Download & cache European CODE products (FINAL archive first, RAPID fallback) from AIUB Bern + BRDC nav from BKG."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tag = f"{year:04d}{doy:03d}"
+    suffixes = {
+        "sp3": "01D_05M_ORB.SP3",
+        "clk": "01D_30S_CLK.CLK",
+        "obx": "01D_30S_ATT.OBX",
+        "bia": "01D_01D_OSB.BIA",
+        "erp": "01D_01D_ERP.ERP",
+    }
+    paths: Dict[str, pathlib.Path] = {}
+    for key, suf in suffixes.items():
+        if cancel_token is not None:
+            cancel_token.check()
+        fin_name = f"COD0OPSFIN_{tag}0000_{suf}"
+        rap_name = f"COD0OPSRAP_{tag}0000_{suf}"
+        fin_dest = cache_dir / fin_name
+        rap_dest = cache_dir / rap_name
+        if fin_dest.is_file() and fin_dest.stat().st_size > 200:
+            emit(f"[CODE] Välimuisti (FINAL): {fin_name}")
+            paths[key] = fin_dest
+            continue
+        if rap_dest.is_file() and rap_dest.stat().st_size > 200:
+            emit(f"[CODE] Välimuisti (RAPID): {rap_name}")
+            paths[key] = rap_dest
+            continue
+
+        # Prefer FINAL archive (.gz) for older dates, fallback to rolling RAPID
+        got: Optional[pathlib.Path] = None
+        for label, url, dest, is_gz in (
+            ("FINAL", f"{_CODE_BERN_BASE_URL}/{year:04d}/{fin_name}.gz", fin_dest, True),
+            ("RAPID", f"{_CODE_BERN_BASE_URL}/{rap_name}", rap_dest, False),
+        ):
+            try:
+                t0 = time.monotonic()
+                emit(f"[CODE] Ladataan Bernistä ({label}): {dest.name} ...")
+                if is_gz:
+                    gz_tmp = cache_dir / f"{dest.name}.gz"
+                    _http_download_file(url, gz_tmp, timeout=180, cancel_token=cancel_token)
+                    with gzip.open(gz_tmp, "rb") as fin, open(dest, "wb") as fout:
+                        shutil.copyfileobj(fin, fout)
+                    try:
+                        gz_tmp.unlink()
+                    except OSError:
+                        pass
+                else:
+                    _http_download_file(url, dest, timeout=180, cancel_token=cancel_token)
+                mb = dest.stat().st_size / (1024 * 1024)
+                emit(f"[CODE] Valmis ({time.monotonic() - t0:.1f} s, {mb:.1f} MB): {dest.name}")
+                got = dest
+                break
+            except Exception as exc:
+                if label == "FINAL":
+                    continue
+                raise RuntimeError(f"CODE Bern -lataus epäonnistui ({dest.name}): {exc}") from exc
+        if got is None:
+            raise RuntimeError(f"CODE Bern -tiedostoa ei löytynyt: {fin_name} / {rap_name}")
+        paths[key] = got
+
+    brdc_cands = (
+        f"BRDC00IGS_R_{tag}0000_01D_MN.rnx",
+        f"BRDC00WRD_R_{tag}0000_01D_MN.rnx",
+        f"BRDM00DLR_S_{tag}0000_01D_MN.rnx",
+    )
+    brdc_dest: Optional[pathlib.Path] = None
+    for cand_name in brdc_cands:
+        cand_p = cache_dir / cand_name
+        if cand_p.is_file() and cand_p.stat().st_size > 10000:
+            emit(f"[BKG] Välimuisti: {cand_name}")
+            brdc_dest = cand_p
+            break
+    if brdc_dest is None:
+        last_exc: Optional[Exception] = None
+        for cand_name in brdc_cands:
+            gz_url = f"{_BKG_BRDC_BASE_URL}/{year:04d}/{doy:03d}/{cand_name}.gz"
+            gz_tmp = cache_dir / f"{cand_name}.gz"
+            cand_p = cache_dir / cand_name
+            try:
+                emit(f"[BKG] Ladataan navigointitiedosto: {cand_name}.gz ...")
+                t0 = time.monotonic()
+                _http_download_file(gz_url, gz_tmp, timeout=120, cancel_token=cancel_token)
+                with gzip.open(gz_tmp, "rb") as fin, open(cand_p, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+                try:
+                    gz_tmp.unlink()
+                except OSError:
+                    pass
+                emit(f"[BKG] Valmis ({time.monotonic() - t0:.1f} s): {cand_name}")
+                brdc_dest = cand_p
+                break
+            except Exception as exc:
+                last_exc = exc
+                continue
+        if brdc_dest is None:
+            raise RuntimeError(f"BKG BRDC-navigointitiedostoa ei löytynyt päivälle {year}-{doy:03d}: {last_exc}")
+    paths["nav"] = brdc_dest
+    return paths
+
+
+def _merge_atx_for_pride(base_atx: pathlib.Path, custom_atx: pathlib.Path, out_atx: pathlib.Path) -> List[str]:
+    """Copy base IGS ANTEX and append custom antenna block(s), replacing matching names."""
+    def _extract_blocks(txt: str) -> List[Tuple[str, str]]:
+        blocks: List[Tuple[str, str]] = []
+        cur: List[str] = []
+        name = ""
+        for line in txt.splitlines():
+            if "START OF ANTENNA" in line:
+                cur = [line]
+                name = ""
+            elif cur:
+                cur.append(line)
+                if "TYPE / SERIAL NO" in line:
+                    name = line[:20].strip()
+                elif "END OF ANTENNA" in line:
+                    blocks.append((name, "\n".join(cur)))
+                    cur = []
+                    name = ""
+        return blocks
+
+    custom_blocks = _extract_blocks(custom_atx.read_text(encoding="utf-8", errors="replace"))
+    custom_names = {n for n, _ in custom_blocks if n}
+    if not custom_names:
+        shutil.copy2(base_atx, out_atx)
+        return []
+
+    with open(base_atx, "r", encoding="utf-8", errors="replace") as fin, open(out_atx, "w", encoding="utf-8") as fout:
+        in_skip = False
+        cur_lines: List[str] = []
+        for line in fin:
+            if "START OF ANTENNA" in line:
+                cur_lines = [line]
+                in_skip = False
+            elif cur_lines:
+                cur_lines.append(line)
+                if "TYPE / SERIAL NO" in line and line[:20].strip() in custom_names:
+                    in_skip = True
+                elif "END OF ANTENNA" in line:
+                    if not in_skip:
+                        fout.writelines(cur_lines)
+                    cur_lines = []
+                    in_skip = False
+            else:
+                fout.write(line)
+        for _, blk in custom_blocks:
+            fout.write(blk + "\n")
+    return sorted(custom_names)
+
+
+def _detect_rinex_interval(obs_path: pathlib.Path) -> float:
+    """Detect observation interval (seconds) from RINEX header or first two epochs."""
+    epochs: List[dt.datetime] = []
+    with open(obs_path, "r", encoding="utf-8", errors="replace") as f:
+        in_hdr = True
+        for line in f:
+            if in_hdr:
+                if len(line) >= 60 and line[60:].strip() == "INTERVAL":
+                    try:
+                        val = float(line[:60].strip())
+                        if val > 0:
+                            return val
+                    except ValueError:
+                        pass
+                elif "END OF HEADER" in line:
+                    in_hdr = False
+            else:
+                if line.startswith(">"):
+                    parts = line[1:].split()
+                    if len(parts) >= 6:
+                        try:
+                            s_f = float(parts[5])
+                            sec = int(s_f)
+                            usec = int(round((s_f - sec) * 1_000_000))
+                            epochs.append(
+                                dt.datetime(
+                                    int(parts[0]), int(parts[1]), int(parts[2]),
+                                    int(parts[3]), int(parts[4]), sec, min(usec, 999999)
+                                )
+                            )
+                            if len(epochs) >= 3:
+                                break
+                        except ValueError:
+                            pass
+    if len(epochs) >= 2:
+        diffs = [(epochs[i + 1] - epochs[i]).total_seconds() for i in range(len(epochs) - 1)]
+        pos = [d for d in diffs if d > 0.05]
+        if pos:
+            return round(min(pos), 2)
+    return 30.0
+
+
+def _parse_pride_pos_file(pos_path: pathlib.Path) -> Dict[str, Any]:
+    """Parse PRIDE-PPPAR pos_YYYYDOY_XXXX output file."""
+    txt = pos_path.read_text(encoding="utf-8", errors="replace")
+    amb_line = ""
+    xyz: Optional[Tuple[float, float, float]] = None
+    sig0: Optional[float] = None
+    nobs: Optional[int] = None
+    mjd: Optional[float] = None
+    for line in txt.splitlines():
+        if "AMB FIXING" in line and not line.strip().startswith("AMB FIXING METHOD"):
+            amb_line = line[:60].strip()
+        elif line.startswith(" 0001") or (len(line) > 50 and line[0] == " " and not line.startswith(" *")):
+            parts = line.split()
+            if len(parts) >= 13:
+                try:
+                    mjd = float(parts[1])
+                    xyz = (float(parts[2]), float(parts[3]), float(parts[4]))
+                    sig0 = float(parts[11])
+                    nobs = int(parts[12])
+                except ValueError:
+                    pass
+    if xyz is None:
+        raise RuntimeError(f"PRIDE-PPPAR-tulostiedostosta ({pos_path.name}) ei löytynyt koordinaattiriviä.")
+    return {"xyz": xyz, "sig0": sig0, "nobs": nobs, "mjd": mjd, "amb_line": amb_line}
+
+
+def _run_pride_ppp_job(
+    obs_input: pathlib.Path,
+    output_frame: str = "EUREF-FIN",
+    custom_atx: Optional[pathlib.Path] = None,
+    extra_dh: float = 0.0,
+    use_l1l2_avg: bool = False,
+    log_cb: Optional[Callable[[str], None]] = None,
+    cancel_token: Optional[_CancelToken] = None,
+) -> Dict[str, Any]:
+    """Run single-station static PPP-AR via PRIDE-PPPAR using European CODE Bern products."""
+    emit = log_cb or (lambda _s: None)
+    paths_pride = find_pride_pppar_paths()
+    bin_dir = paths_pride["bin"]
+    tab_dir = paths_pride["table"]
+    if bin_dir is None or tab_dir is None:
+        raise RuntimeError(
+            "PRIDE-PPPAR-binäärejä tai taulukoita ei löytynyt. "
+            f"Odotettu sijainti: {WORK_DIR / 'pride_pppar' / 'bin'} ja /table."
+        )
+    if not obs_input.is_file():
+        raise RuntimeError(f"Havaintotiedostoa ei löytynyt: {obs_input}")
+
+    ts_tag = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    job_dir = WORK_DIR / "jobs" / f"ppp_{ts_tag}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = job_dir / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        # 1. Convert RTCM3 -> RINEX .obs if needed
+        src_ext = obs_input.suffix.lower()
+        if src_ext in (".rtcm", ".rtcm3", ".bin"):
+            convbin = find_rtklib_binary("convbin")
+            if not convbin:
+                raise RuntimeError("convbin puuttuu; .rtcm3-tiedostoa ei voi muuntaa.")
+            raw_obs = job_dir / f"{obs_input.stem}.obs"
+            _convert_rtcm3(obs_input, raw_obs, convbin, "obs", log_cb=emit, cancel_token=cancel_token)
+        else:
+            raw_obs = obs_input
+
+        # 2. Parse RINEX header & session time
+        hdr = parse_rinex_header(raw_obs)
+        first_str = hdr.get("first_obs")
+        last_str = hdr.get("last_obs")
+        approx_xyz = hdr.get("approx_xyz")
+        if not first_str or not last_str:
+            raise RuntimeError("RINEX-tiedostosta ei löytynyt havaintoaikaväliä (first_obs/last_obs).")
+        t_first = dt.datetime.strptime(first_str, "%Y-%m-%d %H:%M:%S")
+        t_last = dt.datetime.strptime(last_str, "%Y-%m-%d %H:%M:%S")
+        # If first obs is just before midnight (e.g. 23:59:30), snap session start to 00:00:00 of the next day
+        if t_first.date() < t_last.date() and t_first.hour == 23 and t_first.minute >= 58:
+            next_day = (t_first + dt.timedelta(minutes=5)).date()
+            t_start = dt.datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0)
+        else:
+            t_start = t_first
+        t_end = dt.datetime(t_start.year, t_start.month, t_start.day, 23, 59, 30)
+        if t_last < t_end:
+            t_end = t_last
+        sess_len = (t_end - t_start).total_seconds()
+        if sess_len < 600:
+            raise RuntimeError(f"Liian lyhyt havaintojakso PPP-laskentaan ({sess_len:.0f} s; tarvitaan vähintään 10 min).")
+
+        interval = _detect_rinex_interval(raw_obs)
+        if interval <= 0:
+            interval = 30.0
+        year = t_start.year
+        doy = t_start.timetuple().tm_yday
+        obs_epoch = year + (doy - 0.5) / (366.0 if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) else 365.0)
+        emit(
+            f"[PPP] Aineisto: {raw_obs.name} | {t_start:%Y-%m-%d %H:%M:%S} – {t_end:%Y-%m-%d %H:%M:%S} "
+            f"({sess_len / 3600:.2f} h, väli {interval:.0f} s, DOY {doy:03d})"
+        )
+
+        # 3. Copy & clean RINEX observation header (strip stray quote around ANT # / TYPE)
+        clean_obs = job_dir / f"ppp0{doy:03d}0.{str(year)[-2:]}o"
+        with open(raw_obs, "r", encoding="utf-8", errors="replace") as fin, open(clean_obs, "w", encoding="utf-8") as fout:
+            in_hdr = True
+            for line in fin:
+                if in_hdr:
+                    if len(line) >= 60 and line[60:].strip() == "ANT # / TYPE":
+                        ant_part = line[:60].replace('"', " ")
+                        line = ant_part.ljust(60) + line[60:]
+                    elif "END OF HEADER" in line:
+                        in_hdr = False
+                fout.write(line)
+
+        # 4. Download / reuse CODE Bern rapid products + BKG BRDC nav
+        prod_cache = WORK_DIR / "products" / "code_ppp" / f"{year:04d}" / f"{doy:03d}"
+        prods = _download_code_bern_products(year, doy, prod_cache, emit=emit, cancel_token=cancel_token)
+
+        # 5. Prepare PRIDE working directory
+        for tbl_name in (
+            "FES2004S1.dat", "Love_load_cm.dat", "file_name", "gpt3_1.grd",
+            "oceanload", "orography_ell", "orography_ell_1x1", "leap.sec", "sat_parameters",
+        ):
+            src_t = tab_dir / tbl_name
+            dst_t = work_dir / tbl_name
+            if src_t.is_file() and not dst_t.exists():
+                try:
+                    dst_t.symlink_to(src_t)
+                except OSError:
+                    shutil.copy2(src_t, dst_t)
+
+        # Select latest igs20_*.atx in table/
+        atx_cands = sorted(tab_dir.glob("igs20_*.atx"))
+        base_atx = atx_cands[-1] if atx_cands else (tab_dir / "igs14_2247.atx")
+        abs_atx = work_dir / "abs_igs.atx"
+        injected_ants: List[str] = []
+        if custom_atx is not None and custom_atx.is_file():
+            injected_ants = _merge_atx_for_pride(base_atx, custom_atx, abs_atx)
+            rov_ant_clean = re.sub(r"[\s\"]+", " ", str(hdr.get("antenna") or "")).strip()
+            matched_rov = [a for a in injected_ants if rov_ant_clean and rov_ant_clean in re.sub(r"\s+", " ", a)]
+            if len(injected_ants) <= 5:
+                ant_desc = ", ".join(injected_ants) or "ei uusia"
+            else:
+                ant_desc = f"{len(injected_ants)} antennia"
+                if matched_rov:
+                    ant_desc += f"; rover: {rov_ant_clean}"
+            emit(f"[PPP] Oma antennikalibrointi liitetty: {custom_atx.name} ({ant_desc})")
+        else:
+            try:
+                abs_atx.symlink_to(base_atx)
+            except OSError:
+                shutil.copy2(base_atx, abs_atx)
+
+        tag = f"{year:04d}{doy:03d}"
+        link_map = {
+            prods["sp3"].name: prods["sp3"],
+            f"sck_{tag}": prods["clk"],
+            f"att_{tag}": prods["obx"],
+            f"fcb_{tag}": prods["bia"],
+            "igserp": prods["erp"],
+        }
+        for dst_name, src_p in link_map.items():
+            dst_p = work_dir / dst_name
+            if dst_p.exists() or dst_p.is_symlink():
+                dst_p.unlink()
+            try:
+                dst_p.symlink_to(src_p)
+            except OSError:
+                shutil.copy2(src_p, dst_p)
+
+        exe_suf = ".exe" if os.name == "nt" else ""
+
+        def _pbin(name: str) -> str:
+            return str(bin_dir / (name + exe_suf))
+
+        # Approx XYZ fallback via PRIDE spp if header lacks valid coordinates
+        if not approx_xyz or not any(abs(v) > 100.0 for v in approx_xyz):
+            emit("[PPP] Otsikossa ei kelvollista koordinaattia; ajetaan SPP...")
+            spp_cmd = [
+                _pbin("spp"),
+                "-elev", "10", "-trop", "saas",
+                "-ts", t_start.strftime("%Y/%m/%d"), t_start.strftime("%H:%M:%S.000"),
+                "-te", t_end.strftime("%Y/%m/%d"), t_end.strftime("%H:%M:%S.00"),
+                "-ti", f"{int(round(interval))}", "-twnd", "0.01",
+                "-o", f"kin_{tag}_0001", str(clean_obs), str(prods["nav"]),
+            ]
+            _run_stream_proc(spp_cmd, timeout=180, on_line=emit, prefix="[spp] ", cancel_token=cancel_token, cwd=str(work_dir))
+            kin_p = work_dir / f"kin_{tag}_0001"
+            if kin_p.is_file():
+                for ln in kin_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ps = ln.split()
+                    if len(ps) >= 6 and ps[0].isdigit():
+                        try:
+                            approx_xyz = [float(ps[2]), float(ps[3]), float(ps[4])]
+                            break
+                        except ValueError:
+                            pass
+        if not approx_xyz or not any(abs(v) > 100.0 for v in approx_xyz):
+            raise RuntimeError("Alkuarvokoordinaattia (APPROX POSITION XYZ) ei saatu selville.")
+
+        ax, ay, az = float(approx_xyz[0]), float(approx_xyz[1]), float(approx_xyz[2])
+        alat, alon, ah = ecef_to_llh(ax, ay, az)
+        (work_dir / "sit.xyz").write_text(f" 0001 {ax:14.4f} {ay:14.4f} {az:14.4f}\n", encoding="utf-8")
+
+        # 6. Build PRIDE config file from template
+        cfg_tpl = (tab_dir / "config_template").read_text(encoding="utf-8", errors="replace")
+        # Enable GPS + Galileo only (matching tested CODE Bern workflow)
+        cfg_lines: List[str] = []
+        in_sat = False
+        for line in cfg_tpl.splitlines():
+            ls = line.strip()
+            if ls.startswith("Frequency combination"):
+                line = "Frequency combination  = G12 R12 E15 C26 J12"
+            elif ls.startswith("Interval"):
+                line = f"Interval               = {interval:g}"
+            elif ls.startswith("Session time"):
+                line = f"Session time           = {t_start:%Y %m %d %H %M %S}.00 {sess_len:.2f}"
+            elif ls.startswith("Table directory"):
+                line = f"Table directory        = {tab_dir.as_posix()}/"
+            elif ls.startswith("Product directory"):
+                line = f"Product directory      = {prod_cache.as_posix()}/"
+            elif ls.startswith("Satellite orbit"):
+                line = f"Satellite orbit        = {prods['sp3'].name}"
+            elif ls.startswith("Satellite clock"):
+                line = f"Satellite clock        = {prods['clk'].name}"
+            elif ls.startswith("ERP"):
+                line = f"ERP                    = {prods['erp'].name}"
+            elif ls.startswith("Quaternions"):
+                line = f"Quaternions            = {prods['obx'].name}"
+            elif ls.startswith("Code/phase bias"):
+                line = f"Code/phase bias        = {prods['bia'].name}"
+            elif ls.startswith("Strict editing"):
+                line = "Strict editing         = YES"
+            elif ls.startswith("RCK model"):
+                line = "RCK model              = WNO"
+            elif ls.startswith("ISB model"):
+                line = "ISB model              = NO"
+            elif ls.startswith("ZTD model"):
+                line = "ZTD model              = STO"
+            elif ls.startswith("Iono 2nd"):
+                line = "Iono 2nd               = NO"
+            elif ls.startswith("Tides"):
+                line = "Tides                  = SOLID/OCEAN/POLE"
+            elif ls.startswith("HTG model"):
+                line = "HTG model              = PWC:720"
+            elif ls.startswith("Ambiguity co-var"):
+                line = "Ambiguity co-var        = NO"
+            elif ls.startswith("Ambiguity duration"):
+                line = "Ambiguity duration      = 600"
+            elif ls.startswith("AI Ambiguity validation"):
+                line = "AI Ambiguity validation = YES"
+            elif ls.startswith("Cutoff elevation"):
+                line = "Cutoff elevation        = 15"
+            elif ls.startswith("PCO on wide-lane"):
+                line = "PCO on wide-lane        = YES"
+            elif ls == "+GNSS satellites":
+                in_sat = True
+            elif ls == "-GNSS satellites":
+                in_sat = False
+            elif in_sat and ls and not ls.startswith("*"):
+                raw_s = ls.lstrip("#")
+                if raw_s.startswith(("R", "C", "J")):
+                    line = "#" + raw_s
+                elif raw_s.startswith(("G", "E")):
+                    line = " " + raw_s
+            elif ls.startswith(("0001 ", "xxxx ", "XXXX ")):
+                line = " 0001 S  GMF 9000 0.000  7 0.20 .0004 .005 0.002 0.30 0.01 300 10.00 10.00 10.00 0"
+            cfg_lines.append(line)
+        cfg_path = work_dir / "config_ppp"
+        cfg_path.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+
+        def _exec_pride(label: str, cmd: List[str], quiet: bool = False) -> Tuple[int, str]:
+            rc, tail = _run_stream_proc(
+                cmd,
+                timeout=600,
+                on_line=(None if quiet else emit),
+                prefix=f"[{label}] ",
+                cancel_token=cancel_token,
+                cwd=str(work_dir),
+            )
+            if rc != 0:
+                raise RuntimeError(f"PRIDE-PPPAR ({label}) epäonnistui (koodi {rc}):\n{tail}")
+            return rc, tail
+
+        # 7. Run PRIDE-PPPAR pipeline
+        t_comp0 = time.monotonic()
+        emit("[PPP] Vaihe 1/5: sp3orb & valtamerikuorma (otl)...")
+        _exec_pride("sp3orb", [_pbin("sp3orb"), prods["sp3"].name, "-cfg", "config_ppp"], quiet=True)
+        _exec_pride(
+            "otl",
+            [
+                _pbin("otl"),
+                "-b", f"{alat:.7f}", "-l", f"{alon:.7f}", "-h", f"{ah:.4f}",
+                "-s", t_start.strftime("%Y/%m/%d"), t_start.strftime("%H:%M:%S.000"),
+                "-e", t_end.strftime("%Y/%m/%d"), t_end.strftime("%H:%M:%S.00"),
+                "-i", f"{interval:g}",
+                "-o", f"otl_{tag}_0001",
+            ],
+            quiet=True,
+        )
+
+        emit("[PPP] Vaihe 2/5: tedit (syklien esitarkistus)...")
+        _exec_pride(
+            "tedit",
+            [
+                _pbin("tedit"), str(clean_obs),
+                "-time",
+                f"{t_start.year:04d}", f"{t_start.month:02d}", f"{t_start.day:02d}",
+                f"{t_start.hour:02d}", f"{t_start.minute:02d}", f"{t_start.second:02d}.00",
+                "-len", f"{sess_len:.2f}",
+                "-int", f"{interval:g}",
+                "-xyz", f"{ax:.4f}", f"{ay:.4f}", f"{az:.4f}",
+                "-short", "1200", "-lc_check", "only",
+                "-rhd", f"log_{tag}_0001", "-pc_check", "300", "-elev", "7",
+                "-rnxn", str(prods["nav"]), "-osb", f"fcb_{tag}",
+                "-freq", "G12", "R12", "E15", "C26", "J12",
+                "-trunc_dbd", "n", "-tighter_thre", "no", "-twnd", "0.01", "-sys", "GE",
+            ],
+            quiet=True,
+        )
+
+        short_epochs = max(1, int(round(600.0 / interval)))
+        emit(f"[PPP] Vaihe 3/5: lsq + redig -siivous (short={short_epochs} epookkia)...")
+        for jmp in (400, 200, 100, 50):
+            _exec_pride(f"lsq-{jmp}", [_pbin("lsq"), "config_ppp", str(clean_obs)], quiet=True)
+            _, rtail = _exec_pride(
+                f"redig-{jmp}",
+                [_pbin("redig"), f"res_{tag}", "-jmp", str(jmp), "-sht", str(short_epochs)],
+                quiet=True,
+            )
+            rem_m = re.search(r"NEWLY REMOVED:\s+(\d+)\s+([\d.]+%)", rtail)
+            amb_m = re.search(r"NEWLY AMBIGUT:\s+(\d+)\s+([\d.]+%)", rtail)
+            if rem_m or amb_m:
+                emit(
+                    f"[PPP]   jmp={jmp} mm: poistettu {rem_m.group(1) if rem_m else '?'} ({rem_m.group(2) if rem_m else '?'}), "
+                    f"uusia ambig. {amb_m.group(1) if amb_m else '?'}"
+                )
+
+        # Float final
+        _exec_pride("lsq-float", [_pbin("lsq"), "config_ppp", str(clean_obs)], quiet=True)
+        pos_file = work_dir / f"pos_{tag}_0001"
+        res_float = _parse_pride_pos_file(pos_file)
+        shutil.copy2(pos_file, job_dir / "pos_float")
+
+        emit("[PPP] Vaihe 4/5: arsig (WL/NL-ambiguitettien kiinnitys)...")
+        _, ar_tail = _exec_pride("arsig", [_pbin("arsig"), "config_ppp"], quiet=True)
+        wl_pct = ""
+        nl_pct = ""
+        ar_m = re.search(r"FR\(ind\):\s+(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+%)\s+([\d.]+%)", ar_tail)
+        if ar_m:
+            nl_n, wl_n, tot_n, wl_pct, nl_pct = ar_m.groups()
+            emit(f"[PPP]   Kiinnitys: WL {wl_n}/{tot_n} ({wl_pct}), NL {nl_n}/{wl_n} ({nl_pct})")
+        else:
+            emit("[PPP]   Huom: arsig ei palauttanut WL/NL-yhteenvetoriviä.")
+
+        emit("[PPP] Vaihe 5/5: lsq (kiinnitetty ratkaisu)...")
+        _exec_pride("lsq-fix", [_pbin("lsq"), "config_ppp", str(clean_obs)], quiet=True)
+        res_fix = _parse_pride_pos_file(pos_file)
+        shutil.copy2(pos_file, job_dir / "pos_fixed")
+
+        itrf_xyz = res_fix["xyz"]
+        itrf_lat, itrf_lon, itrf_h = ecef_to_llh(*itrf_xyz)
+        l1l2_avg_shift_mm = 0.0
+        if use_l1l2_avg:
+            rover_ant_raw = re.sub(r"[\s\"]+", " ", str(hdr.get("antenna") or "")).strip()
+            atx_lookup = str(custom_atx) if (custom_atx is not None and custom_atx.is_file()) else str(base_atx)
+            pco_map = get_antenna_pco_neu_m(rover_ant_raw, atx_lookup)
+            if "G01" in pco_map and "G02" in pco_map:
+                g01_u = pco_map["G01"][2]
+                g02_u = pco_map["G02"][2]
+                du_m = 0.5 * (g01_u + g02_u)
+                if abs(du_m) >= 1e-6:
+                    itrf_xyz = apply_enu_offset_to_ecef(itrf_xyz[0], itrf_xyz[1], itrf_xyz[2], 0.0, 0.0, du_m)
+                    itrf_lat, itrf_lon, itrf_h = ecef_to_llh(*itrf_xyz)
+                    l1l2_avg_shift_mm = round(du_m * 1000.0, 2)
+                    emit(
+                        f"[L1/L2-keskiarvo] Rover '{rover_ant_raw}' ({pathlib.Path(atx_lookup).name}): "
+                        f"korkeutta siirretty {l1l2_avg_shift_mm:+.2f} mm "
+                        f"(G01={g01_u*1000:+.2f}, G02={g02_u*1000:+.2f} mm)"
+                    )
+                else:
+                    emit(f"ℹ [L1/L2-keskiarvo] Roverin '{rover_ant_raw}' G01/G02-keskiarvo on 0.00 mm -> lisäsiirtoa ei tehty.")
+            else:
+                emit(
+                    f"⚠ [L1/L2-keskiarvo] Roverin '{rover_ant_raw}' G01/G02-kalibrointia ei löytynyt ({pathlib.Path(atx_lookup).name}) "
+                    "-> lisäsiirtoa ei tehty."
+                )
+
+        out_xyz = itrf_xyz
+        frame_note = "ITRF2020 (raaka)"
+        if output_frame in _NKG_FRAME_CRS:
+            try:
+                out_xyz = _transform_xyz_points_nkg(
+                    [itrf_xyz], output_frame, to_itrf=False, epoch=obs_epoch, target_epsg="EPSG:9988", log_cb=emit
+                )[0]
+                frame_note = f"{output_frame} (NKG2020 @ {obs_epoch:.3f})"
+                emit(f"[PPP] Kehysmuunnos valmis: ITRF2020 -> {frame_note}")
+            except Exception as exc:
+                emit(f"⚠ [PPP] NKG2020-muunnos epäonnistui ({exc}); näytetään ITRF2020-koordinaatit.")
+                frame_note = "ITRF2020 (muunnos epäonnistui)"
+
+        out_lat, out_lon, out_h = ecef_to_llh(*out_xyz)
+        if abs(extra_dh) > 1e-9:
+            out_h_corr = out_h - extra_dh
+            itrf_h_corr = itrf_h - extra_dh
+        else:
+            out_h_corr = out_h
+            itrf_h_corr = itrf_h
+
+        elapsed_s = time.monotonic() - t_comp0
+        emit(f"[PPP] Valmis ({elapsed_s:.1f} s) | {frame_note} | H = {out_h_corr:.4f} m | Sig0 = {res_fix['sig0']:.3f}")
+
+        result = {
+            "job_dir": str(job_dir),
+            "obs_name": raw_obs.name,
+            "frame": frame_note,
+            "epoch": obs_epoch,
+            "session_hours": sess_len / 3600.0,
+            "interval_s": interval,
+            "antenna": hdr.get("antenna", ""),
+            "injected_ant_count": len(injected_ants),
+            "l1l2_avg_shift_mm": l1l2_avg_shift_mm,
+            "extra_dh": extra_dh,
+            "itrf_xyz": list(itrf_xyz),
+            "itrf_llh": [itrf_lat, itrf_lon, itrf_h_corr],
+            "out_xyz": list(out_xyz),
+            "out_llh": [out_lat, out_lon, out_h_corr],
+            "float_xyz": list(res_float["xyz"]),
+            "sig0": res_fix["sig0"],
+            "nobs": res_fix["nobs"],
+            "amb_line": res_fix["amb_line"],
+            "wl_pct": wl_pct,
+            "nl_pct": nl_pct,
+            "elapsed_s": elapsed_s,
+        }
+        (job_dir / "ppp_result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        return result
+    except _UserCancelledError:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -7966,6 +8892,7 @@ class PpkStudioWindow(QMainWindow):
         self._threads: List[QThread] = []
         self._ppk_cancel: Optional[_CancelToken] = None
         self._mb_cancel: Optional[_CancelToken] = None
+        self._ppp_cancel: Optional[_CancelToken] = None
         self.last_job_dir: Optional[str] = None
         self._last_ppk_result: Optional[Dict[str, Any]] = None
         self._last_ppk_sig: Optional[Tuple[Any, ...]] = None
@@ -8051,6 +8978,7 @@ class PpkStudioWindow(QMainWindow):
                 "2 · PPK-laskenta (Rover + Tukari)",
                 "3 · Syklianalyysi & graafit",
                 "4 · Monen tukarin painotus",
+                "5 · PPP-laskenta (ilman tukaria)",
             ]
         ):
             b = QPushButton(text)
@@ -8100,6 +9028,17 @@ class PpkStudioWindow(QMainWindow):
         )
         p_row.addWidget(p_badge)
         tc_lay.addLayout(p_row)
+        pride_st = find_pride_pppar_paths()
+        pr_ok = bool(pride_st["bin"] and pride_st["table"])
+        pr_row = QHBoxLayout()
+        pr_row.addWidget(QLabel("PRIDE-PPP"))
+        pr_badge = QLabel("OK" if pr_ok else "Puuttuu")
+        pr_badge.setObjectName("BadgeOk" if pr_ok else "BadgeWarn")
+        pr_badge.setToolTip(
+            f"bin: {pride_st['bin'] or 'ei'} | table: {pride_st['table'] or 'ei'}"
+        )
+        pr_row.addWidget(pr_badge)
+        tc_lay.addLayout(pr_row)
         sb_lay.addWidget(tools_card)
 
         btn_work = QPushButton("Avaa työkansio")
@@ -8120,6 +9059,7 @@ class PpkStudioWindow(QMainWindow):
         self.stack.addWidget(self._build_page_ppk_unified())
         self.stack.addWidget(self._build_page_cycles())
         self.stack.addWidget(self._build_page_multibase())
+        self.stack.addWidget(self._build_page_ppp())
 
         self._switch_page(0)
 
@@ -8567,12 +9507,16 @@ class PpkStudioWindow(QMainWindow):
         il.addLayout(mb_atx_row)
 
         mb_opt2_row = QHBoxLayout()
-        self.chk_mb_vmf3 = QCheckBox("VMF3/V3GR-säämalli (ECMWF + gradientit)")
+        self.chk_mb_vmf3 = QCheckBox("Säämalli:")
         self.chk_mb_vmf3.setToolTip(
-            "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (ZHD + ZWD + N/E-gradientit). Pudottaa 200–1 000 km virheen ~3–5×."
+            "Käyttää valittua säämallia (TU Wien VMF3/V3GR tai MET Norway MEPS 2.5 km)."
         )
         self.chk_mb_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
         mb_opt2_row.addWidget(self.chk_mb_vmf3)
+        self.cmb_mb_trop_model = NoWheelComboBox()
+        self.cmb_mb_trop_model.addItems(["VMF3 (TU Wien)", "MEPS 2.5 km (MET Norway)", "Auto (VMF3 → MEPS)"])
+        self.cmb_mb_trop_model.currentTextChanged.connect(lambda t: self._on_change_trop_model(t))
+        mb_opt2_row.addWidget(self.cmb_mb_trop_model)
         self.chk_mb_otl = QCheckBox("Merivuorovesi (OTL / FES2014b)")
         self.chk_mb_otl.setToolTip(
             "Lataa EPNCB EPN_FES2014b.BLQ-kertoimet (solid+otl). Tärkeä Atlantin/Jäämeren rannikolla (esim. LROC, CASC, KILP, TRO1). Kytkeytyy vain jos molemmat asemat ovat 500 km sisällä EPN-verkosta."
@@ -8937,11 +9881,14 @@ class PpkStudioWindow(QMainWindow):
         rl.addLayout(help_row)
         self.cmb_atmo.currentTextChanged.connect(self._update_atmo_help_labels)
 
-        self.chk_vmf3 = QCheckBox("VMF3/V3GR-säämalli (ECMWF + gradientit)")
+        self.chk_vmf3 = QCheckBox("Säämalli:")
         self.chk_vmf3.setToolTip(
-            "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (todellinen ZHD + ZWD + N/E-gradientit 6 h välein) ja korvaa vakioilmakehän. Erittäin hyödyllinen >40–300+ km väleillä."
+            "Käyttää valittua säämallia (TU Wien VMF3/V3GR tai MET Norway MEPS 2.5 km)."
         )
         self.chk_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
+        self.cmb_trop_model = NoWheelComboBox()
+        self.cmb_trop_model.addItems(["VMF3 (TU Wien)", "MEPS 2.5 km (MET Norway)", "Auto (VMF3 → MEPS)"])
+        self.cmb_trop_model.currentTextChanged.connect(lambda t: self._on_change_trop_model(t))
         chk_row1 = QHBoxLayout()
         chk_row1.addWidget(self.chk_delta_h)
         chk_row1.addWidget(self.chk_auto_frame)
@@ -8950,6 +9897,7 @@ class PpkStudioWindow(QMainWindow):
 
         chk_row2 = QHBoxLayout()
         chk_row2.addWidget(self.chk_vmf3)
+        chk_row2.addWidget(self.cmb_trop_model)
         self.chk_otl = QCheckBox("Merivuorovesi (OTL / FES2014b)")
         self.chk_otl.setToolTip(
             "Valinnainen: lataa EPNCB EPN_FES2014b.BLQ-kertoimet ja ottaa käyttöön solid+otl-vuorovesikorjauksen (tarkka EPN-asemille, interpoloitu lähimmistä 500 km sisällä)."
@@ -9612,12 +10560,16 @@ class PpkStudioWindow(QMainWindow):
         il.addLayout(mb_atx_row)
 
         mb_opt2_row = QHBoxLayout()
-        self.chk_mb_vmf3 = QCheckBox("VMF3/V3GR-säämalli (ECMWF + gradientit)")
+        self.chk_mb_vmf3 = QCheckBox("Säämalli:")
         self.chk_mb_vmf3.setToolTip(
-            "Lataa TU Wienin 1°x1° ECMWF V3GR-sääruudukon (ZHD + ZWD + N/E-gradientit). Pudottaa 200–1 000 km virheen ~3–5×."
+            "Käyttää valittua säämallia (TU Wien VMF3/V3GR tai MET Norway MEPS 2.5 km)."
         )
         self.chk_mb_vmf3.toggled.connect(lambda c: self._on_toggle_vmf3(c))
         mb_opt2_row.addWidget(self.chk_mb_vmf3)
+        self.cmb_mb_trop_model = NoWheelComboBox()
+        self.cmb_mb_trop_model.addItems(["VMF3 (TU Wien)", "MEPS 2.5 km (MET Norway)", "Auto (VMF3 → MEPS)"])
+        self.cmb_mb_trop_model.currentTextChanged.connect(lambda t: self._on_change_trop_model(t))
+        mb_opt2_row.addWidget(self.cmb_mb_trop_model)
         self.chk_mb_otl = QCheckBox("Merivuorovesi (OTL / FES2014b)")
         self.chk_mb_otl.setToolTip(
             "Lataa EPNCB EPN_FES2014b.BLQ-kertoimet (solid+otl). Tärkeä Atlantin/Jäämeren rannikolla (esim. LROC, CASC, KILP, TRO1). Kytkeytyy vain jos molemmat asemat ovat 500 km sisällä EPN-verkosta."
@@ -9760,6 +10712,300 @@ class PpkStudioWindow(QMainWindow):
         self.last_mb_dir = ""
         return page
 
+    # ---------------- Page 5: PPP (PRIDE-PPPAR, zero base stations) ----------------
+    def _build_page_ppp(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(14)
+
+        hdr = QLabel("PPP-laskenta — ilman tukiasemaa (PRIDE-PPPAR)")
+        hdr.setObjectName("PageTitle")
+        sub = QLabel(
+            "Laskee staattisen PPP-AR-ratkaisun suoraan roverin havaintotiedostosta Euroopan Bernin CODE rapid -tuotteilla "
+            "(SP3 + CLK + OBX + OSB.BIA + ERP). Ei vaadi tukiasemaa. Muuntaa ITRF2020-tuloksen haluamaasi kehykseen NKG2020-mallilla."
+        )
+        sub.setObjectName("PageSub")
+        sub.setWordWrap(True)
+        lay.addWidget(hdr)
+        lay.addWidget(sub)
+
+        # Input card
+        card_in, il = self._make_card("Aineisto & asetukset")
+        self.ed_ppp_obs = QLineEdit()
+        self.ed_ppp_obs.setPlaceholderText("Valitse roverin .obs / .rnx / .26o / .rtcm3 -tiedosto...")
+        btn_ppp_obs = QPushButton("Selaa...")
+        btn_ppp_obs.clicked.connect(self._pick_ppp_obs)
+        obs_row = QHBoxLayout()
+        obs_row.addWidget(self.ed_ppp_obs, 1)
+        obs_row.addWidget(btn_ppp_obs)
+        il.addLayout(self._field("Rover-havaintotiedosto (.obs / .rnx / .26o / .rtcm3)", self._wrap_widget(obs_row)))
+
+        self.cmb_ppp_frame = NoWheelComboBox()
+        self.cmb_ppp_frame.addItems(
+            ["EUREF-FIN", "SWEREF99", "EUREF89", "ETRS89-DNK", "ITRF2020 (raaka)"]
+        )
+        self.ed_ppp_dh = QLineEdit("0.0")
+        self.ed_ppp_dh.setToolTip("Vähennetään lasketusta ellipsoidikorosta H (metriä), esim. sauvankorkeus.")
+        row_opts = QHBoxLayout()
+        row_opts.addLayout(self._field("Tuloksen koordinaattijärjestelmä", self.cmb_ppp_frame), 2)
+        row_opts.addLayout(self._field("Antennikorkeus ΔH (m, vähennetään)", self.ed_ppp_dh), 1)
+        il.addLayout(row_opts)
+
+        self.ed_ppp_atx = QLineEdit()
+        self.ed_ppp_atx.setPlaceholderText("Tyhjä = oletus (IGS20 ANTEX) tai valitse oma .atx (esim. custom_rover.atx)")
+        btn_ppp_atx = QPushButton("Selaa .atx...")
+        btn_ppp_atx.clicked.connect(self._pick_ppp_atx)
+        self.btn_ppp_custom_atx = QPushButton("Käytä custom_rover.atx")
+        self.btn_ppp_custom_atx.clicked.connect(self._use_ppp_custom_atx)
+        btn_ppp_clear_atx = QPushButton("Tyhjennä")
+        btn_ppp_clear_atx.clicked.connect(lambda: self.ed_ppp_atx.clear())
+        atx_row = QHBoxLayout()
+        atx_row.addWidget(self.ed_ppp_atx, 1)
+        atx_row.addWidget(btn_ppp_atx)
+        atx_row.addWidget(self.btn_ppp_custom_atx)
+        atx_row.addWidget(btn_ppp_clear_atx)
+        il.addLayout(self._field("Valinnainen antennikalibrointi (.atx)", self._wrap_widget(atx_row)))
+
+        self.chk_ppp_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (roverin .atx)")
+        self.chk_ppp_l1l2_avg.setToolTip(
+            "Siirtää PPP-korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin valitusta .atx-tiedostosta "
+            "(esim. custom_rover.atx), jotta tulos vastaa suoraan PPK:n L12ka-tilaa."
+        )
+        il.addWidget(self.chk_ppp_l1l2_avg)
+
+        self.lbl_ppp_info = QLabel("Valitse havaintotiedosto ja paina 'Laske PPP'.")
+        self.lbl_ppp_info.setObjectName("FieldLabel")
+        self.lbl_ppp_info.setWordWrap(True)
+        il.addWidget(self.lbl_ppp_info)
+
+        act_row = QHBoxLayout()
+        self.btn_ppp_run = QPushButton("Laske PPP (CODE Bern)")
+        self.btn_ppp_run.setObjectName("PrimaryBtn")
+        self.btn_ppp_run.clicked.connect(self._on_run_ppp)
+        self.btn_ppp_stop = QPushButton("Pysäytä")
+        self.btn_ppp_stop.setObjectName("DangerBtn")
+        self.btn_ppp_stop.setEnabled(False)
+        self.btn_ppp_stop.clicked.connect(self._on_stop_ppp)
+        self.btn_ppp_open = QPushButton("Avaa tuloskansio")
+        self.btn_ppp_open.setEnabled(False)
+        self.btn_ppp_open.clicked.connect(lambda: self._open_folder(self.last_ppp_dir))
+        act_row.addWidget(self.btn_ppp_run)
+        act_row.addWidget(self.btn_ppp_stop)
+        act_row.addWidget(self.btn_ppp_open)
+        act_row.addStretch(1)
+        il.addLayout(act_row)
+        lay.addWidget(card_in)
+
+        # Result card
+        card_res, rl = self._make_card("PPP-tulos & loki")
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_ppp_fix = self._make_kpi("WL / NL kiinnitys", "-")
+        self.kpi_ppp_fix[0].setToolTip(
+            "WL (Wide-Lane) = karkean vaihe-ambiguitetin lukitus-% (hyvä > 95%).\n"
+            "NL (Narrow-Lane) = tarkan (~2 mm) vaihe-ambiguitetin lukitus-% (hyvä > 95%)."
+        )
+        self.kpi_ppp_sig0 = self._make_kpi("Sig0 / havainnot", "-")
+        self.kpi_ppp_sig0[0].setToolTip(
+            "Sig0 = jäännösvirhekerroin (pienempi on parempi).\n"
+            "1.5–3.0 = erinomainen · 3–10 = kohtalainen · > 10 = kohinaa / piikkejä."
+        )
+        self.kpi_ppp_frame = self._make_kpi("Kehys", "-")
+        self.kpi_ppp_h = self._make_kpi("Korkeus H (m)", "-")
+        for k in (self.kpi_ppp_fix[0], self.kpi_ppp_sig0[0], self.kpi_ppp_frame[0], self.kpi_ppp_h[0]):
+            kpi_row.addWidget(k)
+        rl.addLayout(kpi_row)
+
+        self.lbl_ppp_quality_help = QLabel(
+            "Laatumittarit:  WL / NL > 95% = hyvä kiinnitys  ·  Sig0 (pienempi parempi): 1.5–3.0 = erinomainen, 3–10 = kohtalainen, > 10 = kohinaa/piikkejä"
+        )
+        self.lbl_ppp_quality_help.setObjectName("Muted")
+        self.lbl_ppp_quality_help.setWordWrap(True)
+        rl.addWidget(self.lbl_ppp_quality_help)
+
+        self.ed_ppp_xyz = QLineEdit()
+        self.ed_ppp_xyz.setReadOnly(True)
+        self.ed_ppp_xyz.setFont(QFont("Monospace", 11))
+        self.btn_ppp_copy_xyz = QPushButton("Kopioi XYZ")
+        self.btn_ppp_copy_xyz.clicked.connect(
+            lambda: self._copy_with_feedback(self.ed_ppp_xyz.text(), self.btn_ppp_copy_xyz, "Kopioi XYZ")
+        )
+
+        self.ed_ppp_llh = QLineEdit()
+        self.ed_ppp_llh.setReadOnly(True)
+        self.ed_ppp_llh.setFont(QFont("Monospace", 11))
+        self.btn_ppp_copy_llh = QPushButton("Kopioi GPS Dec")
+        self.btn_ppp_copy_llh.clicked.connect(
+            lambda: self._copy_with_feedback(self.ed_ppp_llh.text(), self.btn_ppp_copy_llh, "Kopioi GPS Dec")
+        )
+
+        self.ed_ppp_itrf = QLineEdit()
+        self.ed_ppp_itrf.setReadOnly(True)
+        self.ed_ppp_itrf.setFont(QFont("Monospace", 10))
+        self.btn_ppp_copy_itrf = QPushButton("Kopioi ITRF2020")
+        self.btn_ppp_copy_itrf.clicked.connect(
+            lambda: self._copy_with_feedback(self.ed_ppp_itrf.text(), self.btn_ppp_copy_itrf, "Kopioi ITRF2020")
+        )
+
+        cgrid = QGridLayout()
+        cgrid.setSpacing(8)
+        cgrid.addWidget(QLabel("ECEF XYZ (m):"), 0, 0)
+        cgrid.addWidget(self.ed_ppp_xyz, 0, 1)
+        cgrid.addWidget(self.btn_ppp_copy_xyz, 0, 2)
+        cgrid.addWidget(QLabel("GPS Dec (Lat, Lon, H):"), 1, 0)
+        cgrid.addWidget(self.ed_ppp_llh, 1, 1)
+        cgrid.addWidget(self.btn_ppp_copy_llh, 1, 2)
+        cgrid.addWidget(QLabel("Raaka ITRF2020 (Lat, Lon, H):"), 2, 0)
+        cgrid.addWidget(self.ed_ppp_itrf, 2, 1)
+        cgrid.addWidget(self.btn_ppp_copy_itrf, 2, 2)
+        rl.addLayout(cgrid)
+
+        self.txt_ppp_log = QTextEdit()
+        self.txt_ppp_log.setReadOnly(True)
+        self.txt_ppp_log.setMinimumHeight(180)
+        rl.addWidget(self.txt_ppp_log)
+        lay.addWidget(card_res, 1)
+
+        self.last_ppp_dir = ""
+        return page
+
+    def _pick_ppp_obs(self) -> None:
+        start_dir = str(pathlib.Path(self.ed_ppp_obs.text()).parent) if self.ed_ppp_obs.text().strip() else str(WORK_DIR)
+        fp, _ = QFileDialog.getOpenFileName(
+            self,
+            "Valitse rover-havaintotiedosto",
+            start_dir,
+            "GNSS-havainnot (*.obs *.rnx *.rxo *.2?o *.3?o *.rtcm3 *.rtcm *.bin);;Kaikki tiedostot (*)",
+        )
+        if fp:
+            self.ed_ppp_obs.setText(fp)
+            self._save_ui_to_config()
+
+    def _pick_ppp_atx(self) -> None:
+        start_dir = str(pathlib.Path(self.ed_ppp_atx.text()).parent) if self.ed_ppp_atx.text().strip() else str(WORK_DIR)
+        fp, _ = QFileDialog.getOpenFileName(
+            self,
+            "Valitse ANTEX-kalibrointitiedosto",
+            start_dir,
+            "ANTEX (*.atx *.ATX);;Kaikki tiedostot (*)",
+        )
+        if fp:
+            self.ed_ppp_atx.setText(fp)
+            self._save_ui_to_config()
+
+    def _use_ppp_custom_atx(self) -> None:
+        custom_atx = WORK_DIR / "custom_rover.atx"
+        if custom_atx.is_file():
+            self.ed_ppp_atx.setText(str(custom_atx))
+            self._save_ui_to_config()
+        else:
+            QMessageBox.information(
+                self,
+                "custom_rover.atx puuttuu",
+                f"Tiedostoa {custom_atx} ei löytynyt.\nVoit luoda sen PPK-välilehden antennikalibroinnilla.",
+            )
+
+    def _on_stop_ppp(self) -> None:
+        if self._ppp_cancel is not None:
+            self._ppp_cancel.cancel()
+            self.txt_ppp_log.append("Pysäytyspyyntö lähetetty...")
+            self.btn_ppp_stop.setEnabled(False)
+
+    def _on_run_ppp(self) -> None:
+        obs_txt = self.ed_ppp_obs.text().strip()
+        if not obs_txt:
+            QMessageBox.warning(self, "Tiedosto puuttuu", "Valitse ensin rover-havaintotiedosto.")
+            return
+        obs_path = pathlib.Path(obs_txt).expanduser()
+        if not obs_path.is_file():
+            QMessageBox.warning(self, "Tiedostoa ei löydy", f"Tiedostoa ei löytynyt:\n{obs_path}")
+            return
+        try:
+            extra_dh = float((self.ed_ppp_dh.text() or "0").replace(",", ".").strip())
+        except ValueError:
+            QMessageBox.warning(self, "Virheellinen arvo", "Antennikorkeus ΔH ei ole kelvollinen numero.")
+            return
+
+        atx_txt = self.ed_ppp_atx.text().strip()
+        custom_atx = pathlib.Path(atx_txt).expanduser() if atx_txt else None
+        out_frame = self.cmb_ppp_frame.currentText()
+        self._save_ui_to_config()
+
+        self.txt_ppp_log.clear()
+        self.txt_ppp_log.append(f"Aloitetaan PPP-laskenta: {obs_path.name} -> {out_frame}")
+        self.lbl_ppp_info.setText("Laskenta käynnissä (CODE Bern + PRIDE-PPPAR)...")
+        self.btn_ppp_run.setEnabled(False)
+        self.btn_ppp_stop.setEnabled(True)
+        self.btn_ppp_open.setEnabled(False)
+        self._ppp_cancel = _CancelToken()
+        token = self._ppp_cancel
+
+        use_l1l2_avg = self.chk_ppp_l1l2_avg.isChecked()
+
+        def _work(log_cb: Callable[[str], None]) -> Dict[str, Any]:
+            return _run_pride_ppp_job(
+                obs_input=obs_path,
+                output_frame=out_frame,
+                custom_atx=custom_atx,
+                extra_dh=extra_dh,
+                use_l1l2_avg=use_l1l2_avg,
+                log_cb=log_cb,
+                cancel_token=token,
+            )
+
+        def _done(res: Dict[str, Any]) -> None:
+            self._ppp_cancel = None
+            self.btn_ppp_run.setEnabled(True)
+            self.btn_ppp_stop.setEnabled(False)
+            self.last_ppp_dir = res.get("job_dir", "")
+            self.btn_ppp_open.setEnabled(bool(self.last_ppp_dir))
+
+            ox, oy, oz = res["out_xyz"]
+            olat, olon, oh = res["out_llh"]
+            ilat, ilon, ih = res["itrf_llh"]
+            self.ed_ppp_xyz.setText(f"{ox:.4f}, {oy:.4f}, {oz:.4f}")
+            self.ed_ppp_llh.setText(f"{olat:.8f}, {olon:.8f}, {oh:.4f}")
+            self.ed_ppp_itrf.setText(f"{ilat:.8f}, {ilon:.8f}, {ih:.4f}")
+
+            wl_s = res.get("wl_pct") or "-"
+            nl_s = res.get("nl_pct") or "-"
+            sig0_v = float(res.get("sig0") or 0.0)
+            sig0_tag = "erinomainen" if sig0_v <= 3.5 else ("kohtalainen" if sig0_v <= 10.0 else "korkea kohina")
+            self.kpi_ppp_fix[1].setText(f"WL {wl_s} / NL {nl_s}")
+            self.kpi_ppp_sig0[1].setText(f"{sig0_v:.3f} ({sig0_tag}) / {res['nobs']}")
+            self.kpi_ppp_frame[1].setText(res["frame"].split(" (")[0])
+            self.kpi_ppp_h[1].setText(f"{oh:.4f} m")
+            l12_mm = float(res.get("l1l2_avg_shift_mm") or 0.0)
+            l12_txt = f" | L12ka {l12_mm:+.1f} mm" if abs(l12_mm) >= 0.01 else ""
+            self.lbl_ppp_info.setText(
+                f"Valmis ({res['elapsed_s']:.1f} s) | {res['session_hours']:.2f} h @ {res['interval_s']:g} s | "
+                f"Antenni: {res.get('antenna') or '-'}{l12_txt}"
+            )
+
+        def _fail(err: str) -> None:
+            self._ppp_cancel = None
+            self.btn_ppp_run.setEnabled(True)
+            self.btn_ppp_stop.setEnabled(False)
+            self.lbl_ppp_info.setText("PPP-laskenta epäonnistui.")
+            self.txt_ppp_log.append(f"VIRHE: {err}")
+            QMessageBox.critical(self, "PPP-virhe", err)
+
+        def _cancel(msg: str) -> None:
+            self._ppp_cancel = None
+            self.btn_ppp_run.setEnabled(True)
+            self.btn_ppp_stop.setEnabled(False)
+            self.lbl_ppp_info.setText("PPP-laskenta pysäytetty.")
+            self.txt_ppp_log.append(f"Peruutettu: {msg}")
+
+        self._run_bg(
+            _work,
+            on_ok=_done,
+            on_err=_fail,
+            on_log=lambda s: self.txt_ppp_log.append(s),
+            on_cancel=_cancel,
+        )
+
     def _wrap_widget(self, lay: QHBoxLayout) -> QWidget:
         w = QWidget()
         w.setLayout(lay)
@@ -9834,6 +11080,7 @@ class PpkStudioWindow(QMainWindow):
         self.chk_delta_h.setChecked(bool(c.get("ppk_delta_h", True)))
         self.chk_auto_frame.setChecked(bool(c.get("ppk_auto_frame", True)))
         self._set_vmf3_state(bool(c.get("ppk_use_vmf3", True)))
+        self._set_trop_model_state(str(c.get("ppk_trop_model", "VMF3 (TU Wien)")))
         self._set_otl_state(bool(c.get("ppk_use_otl", False)))
         self._set_spole_state(bool(c.get("ppk_use_spole", False)))
         self._set_iono2_state(bool(c.get("ppk_use_iono2", False)))
@@ -9842,6 +11089,14 @@ class PpkStudioWindow(QMainWindow):
         self._set_atx_state(bool(c.get("ppk_use_atx", True)), c.get("ppk_atx_path", ""))
 
         self.ed_mb_rover.setText(c.get("mb_rover_path", ""))
+        if hasattr(self, "ed_ppp_obs"):
+            self.ed_ppp_obs.setText(c.get("ppp_obs_path", ""))
+            idx_pf = self.cmb_ppp_frame.findText(c.get("ppp_frame", "EUREF-FIN"))
+            if idx_pf >= 0:
+                self.cmb_ppp_frame.setCurrentIndex(idx_pf)
+            self.ed_ppp_atx.setText(c.get("ppp_atx_path", ""))
+            self.chk_ppp_l1l2_avg.setChecked(bool(c.get("ppp_use_l1l2_avg", False)))
+            self.ed_ppp_dh.setText(str(c.get("ppp_extra_dh", "0.0")))
         self.ed_mb_min_km.setText(str(c.get("mb_swepos_min_km", "40")))
         self.ed_mb_max_km.setText(str(c.get("mb_swepos_max_km", "100")))
         self.ed_mb_year.setText(str(c.get("mb_ftp_year", c.get("ftp_year", dt.datetime.now(dt.timezone.utc).year))))
@@ -10092,6 +11347,7 @@ class PpkStudioWindow(QMainWindow):
                 "ppk_delta_h": self.chk_delta_h.isChecked(),
                 "ppk_auto_frame": self.chk_auto_frame.isChecked(),
                 "ppk_use_vmf3": self.chk_vmf3.isChecked(),
+                "ppk_trop_model": self.cmb_trop_model.currentText(),
                 "ppk_use_otl": self.chk_otl.isChecked(),
                 "ppk_use_spole": self.chk_spole.isChecked(),
                 "ppk_use_iono2": self.chk_iono2.isChecked(),
@@ -10114,6 +11370,11 @@ class PpkStudioWindow(QMainWindow):
                 "mb_posmode": self.cmb_mb_posmode.currentText(),
                 "mb_min_fix": self.ed_mb_min_fix.text().strip(),
                 "mb_out_frame": self.cmb_mb_out_frame.currentText(),
+                "ppp_obs_path": self.ed_ppp_obs.text().strip(),
+                "ppp_frame": self.cmb_ppp_frame.currentText(),
+                "ppp_atx_path": self.ed_ppp_atx.text().strip(),
+                "ppp_use_l1l2_avg": self.chk_ppp_l1l2_avg.isChecked(),
+                "ppp_extra_dh": self.ed_ppp_dh.text().strip(),
             }
         )
         save_config(self.cfg)
@@ -10709,6 +11970,7 @@ class PpkStudioWindow(QMainWindow):
             "apply_delta_h": self.chk_delta_h.isChecked(),
             "auto_frame": self.chk_auto_frame.isChecked(),
             "use_vmf3": self.chk_vmf3.isChecked(),
+            "trop_model": self.cmb_trop_model.currentText(),
             "use_otl": self.chk_otl.isChecked(),
             "use_spole": self.chk_spole.isChecked(),
             "use_iono2": self.chk_iono2.isChecked(),
@@ -10734,6 +11996,7 @@ class PpkStudioWindow(QMainWindow):
             p["apply_delta_h"],
             p.get("auto_frame", True),
             p.get("use_vmf3", True),
+            p.get("trop_model", "VMF3 (TU Wien)"),
             p.get("use_otl", False),
             p.get("use_spole", False),
             p.get("use_iono2", False),
@@ -10751,6 +12014,20 @@ class PpkStudioWindow(QMainWindow):
 
     def _on_toggle_vmf3(self, checked: bool) -> None:
         self._set_vmf3_state(checked)
+        self._save_ui_to_config()
+
+    def _set_trop_model_state(self, model_name: str) -> None:
+        for cmb in (getattr(self, "cmb_trop_model", None), getattr(self, "cmb_mb_trop_model", None)):
+            if cmb is None:
+                continue
+            cmb.blockSignals(True)
+            idx = cmb.findText(model_name)
+            if idx >= 0:
+                cmb.setCurrentIndex(idx)
+            cmb.blockSignals(False)
+
+    def _on_change_trop_model(self, model_name: str) -> None:
+        self._set_trop_model_state(model_name)
         self._save_ui_to_config()
 
     def _set_otl_state(self, use_otl: bool) -> None:
@@ -12095,6 +13372,7 @@ class PpkStudioWindow(QMainWindow):
             "auto_frame": self.chk_auto_frame.isChecked(),
             "output_frame": self.cmb_mb_out_frame.currentText(),
             "use_vmf3": self.chk_mb_vmf3.isChecked(),
+            "trop_model": self.cmb_mb_trop_model.currentText(),
             "use_otl": self.chk_mb_otl.isChecked(),
             "use_spole": self.chk_mb_spole.isChecked(),
             "use_iono2": self.chk_mb_iono2.isChecked(),

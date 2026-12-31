@@ -21,7 +21,7 @@ jobs:
   build:
     name: Build (${{ matrix.os_label }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -157,11 +157,133 @@ jobs:
           curl -fsSL -o rtklib_bin/eur_nkg_nkgrf17vel.tif https://cdn.proj.org/eur_nkg_nkgrf17vel.tif
           test -s rtklib_bin/eur_nkg_nkgrf17vel.tif
 
+      - name: Clone PRIDE-PPPAR (pinned v3.3.0)
+        shell: bash
+        run: |
+          PRIDE_SHA="4eadc6900a7ae6f2cf2026879892399c939b0f64"
+          git clone https://github.com/PrideLab/PRIDE-PPPAR.git pride_src
+          git -C pride_src checkout "$PRIDE_SHA"
+
+      - name: Build PRIDE-PPPAR binaries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gfortran
+          mkdir -p pride_bundle/bin
+          export FFLAGS="-O2 -static-libgfortran -static-libgcc"
+          make -C pride_src/src/lib -j4 FFLAGS="$FFLAGS"
+          for mod in spp orbit tedit lsq redig arsig otl; do
+            make -C "pride_src/src/${mod}" -j4 FFLAGS="$FFLAGS"
+          done
+          cp pride_src/src/orbit/sp3orb pride_src/src/otl/otl pride_src/src/tedit/tedit \
+             pride_src/src/lsq/lsq pride_src/src/redig/redig pride_src/src/arsig/arsig \
+             pride_src/src/spp/spp pride_bundle/bin/
+          ls -lh pride_bundle/bin/
+
+      - name: Build PRIDE-PPPAR binaries (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v gfortran >/dev/null 2>&1; then
+            brew install gcc
+          fi
+          mkdir -p pride_bundle/bin
+          make -C pride_src/src/lib -j4 FFLAGS="-O2"
+          for mod in spp orbit tedit lsq redig arsig otl; do
+            make -C "pride_src/src/${mod}" -j4 FFLAGS="-O2"
+          done
+          cp pride_src/src/orbit/sp3orb pride_src/src/otl/otl pride_src/src/tedit/tedit \
+             pride_src/src/lsq/lsq pride_src/src/redig/redig pride_src/src/arsig/arsig \
+             pride_src/src/spp/spp pride_bundle/bin/
+          # Recursively bundle Homebrew Fortran runtime dylibs beside binaries with @loader_path
+          python3 - << 'PY'
+          import os, pathlib, shutil, subprocess
+          bin_dir = pathlib.Path("pride_bundle/bin")
+          def is_brew(dep):
+              return dep.startswith(("/opt/homebrew/", "/usr/local/opt/", "/usr/local/Cellar/"))
+          def otool_deps(p):
+              out = subprocess.check_output(["otool", "-L", str(p)], text=True)
+              return [ln.strip().split(" ", 1)[0] for ln in out.splitlines()[1:] if ln.strip()]
+          queue = [p for p in bin_dir.iterdir() if p.is_file()]
+          seen = set()
+          while queue:
+              cur = queue.pop(0)
+              if cur.name in seen:
+                  continue
+              seen.add(cur.name)
+              cur.chmod(cur.stat().st_mode | 0o200)
+              if cur.suffix == ".dylib":
+                  subprocess.check_call(["install_name_tool", "-id", f"@loader_path/{cur.name}", str(cur)])
+              for dep in otool_deps(cur):
+                  if is_brew(dep) and pathlib.Path(dep).is_file():
+                      bn = pathlib.Path(dep).name
+                      dst = bin_dir / bn
+                      if not dst.exists():
+                          shutil.copy2(dep, dst)
+                          dst.chmod(dst.stat().st_mode | 0o200)
+                          queue.append(dst)
+                      if dep != f"@loader_path/{bn}":
+                          subprocess.check_call(["install_name_tool", "-change", dep, f"@loader_path/{bn}", str(cur)])
+          for f in bin_dir.iterdir():
+              if f.is_file():
+                  subprocess.run(["codesign", "--force", "--sign", "-", str(f)], check=False)
+          PY
+          ls -lh pride_bundle/bin/
+
+      - name: Setup MSYS2 MinGW-w64 gfortran (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            make
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-gcc-fortran
+
+      - name: Build PRIDE-PPPAR binaries (Windows MinGW-w64)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p pride_bundle/bin
+          FFLAGS="-O2 -static -static-libgfortran -static-libgcc"
+          make -C pride_src/src/lib -j4 FFLAGS="$FFLAGS"
+          for mod in spp orbit tedit lsq redig arsig otl; do
+            make -C "pride_src/src/${mod}" -j4 FFLAGS="$FFLAGS"
+          done
+          for pair in orbit/sp3orb otl/otl tedit/tedit lsq/lsq redig/redig arsig/arsig spp/spp; do
+            if [ -f "pride_src/src/${pair}.exe" ]; then
+              cp "pride_src/src/${pair}.exe" pride_bundle/bin/
+            else
+              cp "pride_src/src/${pair}" "pride_bundle/bin/$(basename "$pair").exe"
+            fi
+          done
+          ls -lh pride_bundle/bin/
+
+      - name: Bundle PRIDE-PPPAR tables
+        shell: bash
+        run: |
+          mkdir -p pride_bundle/table
+          for f in FES2004S1.dat Love_load_cm.dat config_template file_name gpt3_1.grd leap.sec oceanload orography_ell orography_ell_1x1 sat_parameters; do
+            if [ -f "pride_src/table/$f" ]; then
+              cp "pride_src/table/$f" pride_bundle/table/
+            fi
+          done
+          # Bundle single latest igs20 ANTEX (prefer fresh IGS HTTPS, fallback to repo igs20_*.atx)
+          if curl -fsSL --retry 2 -o pride_bundle/table/igs20_latest.atx https://files.igs.org/pub/station/general/igs20.atx && [ -s pride_bundle/table/igs20_latest.atx ]; then
+            echo "Fetched fresh igs20.atx from files.igs.org"
+          else
+            rm -f pride_bundle/table/igs20_latest.atx
+            LATEST_ATX="$(ls pride_src/table/igs20_*.atx | sort | tail -n 1)"
+            cp "$LATEST_ATX" pride_bundle/table/
+            echo "Using vendored $(basename "$LATEST_ATX")"
+          fi
+          ls -lh pride_bundle/table/
+
       - name: Build Single-File Desktop App with PyInstaller (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
           pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
             --add-data "rtklib_bin:bin" \
+            --add-data "pride_bundle:pride_pppar" \
             --collect-data pyproj \
             ppk_studio.py
 
@@ -171,6 +293,7 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
             --add-data "rtklib_bin;bin" \
+            --add-data "pride_bundle;pride_pppar" \
             --collect-data pyproj \
             ppk_studio.py
 
