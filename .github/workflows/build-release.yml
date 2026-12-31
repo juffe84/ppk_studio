@@ -297,6 +297,35 @@ jobs:
               cp "pride_src/table/$f" pride_bundle/table/
             fi
           done
+          # Refresh leap.sec from official IERS Paris (repo copy ends at MJD 60856 / Jul 2025)
+          python3 - << 'PY'
+          import datetime as dt, pathlib, re, urllib.request
+          months = {
+              "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+              "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+          }
+          try:
+              raw = urllib.request.urlopen("https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat", timeout=30).read().decode("utf-8", "replace")
+              rows, exp_mjd = [], None
+              for ln in raw.splitlines():
+                  s = ln.strip()
+                  if s.startswith("#"):
+                      m = re.search(r"File expires on\s+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", s, re.I)
+                      if m and m.group(2).lower() in months:
+                          exp_mjd = (dt.datetime(int(m.group(3)), months[m.group(2).lower()], int(m.group(1))) - dt.datetime(1858, 11, 17)).days
+                  elif s:
+                      ps = s.split()
+                      if len(ps) >= 5:
+                          mjd, sec = int(round(float(ps[0]))), int(round(float(ps[4])))
+                          if mjd >= 45151:
+                              rows.append((mjd - 1, sec))
+              assert rows and exp_mjd and exp_mjd > rows[-1][0]
+              out = ["+leap sec *"] + [f" {m:5d}  {s:2d}" for m, s in rows] + [f" {exp_mjd:5d}  {rows[-1][1] + 1:2d}", "-leap sec"]
+              pathlib.Path("pride_bundle/table/leap.sec").write_text("\n".join(out) + "\n", encoding="utf-8")
+              print(f"Updated leap.sec from IERS (valid until MJD {exp_mjd})")
+          except Exception as exc:
+              print(f"::warning::Could not refresh leap.sec from IERS ({exc}); keeping repo copy")
+          PY
           # Bundle single latest igs20 ANTEX (prefer fresh IGS HTTPS, fallback to repo igs20_*.atx)
           if curl -fsSL --retry 2 -o pride_bundle/table/igs20_latest.atx https://files.igs.org/pub/station/general/igs20.atx && [ -s pride_bundle/table/igs20_latest.atx ]; then
             echo "Fetched fresh igs20.atx from files.igs.org"

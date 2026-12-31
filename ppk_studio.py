@@ -7508,6 +7508,100 @@ def _http_download_file(
         raise
 
 
+_IERS_LEAP_SEC_URL = "https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat"
+_EN_MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+
+def _parse_pride_leap_sec_max_mjd(path: pathlib.Path) -> Optional[int]:
+    if not path.is_file():
+        return None
+    last_mjd: Optional[int] = None
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.strip()
+        if not s or s.startswith(("+", "-")):
+            continue
+        ps_ = s.split()
+        if len(ps_) >= 2:
+            try:
+                last_mjd = int(float(ps_[0]))
+            except ValueError:
+                pass
+    return last_mjd
+
+
+def _convert_iers_leap_to_pride(raw_text: str) -> str:
+    rows: List[Tuple[int, int]] = []
+    exp_mjd: Optional[int] = None
+    for ln in raw_text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            m = re.search(r"File expires on\s+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", s, re.IGNORECASE)
+            if m:
+                mon = _EN_MONTHS.get(m.group(2).lower())
+                if mon:
+                    exp_dt = dt.datetime(int(m.group(3)), mon, int(m.group(1)))
+                    exp_mjd = int((exp_dt - dt.datetime(1858, 11, 17)).days)
+            continue
+        ps_ = s.split()
+        if len(ps_) >= 5:
+            try:
+                mjd = int(round(float(ps_[0])))
+                tai_utc = int(round(float(ps_[4])))
+                if mjd >= 45151:
+                    rows.append((mjd - 1, tai_utc))
+            except ValueError:
+                pass
+    if not rows:
+        raise RuntimeError("IERS Leap_Second.dat -tiedostosta ei löytynyt karkaussekunteja.")
+    last_mjd, last_sec = rows[-1]
+    if exp_mjd is None or exp_mjd <= last_mjd:
+        raise RuntimeError("IERS Leap_Second.dat -tiedostosta puuttui voimassaolopäivä.")
+    out = ["+leap sec *"]
+    for mjd_i, sec_i in rows:
+        out.append(f" {mjd_i:5d}  {sec_i:2d}")
+    out.append(f" {exp_mjd:5d}  {last_sec + 1:2d}")
+    out.append("-leap sec")
+    return "\n".join(out) + "\n"
+
+
+def _ensure_pride_leap_sec(
+    tab_dir: pathlib.Path,
+    obs_mjd: int,
+    emit: Callable[[str], None],
+    cancel_token: Optional[_CancelToken] = None,
+) -> pathlib.Path:
+    """Ensure a PRIDE-format leap.sec covering obs_mjd (auto-fetches IERS if stale)."""
+    cache_p = WORK_DIR / "products" / "pride_table" / "leap.sec"
+    for cand in (cache_p, tab_dir / "leap.sec"):
+        mx = _parse_pride_leap_sec_max_mjd(cand)
+        if mx is not None and obs_mjd <= mx:
+            return cand
+
+    emit(f"[PPP] Paikallinen leap.sec on vanhentunut (tarvitaan MJD {obs_mjd}); haetaan IERS:ltä...")
+    tmp_p = cache_p.with_suffix(".iers.tmp")
+    try:
+        _http_download_file(_IERS_LEAP_SEC_URL, tmp_p, timeout=30, cancel_token=cancel_token)
+        pride_txt = _convert_iers_leap_to_pride(tmp_p.read_text(encoding="utf-8", errors="replace"))
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        cache_p.write_text(pride_txt, encoding="utf-8")
+        mx_new = _parse_pride_leap_sec_max_mjd(cache_p)
+        emit(f"[PPP] Päivitetty leap.sec (voimassa MJD {mx_new} asti).")
+        if mx_new is None or obs_mjd > mx_new:
+            raise RuntimeError(f"Haettu IERS leap.sec päättyy MJD {mx_new} (tarvitaan {obs_mjd}).")
+        return cache_p
+    finally:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
+
+
 def _download_code_bern_products(
     year: int,
     doy: int,
@@ -7822,9 +7916,12 @@ def _run_pride_ppp_job(
         prods = _download_code_bern_products(year, doy, prod_cache, emit=emit, cancel_token=cancel_token)
 
         # 5. Prepare PRIDE working directory
+        obs_mjd_int = int((t_start - dt.datetime(1858, 11, 17)).days) + 1
+        leap_src = _ensure_pride_leap_sec(tab_dir, obs_mjd_int, emit=emit, cancel_token=cancel_token)
+        shutil.copy2(leap_src, work_dir / "leap.sec")
         for tbl_name in (
             "FES2004S1.dat", "Love_load_cm.dat", "file_name", "gpt3_1.grd",
-            "oceanload", "orography_ell", "orography_ell_1x1", "leap.sec", "sat_parameters",
+            "oceanload", "orography_ell", "orography_ell_1x1", "sat_parameters",
         ):
             src_t = tab_dir / tbl_name
             dst_t = work_dir / tbl_name
