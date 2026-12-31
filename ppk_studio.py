@@ -118,6 +118,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ppk_use_iono2": False,
     "ppk_use_phw": False,
     "ppk_use_l1l2_avg": False,
+    "ppk_thin_30s": False,
+    "ppp_thin_30s": True,
     "ppk_extra_dh": "0.0",
     "ppk_atmo": "Auto",
     "ppk_products": "Broadcast (vakio)",
@@ -1564,6 +1566,7 @@ def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
         "first_obs": None,
         "last_obs": None,
         "rinex_type": "",
+        "rinex_version": None,
     }
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1574,6 +1577,10 @@ def parse_rinex_header(path: pathlib.Path) -> Dict[str, Any]:
                 label = line[60:80].strip() if len(line) >= 60 else ""
                 if label == "RINEX VERSION / TYPE":
                     info["rinex_type"] = line[20:40].strip()
+                    try:
+                        info["rinex_version"] = float(line[:9].strip())
+                    except ValueError:
+                        pass
                 elif label == "MARKER NAME":
                     info["marker_name"] = line[:60].strip()
                 elif label == "OBSERVER / AGENCY":
@@ -1670,10 +1677,13 @@ def inspect_gnss_file(path: pathlib.Path, tr_hint: str = "") -> Dict[str, Any]:
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_obs = tmp_dir / f"{path.stem}.obs"
         cmd = [convbin, "-r", "rtcm3", "-o", str(tmp_obs)]
-        if tr_hint.strip():
+        if tr_hint.strip() and not pathlib.Path(str(path) + ".tag").is_file():
             cmd.extend(["-tr", *tr_hint.strip().split()])
         cmd.append(str(path))
-        subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        run_kw: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 60}
+        if os.name == "nt":
+            run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(cmd, **run_kw)
         if tmp_obs.is_file():
             hdr = parse_rinex_header(tmp_obs)
             hdr["source_path"] = str(path)
@@ -1815,7 +1825,10 @@ class NtripRecorder:
                         str(cfg.get("hgt") or "0.0"),
                     ]
                 )
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            pop_kw: Dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "text": True}
+            if os.name == "nt":
+                pop_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(cmd, **pop_kw)
             with self._lock:
                 self._proc = proc
                 self.state.update(
@@ -4392,10 +4405,13 @@ def _convert_rtcm3(
     tr_hint: str = "",
     log_cb: Optional[Callable[[str], None]] = None,
     cancel_token: Optional["_CancelToken"] = None,
+    interval_s: Optional[int] = None,
 ) -> pathlib.Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     flag = "-n" if is_nav else "-o"
     cmd = [convbin, "-r", "rtcm3", flag, str(out_path)]
+    if not is_nav and interval_s and interval_s > 0:
+        cmd.extend(["-ti", str(int(interval_s))])
     tag_file = pathlib.Path(str(src) + ".tag")
     if tr_hint.strip() and not tag_file.is_file():
         cmd.extend(["-tr", *tr_hint.strip().split()])
@@ -4403,7 +4419,8 @@ def _convert_rtcm3(
     sz_mb = src.stat().st_size / (1024.0 * 1024.0) if src.is_file() else 0.0
     if log_cb:
         kind = "NAV" if is_nav else "OBS"
-        log_cb(f"[convbin] Muunnetaan {src.name} ({sz_mb:.1f} MB) -> {out_path.name} ({kind})...")
+        ti_txt = f", {int(interval_s)} s harvennus" if (not is_nav and interval_s and interval_s > 0) else ""
+        log_cb(f"[convbin] Muunnetaan {src.name} ({sz_mb:.1f} MB) -> {out_path.name} ({kind}{ti_txt})...")
     t0 = time.monotonic()
     rc, tail = _run_stream_proc(cmd, timeout=1800, on_line=log_cb, prefix="[convbin] ", cancel_token=cancel_token)
     if rc != 0 or not out_path.is_file():
@@ -4652,6 +4669,74 @@ def _download_precise_with_confirm(
     return dl_res, False
 
 
+def _copy_clean_rinex_obs(
+    src: pathlib.Path,
+    dst: pathlib.Path,
+    strip_ant_quotes: bool = False,
+    thin_interval_s: Optional[int] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[int, int]:
+    """Copy a RINEX 3 observation file, optionally stripping ANT quotes and thinning epochs to thin_interval_s."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    kept = 0
+    dropped = 0
+    step = int(thin_interval_s) if (thin_interval_s and thin_interval_s > 0) else 0
+    with open(src, "r", encoding="utf-8", errors="replace") as fin, open(dst, "w", encoding="utf-8") as fout:
+        in_hdr = True
+        keep_epoch = True
+        saw_interval = False
+        for line in fin:
+            if in_hdr:
+                if len(line) >= 60:
+                    lbl = line[60:].strip()
+                    if lbl == "RINEX VERSION / TYPE" and step > 0:
+                        try:
+                            rnx_ver = float(line[:9].strip())
+                            if rnx_ver < 3.0:
+                                if log_cb:
+                                    log_cb(
+                                        f"⚠ [Harvennus] {src.name} on RINEX {rnx_ver:.2f} (< 3.0) "
+                                        "— automaattinen harvennus tuetaan vain RINEX 3.x:lle; kopioidaan sellaisenaan."
+                                    )
+                                step = 0
+                        except ValueError:
+                            pass
+                    elif strip_ant_quotes and lbl == "ANT # / TYPE":
+                        ant_part = line[:60].replace('"', " ")
+                        line = ant_part.ljust(60) + line[60:]
+                    elif step > 0 and lbl == "INTERVAL":
+                        line = f"{step:10.3f}".ljust(60) + line[60:]
+                        saw_interval = True
+                    elif lbl == "END OF HEADER":
+                        if step > 0 and not saw_interval:
+                            fout.write(f"{step:10.3f}".ljust(60) + "INTERVAL            \n")
+                        in_hdr = False
+                fout.write(line)
+                continue
+            if line.startswith(">"):
+                if step > 0:
+                    ps_ = line[1:].split()
+                    if len(ps_) >= 6:
+                        try:
+                            sec_day = int(ps_[3]) * 3600.0 + int(ps_[4]) * 60.0 + float(ps_[5])
+                            keep_epoch = abs(sec_day - round(sec_day / step) * step) < 0.15
+                        except ValueError:
+                            keep_epoch = True
+                    else:
+                        keep_epoch = True
+                else:
+                    keep_epoch = True
+                if keep_epoch:
+                    kept += 1
+                else:
+                    dropped += 1
+            if keep_epoch:
+                fout.write(line)
+    if log_cb and step > 0:
+        log_cb(f"[Harvennus] {src.name} -> {dst.name} ({step} s): säilytetty {kept}, ohitettu {dropped} epookkia.")
+    return kept, dropped
+
+
 def _prepare_ppk_inputs(
     params: Dict[str, Any],
     emit: Callable[[str], None],
@@ -4733,18 +4818,23 @@ def _prepare_ppk_inputs(
         if not rover_raw.is_file():
             raise FileNotFoundError(f"Rover-tiedostoa ei löydy: {rover_raw}")
 
+        thin_30s = bool(params.get("thin_30s", False))
         if rover_raw.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
             if not convbin:
                 raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
             rover_obs = _convert_rtcm3(
                 rover_raw, job_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit,
-                cancel_token=cancel_token,
+                cancel_token=cancel_token, interval_s=(30 if thin_30s else None),
             )
         else:
             emit(f"Valmistellaan rover-RINEX: {rover_raw.name}")
             prepared = prepare_rinex_file(rover_raw, job_dir / "rover")
             obs_cands = [p for p in prepared if not is_nav_file(p) and not is_ignored_file(p)]
             rover_obs = obs_cands[0] if obs_cands else prepared[0]
+            if thin_30s and _detect_rinex_interval(rover_obs) < 29.5:
+                thinned_p = job_dir / "rover" / f"{rover_obs.stem}_30s.obs"
+                _copy_clean_rinex_obs(rover_obs, thinned_p, thin_interval_s=30, log_cb=emit)
+                rover_obs = thinned_p
 
         rover_hdr = parse_rinex_header(rover_obs)
         emit(
@@ -6650,18 +6740,23 @@ def run_multibase_network_job(
             tr_hint = f"{m_date.group(1)}/{m_date.group(2)}/{m_date.group(3)} 12:00:00"
             emit(f"Tunnistettiin RTCM3-päivä tiedostonimestä: -tr {tr_hint}")
 
+    thin_30s = bool(params.get("thin_30s", False))
     if rover_raw.suffix.lower() in (".rtcm3", ".rtcm", ".bin"):
         convbin = find_rtklib_binary("convbin")
         if not convbin:
             raise FileNotFoundError("convbin-työkalua tarvitaan .rtcm3 -> RINEX -muunnokseen.")
         rover_obs = _convert_rtcm3(
             rover_raw, net_dir / (rover_raw.stem + ".obs"), False, convbin, tr_hint, log_cb=emit,
-            cancel_token=cancel_token,
+            cancel_token=cancel_token, interval_s=(30 if thin_30s else None),
         )
     else:
         prepared_r = prepare_rinex_file(rover_raw, net_dir / "rover")
         obs_cands = [p for p in prepared_r if not is_nav_file(p) and not is_ignored_file(p)]
         rover_obs = obs_cands[0] if obs_cands else prepared_r[0]
+        if thin_30s and _detect_rinex_interval(rover_obs) < 29.5:
+            thinned_p = net_dir / "rover" / f"{rover_obs.stem}_30s.obs"
+            _copy_clean_rinex_obs(rover_obs, thinned_p, thin_interval_s=30, log_cb=emit)
+            rover_obs = thinned_p
 
     rover_hdr = parse_rinex_header(rover_obs)
     emit(f"Rover valmis: {rover_obs.name} ({rover_hdr.get('first_obs') or '?'} -> {rover_hdr.get('last_obs') or '?'})")
@@ -7466,7 +7561,7 @@ def find_pride_pppar_paths() -> Dict[str, Optional[pathlib.Path]]:
     )
     candidates: List[Tuple[pathlib.Path, pathlib.Path]] = [(r / "bin", r / "table") for r in roots]
     candidates.append((pathlib.Path("/tmp/pride_bin"), pathlib.Path("/tmp/pride_pppar/table")))
-    required_bins = ("sp3orb", "otl", "tedit", "lsq", "redig", "arsig")
+    required_bins = ("sp3orb", "otl", "tedit", "lsq", "redig", "arsig", "spp")
     exe_suf = ".exe" if os.name == "nt" else ""
     for bin_dir, tab_dir in candidates:
         if (
@@ -7831,6 +7926,7 @@ def _run_pride_ppp_job(
     custom_atx: Optional[pathlib.Path] = None,
     extra_dh: float = 0.0,
     use_l1l2_avg: bool = False,
+    thin_30s: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
     cancel_token: Optional[_CancelToken] = None,
 ) -> Dict[str, Any]:
@@ -7856,12 +7952,23 @@ def _run_pride_ppp_job(
     try:
         # 1. Convert RTCM3 -> RINEX .obs if needed
         src_ext = obs_input.suffix.lower()
+        converted_from_rtcm = False
         if src_ext in (".rtcm", ".rtcm3", ".bin"):
             convbin = find_rtklib_binary("convbin")
             if not convbin:
                 raise RuntimeError("convbin puuttuu; .rtcm3-tiedostoa ei voi muuntaa.")
+            tr_hint = ""
+            m_date = re.search(r"(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", obs_input.stem)
+            if m_date:
+                tr_hint = f"{m_date.group(1)}/{m_date.group(2)}/{m_date.group(3)} 12:00:00"
+                if not pathlib.Path(str(obs_input) + ".tag").is_file():
+                    emit(f"[PPP] Tunnistettiin RTCM3-päivä tiedostonimestä: -tr {tr_hint}")
             raw_obs = job_dir / f"{obs_input.stem}.obs"
-            _convert_rtcm3(obs_input, raw_obs, convbin, "obs", log_cb=emit, cancel_token=cancel_token)
+            _convert_rtcm3(
+                obs_input, raw_obs, False, convbin, tr_hint=tr_hint,
+                log_cb=emit, cancel_token=cancel_token, interval_s=(30 if thin_30s else None),
+            )
+            converted_from_rtcm = True
         else:
             raw_obs = obs_input
 
@@ -7887,9 +7994,13 @@ def _run_pride_ppp_job(
         if sess_len < 600:
             raise RuntimeError(f"Liian lyhyt havaintojakso PPP-laskentaan ({sess_len:.0f} s; tarvitaan vähintään 10 min).")
 
-        interval = _detect_rinex_interval(raw_obs)
-        if interval <= 0:
-            interval = 30.0
+        orig_interval = _detect_rinex_interval(raw_obs)
+        if orig_interval <= 0:
+            orig_interval = 30.0
+        rnx_ver = hdr.get("rinex_version")
+        can_thin_rnx = (rnx_ver is None) or (float(rnx_ver) >= 3.0)
+        do_thin_rnx = bool(thin_30s and not converted_from_rtcm and orig_interval < 29.5 and can_thin_rnx)
+        interval = 30.0 if (do_thin_rnx or (thin_30s and converted_from_rtcm and orig_interval < 29.5)) else orig_interval
         year = t_start.year
         doy = t_start.timetuple().tm_yday
         obs_epoch = year + (doy - 0.5) / (366.0 if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) else 365.0)
@@ -7898,18 +8009,13 @@ def _run_pride_ppp_job(
             f"({sess_len / 3600:.2f} h, väli {interval:.0f} s, DOY {doy:03d})"
         )
 
-        # 3. Copy & clean RINEX observation header (strip stray quote around ANT # / TYPE)
-        clean_obs = job_dir / f"ppp0{doy:03d}0.{str(year)[-2:]}o"
-        with open(raw_obs, "r", encoding="utf-8", errors="replace") as fin, open(clean_obs, "w", encoding="utf-8") as fout:
-            in_hdr = True
-            for line in fin:
-                if in_hdr:
-                    if len(line) >= 60 and line[60:].strip() == "ANT # / TYPE":
-                        ant_part = line[:60].replace('"', " ")
-                        line = ant_part.ljust(60) + line[60:]
-                    elif "END OF HEADER" in line:
-                        in_hdr = False
-                fout.write(line)
+        # 3. Copy & clean RINEX observation header into work_dir (bare filename avoids spaces/non-ASCII in Fortran)
+        clean_obs_name = f"ppp0{doy:03d}0.{str(year)[-2:]}o"
+        clean_obs = work_dir / clean_obs_name
+        _copy_clean_rinex_obs(
+            raw_obs, clean_obs, strip_ant_quotes=True,
+            thin_interval_s=(30 if do_thin_rnx else None), log_cb=emit,
+        )
 
         # 4. Download / reuse CODE Bern rapid products + BKG BRDC nav
         prod_cache = WORK_DIR / "products" / "code_ppp" / f"{year:04d}" / f"{doy:03d}"
@@ -7934,6 +8040,8 @@ def _run_pride_ppp_job(
         # Select latest igs20_*.atx in table/
         atx_cands = sorted(tab_dir.glob("igs20_*.atx"))
         base_atx = atx_cands[-1] if atx_cands else (tab_dir / "igs14_2247.atx")
+        if not base_atx.is_file():
+            raise RuntimeError(f"PRIDE-PPPAR ANTEX-perustiedostoa ei löytynyt hakemistosta: {tab_dir}")
         abs_atx = work_dir / "abs_igs.atx"
         injected_ants: List[str] = []
         if custom_atx is not None and custom_atx.is_file():
@@ -7954,12 +8062,14 @@ def _run_pride_ppp_job(
                 shutil.copy2(base_atx, abs_atx)
 
         tag = f"{year:04d}{doy:03d}"
+        nav_name = prods["nav"].name
         link_map = {
             prods["sp3"].name: prods["sp3"],
             f"sck_{tag}": prods["clk"],
             f"att_{tag}": prods["obx"],
             f"fcb_{tag}": prods["bia"],
             "igserp": prods["erp"],
+            nav_name: prods["nav"],
         }
         for dst_name, src_p in link_map.items():
             dst_p = work_dir / dst_name
@@ -7984,7 +8094,7 @@ def _run_pride_ppp_job(
                 "-ts", t_start.strftime("%Y/%m/%d"), t_start.strftime("%H:%M:%S.000"),
                 "-te", t_end.strftime("%Y/%m/%d"), t_end.strftime("%H:%M:%S.00"),
                 "-ti", f"{int(round(interval))}", "-twnd", "0.01",
-                "-o", f"kin_{tag}_0001", str(clean_obs), str(prods["nav"]),
+                "-o", f"kin_{tag}_0001", clean_obs_name, nav_name,
             ]
             _run_stream_proc(spp_cmd, timeout=180, on_line=emit, prefix="[spp] ", cancel_token=cancel_token, cwd=str(work_dir))
             kin_p = work_dir / f"kin_{tag}_0001"
@@ -8105,7 +8215,7 @@ def _run_pride_ppp_job(
         _exec_pride(
             "tedit",
             [
-                _pbin("tedit"), str(clean_obs),
+                _pbin("tedit"), clean_obs_name,
                 "-time",
                 f"{t_start.year:04d}", f"{t_start.month:02d}", f"{t_start.day:02d}",
                 f"{t_start.hour:02d}", f"{t_start.minute:02d}", f"{t_start.second:02d}.00",
@@ -8114,7 +8224,7 @@ def _run_pride_ppp_job(
                 "-xyz", f"{ax:.4f}", f"{ay:.4f}", f"{az:.4f}",
                 "-short", "1200", "-lc_check", "only",
                 "-rhd", f"log_{tag}_0001", "-pc_check", "300", "-elev", "7",
-                "-rnxn", str(prods["nav"]), "-osb", f"fcb_{tag}",
+                "-rnxn", nav_name, "-osb", f"fcb_{tag}",
                 "-freq", "G12", "R12", "E15", "C26", "J12",
                 "-trunc_dbd", "n", "-tighter_thre", "no", "-twnd", "0.01", "-sys", "GE",
             ],
@@ -8124,7 +8234,7 @@ def _run_pride_ppp_job(
         short_epochs = max(1, int(round(600.0 / interval)))
         emit(f"[PPP] Vaihe 3/5: lsq + redig -siivous (short={short_epochs} epookkia)...")
         for jmp in (400, 200, 100, 50):
-            _exec_pride(f"lsq-{jmp}", [_pbin("lsq"), "config_ppp", str(clean_obs)], quiet=True)
+            _exec_pride(f"lsq-{jmp}", [_pbin("lsq"), "config_ppp", clean_obs_name], quiet=True)
             _, rtail = _exec_pride(
                 f"redig-{jmp}",
                 [_pbin("redig"), f"res_{tag}", "-jmp", str(jmp), "-sht", str(short_epochs)],
@@ -8139,7 +8249,7 @@ def _run_pride_ppp_job(
                 )
 
         # Float final
-        _exec_pride("lsq-float", [_pbin("lsq"), "config_ppp", str(clean_obs)], quiet=True)
+        _exec_pride("lsq-float", [_pbin("lsq"), "config_ppp", clean_obs_name], quiet=True)
         pos_file = work_dir / f"pos_{tag}_0001"
         res_float = _parse_pride_pos_file(pos_file)
         shutil.copy2(pos_file, job_dir / "pos_float")
@@ -8156,7 +8266,7 @@ def _run_pride_ppp_job(
             emit("[PPP]   Huom: arsig ei palauttanut WL/NL-yhteenvetoriviä.")
 
         emit("[PPP] Vaihe 5/5: lsq (kiinnitetty ratkaisu)...")
-        _exec_pride("lsq-fix", [_pbin("lsq"), "config_ppp", str(clean_obs)], quiet=True)
+        _exec_pride("lsq-fix", [_pbin("lsq"), "config_ppp", clean_obs_name], quiet=True)
         res_fix = _parse_pride_pos_file(pos_file)
         shutil.copy2(pos_file, job_dir / "pos_fixed")
 
@@ -9674,6 +9784,13 @@ class PpkStudioWindow(QMainWindow):
         self.lbl_mb_l1l2_hint.setVisible(False)
         mb_l1l2_row.addWidget(self.chk_mb_l1l2_avg)
         mb_l1l2_row.addWidget(self.lbl_mb_l1l2_hint, 1)
+        self.chk_mb_thin_30s = QCheckBox("Harvenna 30 s väleille (nopeampi)")
+        self.chk_mb_thin_30s.setToolTip(
+            "Harventaa roverin .rtcm3 / 1 Hz .obs -havainnot 30 s väleille (convbin -ti 30). "
+            "Nopeuttaa pitkää staattista laskentaa huomattavasti."
+        )
+        self.chk_mb_thin_30s.toggled.connect(lambda c: self._on_toggle_thin_30s(c))
+        mb_l1l2_row.addWidget(self.chk_mb_thin_30s)
         il.addLayout(mb_l1l2_row)
 
         act_row = QHBoxLayout()
@@ -9989,6 +10106,13 @@ class PpkStudioWindow(QMainWindow):
         chk_row1 = QHBoxLayout()
         chk_row1.addWidget(self.chk_delta_h)
         chk_row1.addWidget(self.chk_auto_frame)
+        self.chk_thin_30s = QCheckBox("Harvenna 30 s väleille (nopeampi)")
+        self.chk_thin_30s.setToolTip(
+            "Harventaa roverin .rtcm3 / 1 Hz .obs -havainnot 30 s väleille (convbin -ti 30). "
+            "Nopeuttaa staattista laskentaa; jätä pois päältä kinemaattisessa 1 Hz ajossa."
+        )
+        self.chk_thin_30s.toggled.connect(lambda c: self._on_toggle_thin_30s(c))
+        chk_row1.addWidget(self.chk_thin_30s)
         chk_row1.addStretch(1)
         rl.addLayout(chk_row1)
 
@@ -10727,6 +10851,13 @@ class PpkStudioWindow(QMainWindow):
         self.lbl_mb_l1l2_hint.setVisible(False)
         mb_l1l2_row.addWidget(self.chk_mb_l1l2_avg)
         mb_l1l2_row.addWidget(self.lbl_mb_l1l2_hint, 1)
+        self.chk_mb_thin_30s = QCheckBox("Harvenna 30 s väleille (nopeampi)")
+        self.chk_mb_thin_30s.setToolTip(
+            "Harventaa roverin .rtcm3 / 1 Hz .obs -havainnot 30 s väleille (convbin -ti 30). "
+            "Nopeuttaa pitkää staattista laskentaa huomattavasti."
+        )
+        self.chk_mb_thin_30s.toggled.connect(lambda c: self._on_toggle_thin_30s(c))
+        mb_l1l2_row.addWidget(self.chk_mb_thin_30s)
         il.addLayout(mb_l1l2_row)
 
         act_row = QHBoxLayout()
@@ -10864,12 +10995,22 @@ class PpkStudioWindow(QMainWindow):
         atx_row.addWidget(btn_ppp_clear_atx)
         il.addLayout(self._field("Valinnainen antennikalibrointi (.atx)", self._wrap_widget(atx_row)))
 
+        ppp_chk_row = QHBoxLayout()
         self.chk_ppp_l1l2_avg = QCheckBox("Muunna tulos L1/L2-keskiarvoksi (roverin .atx)")
         self.chk_ppp_l1l2_avg.setToolTip(
             "Siirtää PPP-korkeutta automaattisesti roverin G01/G02-vaihekeskipisteiden puoliväliin valitusta .atx-tiedostosta "
             "(esim. custom_rover.atx), jotta tulos vastaa suoraan PPK:n L12ka-tilaa."
         )
-        il.addWidget(self.chk_ppp_l1l2_avg)
+        self.chk_ppp_thin_30s = QCheckBox("Harvenna 30 s väleille (suositus PPP:ssä)")
+        self.chk_ppp_thin_30s.setToolTip(
+            "Harventaa .rtcm3 / 1 Hz .obs -aineiston 30 s väleille (convbin -ti 30). "
+            "CODE-kellotuotteet ovat 30 s välein, joten 30 s harvennus on ~20x nopeampi ja yhtä tarkka."
+        )
+        self.chk_ppp_thin_30s.setChecked(True)
+        ppp_chk_row.addWidget(self.chk_ppp_l1l2_avg)
+        ppp_chk_row.addWidget(self.chk_ppp_thin_30s)
+        ppp_chk_row.addStretch(1)
+        il.addLayout(ppp_chk_row)
 
         self.lbl_ppp_info = QLabel("Valitse havaintotiedosto ja paina 'Laske PPP'.")
         self.lbl_ppp_info.setObjectName("FieldLabel")
@@ -11039,6 +11180,7 @@ class PpkStudioWindow(QMainWindow):
         token = self._ppp_cancel
 
         use_l1l2_avg = self.chk_ppp_l1l2_avg.isChecked()
+        thin_30s = self.chk_ppp_thin_30s.isChecked()
 
         def _work(log_cb: Callable[[str], None]) -> Dict[str, Any]:
             return _run_pride_ppp_job(
@@ -11047,6 +11189,7 @@ class PpkStudioWindow(QMainWindow):
                 custom_atx=custom_atx,
                 extra_dh=extra_dh,
                 use_l1l2_avg=use_l1l2_avg,
+                thin_30s=thin_30s,
                 log_cb=log_cb,
                 cancel_token=token,
             )
@@ -11183,6 +11326,7 @@ class PpkStudioWindow(QMainWindow):
         self._set_iono2_state(bool(c.get("ppk_use_iono2", False)))
         self._set_phw_state(bool(c.get("ppk_use_phw", False)))
         self._set_l1l2_avg_state(bool(c.get("ppk_use_l1l2_avg", False)))
+        self._set_thin_30s_state(bool(c.get("ppk_thin_30s", False)))
         self._set_atx_state(bool(c.get("ppk_use_atx", True)), c.get("ppk_atx_path", ""))
 
         self.ed_mb_rover.setText(c.get("mb_rover_path", ""))
@@ -11193,6 +11337,7 @@ class PpkStudioWindow(QMainWindow):
                 self.cmb_ppp_frame.setCurrentIndex(idx_pf)
             self.ed_ppp_atx.setText(c.get("ppp_atx_path", ""))
             self.chk_ppp_l1l2_avg.setChecked(bool(c.get("ppp_use_l1l2_avg", False)))
+            self.chk_ppp_thin_30s.setChecked(bool(c.get("ppp_thin_30s", True)))
             self.ed_ppp_dh.setText(str(c.get("ppp_extra_dh", "0.0")))
         self.ed_mb_min_km.setText(str(c.get("mb_swepos_min_km", "40")))
         self.ed_mb_max_km.setText(str(c.get("mb_swepos_max_km", "100")))
@@ -11450,6 +11595,7 @@ class PpkStudioWindow(QMainWindow):
                 "ppk_use_iono2": self.chk_iono2.isChecked(),
                 "ppk_use_phw": self.chk_phw.isChecked(),
                 "ppk_use_l1l2_avg": self.chk_l1l2_avg.isChecked(),
+                "ppk_thin_30s": self.chk_thin_30s.isChecked(),
                 "ppk_use_atx": self.chk_use_atx.isChecked(),
                 "ppk_atx_path": self.ed_atx_path.text().strip(),
                 "mb_rover_path": self.ed_mb_rover.text().strip(),
@@ -11471,6 +11617,7 @@ class PpkStudioWindow(QMainWindow):
                 "ppp_frame": self.cmb_ppp_frame.currentText(),
                 "ppp_atx_path": self.ed_ppp_atx.text().strip(),
                 "ppp_use_l1l2_avg": self.chk_ppp_l1l2_avg.isChecked(),
+                "ppp_thin_30s": self.chk_ppp_thin_30s.isChecked(),
                 "ppp_extra_dh": self.ed_ppp_dh.text().strip(),
             }
         )
@@ -12073,6 +12220,7 @@ class PpkStudioWindow(QMainWindow):
             "use_iono2": self.chk_iono2.isChecked(),
             "use_phw": self.chk_phw.isChecked(),
             "use_l1l2_avg": self.chk_l1l2_avg.isChecked(),
+            "thin_30s": self.chk_thin_30s.isChecked(),
             "use_atx": self.chk_use_atx.isChecked(),
             "atx_path": self.ed_atx_path.text().strip() if self.chk_use_atx.isChecked() else "",
         }
@@ -12099,9 +12247,22 @@ class PpkStudioWindow(QMainWindow):
             p.get("use_iono2", False),
             p.get("use_phw", False),
             p.get("use_l1l2_avg", False),
+            p.get("thin_30s", False),
             p.get("use_atx", True),
             p["atx_path"],
         )
+
+    def _set_thin_30s_state(self, thin: bool) -> None:
+        for chk in (getattr(self, "chk_thin_30s", None), getattr(self, "chk_mb_thin_30s", None)):
+            if chk is None:
+                continue
+            chk.blockSignals(True)
+            chk.setChecked(thin)
+            chk.blockSignals(False)
+
+    def _on_toggle_thin_30s(self, checked: bool) -> None:
+        self._set_thin_30s_state(checked)
+        self._save_ui_to_config()
 
     def _set_vmf3_state(self, use_vmf3: bool) -> None:
         for chk in (self.chk_vmf3, self.chk_mb_vmf3):
@@ -13475,6 +13636,7 @@ class PpkStudioWindow(QMainWindow):
             "use_iono2": self.chk_mb_iono2.isChecked(),
             "use_phw": self.chk_mb_phw.isChecked(),
             "use_l1l2_avg": self.chk_mb_l1l2_avg.isChecked(),
+            "thin_30s": self.chk_mb_thin_30s.isChecked(),
             "use_atx": self.chk_mb_use_atx.isChecked(),
             "atx_path": self.ed_mb_atx_path.text().strip() if self.chk_mb_use_atx.isChecked() else "",
         }
