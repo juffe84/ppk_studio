@@ -27,7 +27,7 @@ jobs:
       matrix:
         include:
           - os_label: linux-x64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
             zip_name: ppk_studio-linux-x64.zip
           - os_label: macos-arm64
             runner: macos-15

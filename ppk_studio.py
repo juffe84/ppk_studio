@@ -30,6 +30,18 @@ import zipfile
 import zlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+# In frozen Linux builds (PyInstaller --onefile), host GTK3/GVFS/dconf/IBus
+# modules can resolve against the bundled libglib/libgio and trigger
+# undefined-symbol warnings or segfaults on newer distros (e.g. Linux Mint 27).
+if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+    os.environ["GTK_MODULES"] = ""
+    os.environ.setdefault("GIO_USE_VFS", "local")
+    os.environ.setdefault("GSETTINGS_BACKEND", "memory")
+    if os.environ.get("QT_QPA_PLATFORMTHEME", "").lower() in ("gtk3", "gtk2", "gnome", "cinnamon"):
+        os.environ.pop("QT_QPA_PLATFORMTHEME", None)
+    if os.environ.get("QT_IM_MODULE", "").lower() == "ibus":
+        os.environ.pop("QT_IM_MODULE", None)
+
 from PyQt6.QtCore import QObject, QPointF, QRectF, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
@@ -651,13 +663,29 @@ def ensure_proj_grids(
         _register_pyproj_dirs(found_dirs)
 
         # Also inspect PROJ's own TransformerGroup for any additional open-license grids
+        # on a fresh thread-local PROJ_CONTEXT so newly registered dirs are always visible.
         try:
-            import pyproj  # type: ignore[import-untyped]
-            tg = pyproj.transformer.TransformerGroup(src, dst)
-            for op in tg.unavailable_operations:
-                for gr in op.grids:
-                    if gr.short_name and gr.url and getattr(gr, "open_license", True):
-                        needed.setdefault(gr.short_name, gr.url)
+            def _scan_tg() -> List[Tuple[str, str]]:
+                import pyproj  # type: ignore[import-untyped]
+                tg = pyproj.transformer.TransformerGroup(src, dst)
+                found: List[Tuple[str, str]] = []
+                for op in tg.unavailable_operations:
+                    for gr in op.grids:
+                        if gr.short_name and gr.url and getattr(gr, "open_license", True):
+                            found.append((gr.short_name, gr.url))
+                return found
+
+            tg_box: List[List[Tuple[str, str]]] = []
+            def _tg_worker() -> None:
+                try:
+                    tg_box.append(_scan_tg())
+                except Exception:
+                    pass
+            t = threading.Thread(target=_tg_worker, daemon=True)
+            t.start()
+            t.join()
+            for gname, gurl in (tg_box[0] if tg_box else []):
+                needed.setdefault(gname, gurl)
         except Exception:
             pass
 
