@@ -3207,14 +3207,70 @@ def _fetch_meps_point_epoch(
         return vals
 
 
-def _meps_to_zhd_zwd(vals: Dict[str, float], lat_deg: float, h_ell: float) -> Tuple[float, float]:
+_EGM96_GRID = "us_nga_egm96_15.tif"
+_EGM96_TRANSFORMER: Any = None
+_EGM96_FAILED = False
+
+
+def _egm96_geoid_undulation(
+    lat_deg: float,
+    lon_deg: float,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> float:
+    """Return EGM96 geoid undulation N (m) such that H_orthometric = h_ell - N."""
+    global _EGM96_TRANSFORMER, _EGM96_FAILED
+    try:
+        with _PROJ_LOCK:
+            if _EGM96_FAILED:
+                return 0.0
+            if _EGM96_TRANSFORMER is None:
+                existing = find_proj_grid(_EGM96_GRID)
+                if existing:
+                    _register_pyproj_dirs([str(pathlib.Path(existing).parent)])
+                else:
+                    cache_dir = WORK_DIR / "products" / "proj"
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    dest = cache_dir / _EGM96_GRID
+                    tmp = cache_dir / f".{_EGM96_GRID}.tmp"
+                    if log_cb:
+                        log_cb(f"[MEPS] Ladataan geoidimalli ({_EGM96_GRID}, kertaluontoinen 2.6 MB)...")
+                    ok = _try_http_download(f"{_PROJ_CDN_BASE}{_EGM96_GRID}", tmp, timeout=20)
+                    if not ok or not _is_valid_tiff(tmp):
+                        tmp.unlink(missing_ok=True)
+                        raise RuntimeError(f"Geoidimallin ({_EGM96_GRID}) lataus epäonnistui.")
+                    os.replace(str(tmp), str(dest))
+                    _register_pyproj_dirs([str(cache_dir)])
+                import pyproj  # type: ignore[import-untyped]
+                _EGM96_TRANSFORMER = pyproj.Transformer.from_crs(
+                    "EPSG:4979", "EPSG:4326+5773", always_xy=True
+                )
+            _, _, h_ortho = _EGM96_TRANSFORMER.transform(lon_deg, lat_deg, 0.0)
+            n_val = -float(h_ortho)
+            if not math.isfinite(n_val) or abs(n_val) > 150.0:
+                raise RuntimeError(f"Epäkelpo geoidikorkeus N={n_val}")
+            return n_val
+    except Exception as exc:
+        if not _EGM96_FAILED:
+            _EGM96_FAILED = True
+            if log_cb:
+                log_cb(f"⚠ [MEPS] Geoidimallia ({_EGM96_GRID}) ei saatu ({exc}) -> käytetään N=0 m.")
+        return 0.0
+
+
+def _meps_to_zhd_zwd(
+    vals: Dict[str, float],
+    lat_deg: float,
+    h_ell: float,
+    geoid_n_m: float = 0.0,
+) -> Tuple[float, float]:
     """Compute station ZHD and ZWD (meters) from MEPS surface variables + IWV."""
     p_pa = vals["surface_air_pressure"]
-    h_mod = vals["surface_geopotential"] / 9.80665
+    h_mod = vals["surface_geopotential"] / 9.80665  # orthometric/MSL height
     t_k = vals["air_temperature_2m"]
     iwv = vals["lwe_thickness_of_atmosphere_mass_content_of_water_vapor"]  # kg/m^2 == mm
-    # Barometric pressure reduction from model orography h_mod to station height h_ell
-    dh = h_ell - h_mod
+    # Barometric pressure reduction from model orography h_mod (MSL) to station orthometric height (h_ell - N)
+    h_ortho = h_ell - geoid_n_m
+    dh = h_ortho - h_mod
     t_use = max(200.0, t_k - 0.0065 * dh)
     p_hpa = (p_pa / 100.0) * math.exp(-9.80665 * dh / (287.05 * 0.5 * (t_k + t_use)))
     # Saastamoinen hydrostatic delay (ZHD)
@@ -3262,26 +3318,28 @@ def write_meps_station_file(
         b_lat, b_lon, b_h = ecef_to_llh(*base_xyz)
         r_yi, r_xi = _meps_latlon_to_idx(r_lat, r_lon)
         b_yi, b_xi = _meps_latlon_to_idx(b_lat, b_lon)
+        r_geoid_n = _egm96_geoid_undulation(r_lat, r_lon, log_cb=log_cb)
+        b_geoid_n = _egm96_geoid_undulation(b_lat, b_lon, log_cb=log_cb)
         if log_cb:
             log_cb(f"[MEPS] Haetaan {len(ep_list)} x 3 h sääanalyysia MET Norwaylta...")
 
         # Standard Nordic winter/summer VMF-like mapping coefficients (no horizontal gradients)
         ah_def, aw_def = 0.00120, 0.00055
         lines = ["# MET Norway MEPS 2.5km 3h (MJD zhd_m zwd_m ah aw Gn_h_mm Ge_h_mm Gn_w_mm Ge_w_mm)"]
-        for sta_idx, (lat_d, lon_d, h_m, yi, xi) in (
-            (0, (r_lat, r_lon, r_h, r_yi, r_xi)),
-            (1, (b_lat, b_lon, b_h, b_yi, b_xi)),
+        for sta_idx, (lat_d, lon_d, h_m, n_m, yi, xi) in (
+            (0, (r_lat, r_lon, r_h, r_geoid_n, r_yi, r_xi)),
+            (1, (b_lat, b_lon, b_h, b_geoid_n, b_yi, b_xi)),
         ):
             lines.append(f"STA {sta_idx} {lat_d:.6f} {lon_d:.6f} {h_m:.3f}")
             for ep_dt in ep_list:
                 vals = _fetch_meps_point_epoch(ep_dt, yi, xi, log_cb=log_cb)
-                zhd, zwd = _meps_to_zhd_zwd(vals, lat_d, h_m)
+                zhd, zwd = _meps_to_zhd_zwd(vals, lat_d, h_m, geoid_n_m=n_m)
                 mjd = (ep_dt - dt.datetime(1858, 11, 17)).total_seconds() / 86400.0
                 lines.append(f"{mjd:.6f} {zhd:.6f} {zwd:.6f} {ah_def:.8f} {aw_def:.8f} 0.0000 0.0000 0.0000 0.0000")
         out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         if log_cb:
             log_cb(
-                f"[MEPS] Valmis ({len(ep_list)} x 3 h): "
+                f"[MEPS] Valmis ({len(ep_list)} x 3 h, geoidi N={r_geoid_n:+.1f}/{b_geoid_n:+.1f} m): "
                 f"Rover ZHD={lines[2].split()[1]} ZWD={lines[2].split()[2]} m | "
                 f"Base ZHD={lines[3 + len(ep_list)].split()[1]} ZWD={lines[3 + len(ep_list)].split()[2]} m"
             )
