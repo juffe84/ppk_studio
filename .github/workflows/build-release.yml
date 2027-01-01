@@ -71,8 +71,10 @@ jobs:
                git -C rtklib_src apply --check "$PATCH_DIR/06_fix_consistency.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/06_fix_consistency.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/07_ar_leave_out.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch"; then
-              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 patches cleanly onto latest upstream HEAD."
+               git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/08_mw_triple_freq.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/08_mw_triple_freq.patch"; then
+              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 + 08 patches cleanly onto latest upstream HEAD."
             else
               echo "::warning::Patches conflicted with latest upstream HEAD; falling back to pinned $BASE_SHA..."
               rm -rf rtklib_src
@@ -94,8 +96,10 @@ jobs:
                git -C rtklib_src apply --check "$PATCH_DIR/06_fix_consistency.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/06_fix_consistency.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/07_ar_leave_out.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch"; then
-              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 patches cleanly onto pinned $BASE_SHA."
+               git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/08_mw_triple_freq.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/08_mw_triple_freq.patch"; then
+              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 + 08 patches cleanly onto pinned $BASE_SHA."
             else
               echo "::warning::Patch application failed on pinned $BASE_SHA; using vendored patched_src backup files..."
               git -C rtklib_src checkout -- .
@@ -114,6 +118,9 @@ jobs:
           grep -q "pephatt" rtklib_src/src/preceph.c
           grep -q "apply_fix_cov_consistency" rtklib_src/src/rtkpos.c
           grep -q "resamb_leave_one_out" rtklib_src/src/rtkpos.c
+          grep -q "mw3_weights" rtklib_src/src/rtkpos.c
+          grep -q "detslp_gfif" rtklib_src/src/rtkpos.c
+          grep -q "mw3_if125_coeffs" rtklib_src/src/rtkpos.c
           test -f rtklib_src/src/vmf3_coeffs.h
 
       - name: Build RTKLIB binaries (Linux)
@@ -340,6 +347,22 @@ jobs:
       - name: Build Single-File Desktop App with PyInstaller (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            # Exclude Qt6 GTK3/portal/IBus plugins that dlopen host modules against bundled GLib
+            python - << 'PY'
+          import pathlib, PyQt6
+          base = pathlib.Path(PyQt6.__file__).parent / "Qt6" / "plugins"
+          for rel in (
+              "platformthemes/libqgtk3.so",
+              "platformthemes/libqxdgdesktopportal.so",
+              "platforminputcontexts/libibusplatforminputcontextplugin.so",
+          ):
+              p = base / rel
+              if p.exists():
+                  p.unlink()
+                  print(f"Excluded {p} from Linux bundle")
+          PY
+          fi
           pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
             --add-data "rtklib_bin:bin" \
             --add-data "pride_bundle:pride_pppar" \

@@ -9,9 +9,10 @@ This directory contains clean, verified `git diff` patches generated against `rt
 5. **`05_orbex_attitude.patch`** — ORBEX (`%=ORBEX`, `.obx`/`.OBX`) precise satellite attitude quaternion reader, bug-free epoch merger, SLERP interpolator, and integration directly into `satantoff()` with nominal yaw-steering fallback (inspired by `ourairquality/RTKLIB` commit `bbfeab47`, fixing its `combpatt()` out-of-bounds index bug and wiring `pephatt()` into `satantoff()`).
 6. **`06_fix_consistency.patch`** — Honest fixed-position covariance scaling (`rtk->Pa[0..2,0..2]`) from ambiguity misfit (`dot(y, db) / nb`) and 3D fix–float position NIS (`χ²(3, 0.999) = 16.266`) without altering ABI or adding hard false rejections (inspired by `rsasaki0109/gnssplusplus-library` `rtk_fix_consistency.cpp`).
 7. **`07_ar_leave_out.patch`** — Systematic single-satellite leave-one-out partial AR fallback (`resamb_leave_one_out()`) with `5 cm` subset-disagreement and `dt`-scaled `1.0 s` confirmation guards (inspired by `rsasaki0109/gnssplusplus-library` `rtk_ar_leave_out.cpp`).
-8. **`all_rtklib_changes.patch`** — Combined diff of all seven features across `src/`.
+8. **`08_mw_triple_freq.patch`** — Triple-frequency Melbourne–Wübbena (`L1/L2/L5` / `E1/E5b/E5a`) canonical minimum-variance ionosphere-free WL code combination + Extra-Wide-Lane (`L2−L5` / `E5b−E5a`) validation + elevation-aware `GFIF` (`IF_12(φ) − IF_15(φ)`) carrier-phase closure (separating code multipath spikes from true cycle slips and isolating `L5/E5a`-only slips) + thread-local `obs->code[0..2]` tracking-code consistency + calibrated-antenna-gated `IF_125` triple-frequency ionosphere-free carrier phase (with exact `λ_NL/α_WL/α_EWL` LAMBDA decomposition and automatic safe fallback to `IF_12` + 3f MW when either antenna lacks `G05`/`E05` calibration) + disjoint DD stars under `pos1-ionoopt=dual-freq` and `pos1-frequency=l1+l2+l5`.
+9. **`all_rtklib_changes.patch`** — Combined diff of all eight features across `src/`.
 
-All patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02` → `03` → `04` → `05` → `06` → `07`) via `git apply --check`.
+All patches have been verified to apply cleanly on commit `c89aadd8` (both standalone `all_rtklib_changes.patch` and sequentially `01` → `02` → `03` → `04` → `05` → `06` → `07` → `08`) via `git apply --check`.
 
 ---
 
@@ -270,6 +271,7 @@ git apply /path/to/ppk_studio/rtklib_demo5_pr/04_azel_per_rcv.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/05_orbex_attitude.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/06_fix_consistency.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/07_ar_leave_out.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/08_mw_triple_freq.patch
 
 # Build rnx2rtkp
 cd app/consapp/rnx2rtkp/gcc

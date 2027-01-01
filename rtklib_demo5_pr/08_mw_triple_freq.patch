@@ -1,0 +1,1078 @@
+diff --git a/src/rtkpos.c b/src/rtkpos.c
+index e124c8b..481ec0b 100644
+--- a/src/rtkpos.c
++++ b/src/rtkpos.c
+@@ -747,8 +747,14 @@ static void detslp_gf(rtk_t *rtk, const obsd_t *obs, int i, int j,
+         rtk->ssat[sat-1].gf[k-1]=gf1;    /* save current gf for next epoch */
+ 
+         if (gf0!=0.0&&fabs(gf1-gf0)>rtk->opt.thresslip) {
+-            rtk->ssat[sat-1].slip[0]|=LLI_SLIP;
+-            rtk->ssat[sat-1].slip[k]|=LLI_SLIP;
++            if (rtk->opt.ionoopt==IONOOPT_IFLC&&k!=1) {
++                /* Auxiliary frequency (e.g. L5) jump only resets EWL, not primary L1/L2 IF bias. */
++                rtk->ssat[sat-1].slip[k]|=LLI_SLIP;
++            }
++            else {
++                rtk->ssat[sat-1].slip[0]|=LLI_SLIP;
++                rtk->ssat[sat-1].slip[k]|=LLI_SLIP;
++            }
+             errmsg(rtk,"slip detected GF jump (sat=%2d L1-L%d dGF=%.3f)\n",
+                 sat,k+1,gf0-gf1);
+         }
+@@ -826,31 +832,362 @@ static void detslp_dop(rtk_t *rtk, const obsd_t *obs, const int *ix, int ns,
+         }
+     }
+ }
++/* Relative IFLC secondary frequency index: keep L1/L2 (slot 1) so non-L5 GPS
++ * satellites and legacy base antennas lacking G05/E05 stay valid; when opt->nf>=3,
++ * slot 2 (L5/E5a) strengthens Melbourne-Wubbena WL and EWL(L2,L5) validation. */
++static inline int iflc_f2(const prcopt_t *opt, int sys)
++{
++    return opt->ionoopt==IONOOPT_IFLC?1:iflc_f2(opt,sys);
++}
+ /* Relative IFLC MW history is independent of the instantaneous IF state.
+- * epoch[0,1,2]: last rover, first rover, last base observation.
+- * LC[0,1,2,3]: mean MW cycles, f1, f2, mean modeled sample variance. */
++ * epoch[0,1,2]: last rover, first rover, last base obs (WL).
++ * epoch[3]: last rover obs (triple-frequency EWL between L2 and L5).
++ * n[0]: WL count, n[1]: EWL count, n[2]: WL mode (0=unset, 2=2f, 3=3f).
++ * LC[0,1,2,3]: mean WL cycles, f1, f_if, mean modeled WL sample variance.
++ * LCv[0]: WL Welford M2.
++ * LCv[1,2,3]: EWL Welford M2, mean EWL cycles, mean modeled EWL sample var. */
+ static void reset_mw(ambc_t *a)
+ {
+     memset(a,0,sizeof(*a));
+ }
++static void reset_mw_wl(ambc_t *a)
++{
++    a->epoch[0].time=0; a->epoch[0].sec=0.0;
++    a->epoch[1].time=0; a->epoch[1].sec=0.0;
++    a->epoch[2].time=0; a->epoch[2].sec=0.0;
++    a->n[0]=0; a->n[2]=0;
++    a->LC[0]=0.0; a->LC[3]=0.0; a->LCv[0]=0.0;
++}
++static void reset_mw_ewl(ambc_t *a)
++{
++    a->epoch[3].time=0; a->epoch[3].sec=0.0;
++    a->n[1]=0;
++    a->LCv[1]=0.0; a->LCv[2]=0.0; a->LCv[3]=0.0;
++}
++/* Canonical equal-variance 3-freq ionosphere-free code weights for MW WL(f1,f_if).
++ * Frequencies are scaled to GHz for numerical conditioning; weights depend only on
++ * (f1, f_if, f_aux) so double-differencing cancels receiver DCBs exactly. */
++static int mw3_weights(double f1, double f_if, double f_aux, double w[3], double *var_scale)
++{
++    double g[3]={f1*1E-9,f_if*1E-9,f_aux*1E-9},a[3],s1=0.0,s2=0.0,det,r0=1.0,r1,l0,l1;
++    double w2_0,w2_1,den;
++    int k;
++    for (k=0;k<3;k++) {
++        if (!(g[k]>0.0)||!isfinite(g[k])) return 0;
++        a[k]=1.0/(g[k]*g[k]);
++        s1+=a[k];
++        s2+=a[k]*a[k];
++    }
++    if (fabs(f1-f_if)<1.0||fabs(f1-f_aux)<1.0||fabs(f_if-f_aux)<1.0) return 0;
++    det=3.0*s2-s1*s1;
++    if (!(det>1E-12)||!isfinite(det)) return 0;
++    r1=1.0/(g[0]*g[1]);
++    l0=(s2*r0-s1*r1)/det;
++    l1=(-s1*r0+3.0*r1)/det;
++    for (k=0;k<3;k++) {
++        w[k]=l0+l1*a[k];
++        if (!isfinite(w[k])) return 0;
++    }
++    w2_0=f1/(f1+f_if);
++    w2_1=f_if/(f1+f_if);
++    den=w2_0*w2_0+w2_1*w2_1;
++    if (!(den>0.0)||!isfinite(den)) return 0;
++    if (var_scale) *var_scale=(w[0]*w[0]+w[1]*w[1]+w[2]*w[2])/den;
++    return 1;
++}
+ static double mw_meanvar(const ambc_t *a)
+ {
+-    double span,neff,v;
++    double span,neff,v,vfloor;
+     if (a->n[0]<10||a->epoch[0].time==0||a->epoch[1].time==0||
+         !isfinite(a->LCv[0])||a->LCv[0]<0.0||!isfinite(a->LC[3])||a->LC[3]<0.0) return -1.0;
+     span=fabs(timediff(a->epoch[0],a->epoch[1]));
+     if (span<120.0) return -1.0;
+     /* Do not treat high-rate, correlated code multipath as independent data. */
+     neff=MIN(a->n[0],1.0+span/30.0);
+-    v=MAX(a->LCv[0]/(a->n[0]-1),MAX(a->LC[3],SQR(0.25)));
++    vfloor=a->n[2]==3?SQR(0.25)*0.82:SQR(0.25);
++    v=MAX(a->LCv[0]/(a->n[0]-1),MAX(a->LC[3],vfloor));
+     return isfinite(v)&&v>=0.0?v/neff+SQR(0.05):-1.0;
+ }
++static double mw_ewl_meanvar(const ambc_t *a)
++{
++    double neff,v;
++    if (a->n[1]<5||a->epoch[3].time==0||
++        !isfinite(a->LCv[1])||a->LCv[1]<0.0||!isfinite(a->LCv[2])||
++        !isfinite(a->LCv[3])||a->LCv[3]<0.0) return -1.0;
++    neff=MIN((double)a->n[1],5.0);
++    v=MAX(a->LCv[1]/(a->n[1]-1),MAX(a->LCv[3],SQR(0.05)));
++    return isfinite(v)&&v>=0.0?v/neff+SQR(0.02):-1.0;
++}
++/* Thread-local triple-frequency GFIF phase-closure and signal-code state.
++ * Kept outside ambc_t/ssat_t to preserve RTKLIB struct ABI. */
++typedef struct {
++    const rtk_t *rtk;
++    int epoch;
++    int dir;
++    gtime_t last_t;
++    gtime_t gfif_t[MAXSAT];
++    double gfif[MAXSAT];
++    uint8_t gfif_ok[MAXSAT];
++    uint8_t gfif_code_u[MAXSAT][3];
++    uint8_t gfif_code_r[MAXSAT][3];
++    uint8_t code_u[MAXSAT][3];
++    uint8_t code_r[MAXSAT][3];
++    uint8_t code_ok[MAXSAT];
++    uint8_t if125_ep[MAXSAT];
++    uint8_t if_mode[MAXSAT];
++    double if_f3[MAXSAT];
++} mw3_state_t;
++
++static THREADLOCAL mw3_state_t g_mw3 = {0};
++
++static void mw3_reset_wl_codes(int s)
++{
++    g_mw3.code_ok[s]=0;
++    memset(g_mw3.code_u[s],0,3);
++    memset(g_mw3.code_r[s],0,3);
++}
++static void mw3_reset_gfif(int s)
++{
++    g_mw3.gfif_ok[s]=0;
++    g_mw3.gfif[s]=0.0;
++    g_mw3.gfif_t[s].time=0; g_mw3.gfif_t[s].sec=0.0;
++    memset(g_mw3.gfif_code_u[s],0,3);
++    memset(g_mw3.gfif_code_r[s],0,3);
++}
++static void mw3_reset_sat(int s)
++{
++    mw3_reset_wl_codes(s);
++    mw3_reset_gfif(s);
++}
++static void mw3_sync_epoch(const rtk_t *rtk, gtime_t t);
++static int mw3_has_l5_cal(const pcv_t *pcvr, int sys)
++{
++    if (sys==SYS_GAL&&(pcvr->has_gal[2]&1)) return 1;
++    if (pcvr->off[2][0]!=0.0||pcvr->off[2][1]!=0.0||pcvr->off[2][2]!=0.0) return 1;
++    return 0;
++}
++/* Minimum-variance triple-frequency ionosphere-free phase coefficients (a0,a1,a2)
++ * for (f1,f2,f3) plus ambiguity decomposition:
++ *   B_125 = lam_nl*N1 + alpha_wl*(N1-N2) + alpha_ewl*(N2-N3). */
++static int mw3_if125_coeffs(double f1, double f2, double f3, double a[3],
++                            double *lam_nl, double *alpha_wl, double *alpha_ewl)
++{
++    double g[3]={f1*1E-9,f2*1E-9,f3*1E-9},b[3],s1=0.0,s2=0.0,det,l0,l1;
++    int k;
++    if (fabs(f1-f2)<1.0||fabs(f1-f3)<1.0||fabs(f2-f3)<1.0) return 0;
++    for (k=0;k<3;k++) {
++        if (!(g[k]>0.0)||!isfinite(g[k])) return 0;
++        b[k]=1.0/(g[k]*g[k]);
++        s1+=b[k];
++        s2+=b[k]*b[k];
++    }
++    det=3.0*s2-s1*s1;
++    if (!(det>1E-12)||!isfinite(det)) return 0;
++    l0=s2/det;
++    l1=-s1/det;
++    for (k=0;k<3;k++) {
++        a[k]=l0+l1*b[k];
++        if (!isfinite(a[k])) return 0;
++    }
++    if (lam_nl)    *lam_nl   =CLIGHT*(a[0]/f1+a[1]/f2+a[2]/f3);
++    if (alpha_wl)  *alpha_wl =-CLIGHT*(a[1]/f2+a[2]/f3);
++    if (alpha_ewl) *alpha_ewl=-CLIGHT*(a[2]/f3);
++    return 1;
++}
++/* Decide per-satellite IF_125 vs IF_12 consistently for both base and rover
++ * before zdres(base) runs. Never switch mid-arc while if_mode[s] is locked. */
++static void mw3_prepare_if125(const rtk_t *rtk, const obsd_t *obs, int nu, int nr,
++                              const nav_t *nav)
++{
++    const prcopt_t *opt=&rtk->opt;
++    int i,j;
++    memset(g_mw3.if125_ep,0,sizeof(g_mw3.if125_ep));
++    if (opt->ionoopt!=IONOOPT_IFLC||opt->nf<3) return;
++    mw3_sync_epoch(rtk,nu>0?obs[0].time:rtk->sol.time);
++    for (i=0;i<MAXSAT;i++) {
++        if (rtk->x[IB(i+1,0,opt)]==0.0) { g_mw3.if_mode[i]=0; g_mw3.if_f3[i]=0.0; }
++        else if (g_mw3.if_mode[i]==3) g_mw3.if125_ep[i]=1;
++    }
++    if (!opt->posopt[1]) return;
++    for (i=0,j=nu;i<nu&&j<nu+nr;i++,j++) {
++        int sat,s,sys,f2,faux;
++        double f1,fr2,fr3,f1b,f2b,f3b,a[3];
++        if      (obs[i].sat<obs[j].sat) { j--; continue; }
++        else if (obs[i].sat>obs[j].sat) { i--; continue; }
++        sat=obs[i].sat; s=sat-1;
++        if (s<0||s>=MAXSAT||g_mw3.if_mode[s]!=0) continue;
++        sys=satsys(sat,NULL);
++        if (sys==SYS_GLO) continue;
++        if (!mw3_has_l5_cal(&opt->pcvr[0],sys)||!mw3_has_l5_cal(&opt->pcvr[1],sys)) continue;
++        f2=iflc_f2(opt,sys); faux=(f2==2)?1:2;
++        if (obs[i].L[0]==0.0||obs[i].L[f2]==0.0||obs[i].L[faux]==0.0||
++            obs[j].L[0]==0.0||obs[j].L[f2]==0.0||obs[j].L[faux]==0.0||
++            obs[i].P[0]==0.0||obs[i].P[f2]==0.0||obs[i].P[faux]==0.0||
++            obs[j].P[0]==0.0||obs[j].P[f2]==0.0||obs[j].P[faux]==0.0) continue;
++        f1 =sat2freq(sat,obs[i].code[0],nav);
++        fr2=sat2freq(sat,obs[i].code[f2],nav);
++        fr3=sat2freq(sat,obs[i].code[faux],nav);
++        f1b=sat2freq(sat,obs[j].code[0],nav);
++        f2b=sat2freq(sat,obs[j].code[f2],nav);
++        f3b=sat2freq(sat,obs[j].code[faux],nav);
++        if (f1<=0.0||fr2<=0.0||fr3<=0.0||
++            fabs(f1-f1b)>=1.0||fabs(fr2-f2b)>=1.0||fabs(fr3-f3b)>=1.0) continue;
++        if (!mw3_if125_coeffs(f1,fr2,fr3,a,NULL,NULL,NULL)) continue;
++        g_mw3.if125_ep[s]=1;
++    }
++}
++static void mw3_sync_epoch(const rtk_t *rtk, gtime_t t)
++{
++    double dt;
++    int dir=0;
++    if (rtk!=g_mw3.rtk||rtk->epoch<g_mw3.epoch) {
++        memset(&g_mw3,0,sizeof(g_mw3));
++        g_mw3.rtk=rtk;
++        g_mw3.epoch=rtk->epoch;
++        g_mw3.last_t=t;
++        return;
++    }
++    if (g_mw3.last_t.time!=0) {
++        dt=timediff(t,g_mw3.last_t);
++        if (dt>DTTOL) dir=1;
++        else if (dt<-DTTOL) dir=-1;
++        if (dir!=0&&g_mw3.dir!=0&&dir!=g_mw3.dir) {
++            memset(&g_mw3,0,sizeof(g_mw3));
++            g_mw3.rtk=rtk;
++        }
++        if (dir!=0) g_mw3.dir=dir;
++    }
++    g_mw3.epoch=rtk->epoch;
++    g_mw3.last_t=t;
++}
++static int mw3_codes_match(const rtk_t *rtk, int i, int j, int mode)
++{
++    int ncheck=(mode==3)?3:2,k;
++    if (rtk->opt.nf<3||g_mw3.rtk!=rtk) return 1;
++    if (g_mw3.code_ok[i]<ncheck||g_mw3.code_ok[j]<ncheck) return 1;
++    for (k=0;k<ncheck;k++) {
++        if (g_mw3.code_u[i][k]!=g_mw3.code_u[j][k]||
++            g_mw3.code_r[i][k]!=g_mw3.code_r[j][k]) return 0;
++    }
++    return 1;
++}
++/* Geometry-free & ionosphere-free triple-frequency phase-closure coeffs (m/cyc):
++ * gfif = IF(f1,f2) - IF(f1,f3) = a1*cp1 + a2*cp2 + a3*cp3. */
++static int mw3_gfif_coeffs(double f1, double f2, double f3,
++                           double *a1, double *a2, double *a3)
++{
++    double c_ns=CLIGHT*1E-9;
++    double g1=f1*1E-9,g2=f2*1E-9,g3=f3*1E-9;
++    double d12=g1*g1-g2*g2,d13=g1*g1-g3*g3;
++    if (g1<=0.0||g2<=0.0||g3<=0.0||fabs(d12)<1E-6||fabs(d13)<1E-6||fabs(f2-f3)<1.0) return 0;
++    *a1=c_ns*g1/d12-c_ns*g1/d13;
++    *a2=-c_ns*g2/d12;
++    *a3=c_ns*g3/d13;
++    return isfinite(*a1)&&isfinite(*a2)&&isfinite(*a3);
++}
++/* Check triple-frequency carrier-phase closure (GFIF) to separate true cycle
++ * slips (jumps >= ~3 cm on 1-cycle E1/L1/L2/L5 slip) from code multipath. */
++static void detslp_gfif(rtk_t *rtk, const obsd_t *obs, const int *sat,
++                        const int *iu, const int *ir, int ns, const nav_t *nav,
++                        double tt, const double *el_base, unsigned char *gfif_clean)
++{
++    double thres=MAX(0.025,rtk->opt.thresslip*0.5);
++    int i;
++    for (i=0;i<ns;i++) {
++        int s=sat[i]-1,sys=rtk->ssat[s].sys,f2,faux;
++        double cp1,cp2,cp3,f1,fr2,fr3,f1b,f2b,f3b,a1,a2,a3,gfif,dgfif;
++        double el_u,el_r;
++        uint8_t cu[3],cr[3];
++        int code_same=1,has_prev,slipped;
++        gfif_clean[i]=0;
++        if (sys==SYS_GLO) continue;
++        f2=iflc_f2(&rtk->opt,sys);
++        faux=(f2==2)?1:2;
++        el_u=rtk->ssat[s].azel[1];
++        el_r=(el_base&&el_base[s]>-PI)?el_base[s]:el_u;
++        if (el_u<rtk->opt.elmin||el_r<rtk->opt.elmin) continue;
++        cp1=sdobs(obs,iu[i],ir[i],0);
++        cp2=sdobs(obs,iu[i],ir[i],f2);
++        cp3=sdobs(obs,iu[i],ir[i],faux);
++        if (cp1==0.0||cp2==0.0||cp3==0.0) continue;
++        f1=sat2freq(sat[i],obs[iu[i]].code[0],nav);
++        fr2=sat2freq(sat[i],obs[iu[i]].code[f2],nav);
++        fr3=sat2freq(sat[i],obs[iu[i]].code[faux],nav);
++        f1b=sat2freq(sat[i],obs[ir[i]].code[0],nav);
++        f2b=sat2freq(sat[i],obs[ir[i]].code[f2],nav);
++        f3b=sat2freq(sat[i],obs[ir[i]].code[faux],nav);
++        if (f1<=0.0||fr2<=0.0||fr3<=0.0||fabs(f1-f1b)>=1.0||fabs(fr2-f2b)>=1.0||fabs(fr3-f3b)>=1.0) continue;
++        if (!mw3_gfif_coeffs(f1,fr2,fr3,&a1,&a2,&a3)) continue;
++        cu[0]=obs[iu[i]].code[0]; cu[1]=obs[iu[i]].code[f2]; cu[2]=obs[iu[i]].code[faux];
++        cr[0]=obs[ir[i]].code[0]; cr[1]=obs[ir[i]].code[f2]; cr[2]=obs[ir[i]].code[faux];
++        if (g_mw3.gfif_ok[s]) {
++            for (int k=0;k<3;k++) {
++                if (cu[k]!=g_mw3.gfif_code_u[s][k]||cr[k]!=g_mw3.gfif_code_r[s][k]) code_same=0;
++            }
++            if (fabs(timediff(obs[iu[i]].time,g_mw3.gfif_t[s]))<DTTOL) continue;
++        }
++        gfif=a1*cp1+a2*cp2+a3*cp3;
++        if (!isfinite(gfif)) continue;
++        has_prev=(g_mw3.gfif_ok[s]&&code_same&&
++                  fabs(timediff(obs[iu[i]].time,g_mw3.gfif_t[s]))<=120.0&&
++                  timediff(obs[iu[i]].time,g_mw3.gfif_t[s])*tt>=0.0);
++        slipped=(rtk->ssat[s].slip[0]&LLI_SLIP)||
++                (rtk->ssat[s].slip[f2]&LLI_SLIP)||
++                (rtk->ssat[s].slip[faux]&LLI_SLIP);
++        if (has_prev) {
++            double se_u=MAX(0.15,sin(el_u)),se_r=MAX(0.15,sin(el_r));
++            double thres_el=MIN(0.10,thres*sqrt(0.5+0.25/(se_u*se_u)+0.25/(se_r*se_r)));
++            dgfif=gfif-g_mw3.gfif[s];
++            if (fabs(dgfif)>thres_el) {
++                /* If primary L1/L2 had no slip and jump matches integer f3 (L5/E5a)
++                 * cycle slip, isolate it to faux instead of resetting L1/L2 IF bias. */
++                if (!(rtk->ssat[s].slip[0]&LLI_SLIP)&&!(rtk->ssat[s].slip[f2]&LLI_SLIP)&&
++                    fabs(dgfif-a3*ROUND(dgfif/a3))<0.015) {
++                    rtk->ssat[s].slip[faux]|=LLI_SLIP;
++                    errmsg(rtk,"slip detected GFIF L%d jump (sat=%2d dGFIF=%.3f)\n",
++                           faux+1,sat[i],dgfif);
++                }
++                else {
++                    rtk->ssat[s].slip[0]|=LLI_SLIP;
++                    rtk->ssat[s].slip[f2]|=LLI_SLIP;
++                    rtk->ssat[s].slip[faux]|=LLI_SLIP;
++                    errmsg(rtk,"slip detected GFIF closure (sat=%2d dGFIF=%.3f)\n",
++                           sat[i],dgfif);
++                }
++                slipped=1;
++            }
++            else if (!slipped) {
++                /* All three carrier phases stayed closed: any large MW/EWL spike
++                 * on this epoch is code multipath, not a phase cycle slip. */
++                gfif_clean[i]=1;
++            }
++        }
++        g_mw3.gfif[s]=gfif;
++        g_mw3.gfif_t[s]=obs[iu[i]].time;
++        g_mw3.gfif_ok[s]=1;
++        memcpy(g_mw3.gfif_code_u[s],cu,3);
++        memcpy(g_mw3.gfif_code_r[s],cr,3);
++    }
++}
++static int mw_ewl_pair(const rtk_t *rtk, int i, int j)
++{
++    const ambc_t *a=rtk->ambc+i,*b=rtk->ambc+j;
++    double va=mw_ewl_meanvar(a),vb=mw_ewl_meanvar(b),dd=a->LCv[2]-b->LCv[2],frac;
++    if (va<0.0||vb<0.0||!isfinite(dd)||fabs(dd)>1E8||
++        fabs(timediff(rtk->sol.time,a->epoch[3]))>120.0||
++        fabs(timediff(rtk->sol.time,b->epoch[3]))>120.0) return 0;
++    frac=fabs(dd-ROUND(dd));
++    return frac<=0.25&&frac+3.0*sqrt(va+vb)<0.5;
++}
+ static int mw_pair(const rtk_t *rtk, int i, int j)
+ {
+     const ambc_t *a=rtk->ambc+i,*b=rtk->ambc+j;
+     double va=mw_meanvar(a),vb=mw_meanvar(b),dd=a->LC[0]-b->LC[0],frac;
+     if (va<0.0||vb<0.0||!isfinite(dd)||fabs(dd)>1E8||
++        a->n[2]!=b->n[2]||
+         fabs(a->LC[1]-b->LC[1])>=1.0||fabs(a->LC[2]-b->LC[2])>=1.0) return 0;
++    if (a->n[2]==3&&!mw_ewl_pair(rtk,i,j)) return 0;
++    if (!mw3_codes_match(rtk,i,j,a->n[2])) return 0;
+     frac=fabs(dd-ROUND(dd));
+     /* Three-sigma interval must lie inside one integer's rounding cell. */
+     return frac<=0.25&&frac+3.0*sqrt(va+vb)<0.5;
+@@ -860,11 +1197,15 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                    const int *iu, const int *ir, int ns, const nav_t *nav,
+                    const double *el_base)
+ {
+-    double cp,pr,cp1,cp2,pr1,pr2,*bias,*mw_ep,offset,freqi,freq1,freq2,C1,C2,d1,d2;
++    double cp,pr,cp1,cp2,pr1,pr2,*bias,*mw_ep,*ewl_ep,*mw_vsc,*ewl_vsc,offset,freqi,freq1,freq2,C1,C2,d1,d2;
+     int i,j,k,m,slip,rejc,reset,nf=NF(&rtk->opt),f2,n_mw;
+-    int *mw_ok;
++    int *mw_ok,*mw_mode,*ewl_ok;
++    unsigned char gfif_clean[MAXSAT]={0};
+ 
+     trace(3,"udbias  : tt=%.3f ns=%d\n",tt,ns);
++    if (rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3) {
++        mw3_sync_epoch(rtk,ns>0?obs[iu[0]].time:rtk->sol.time);
++    }
+ 
+     /* clear cycle slips */
+     for (i=0;i<ns;i++) {
+@@ -894,12 +1235,15 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                 !((obs[iu[i]].LLI[k]&LLI_HALFC)||(obs[ir[i]].LLI[k]&LLI_HALFC));
+         }
+     }
++    if (rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3) {
++        detslp_gfif(rtk,obs,sat,iu,ir,ns,nav,tt,el_base,gfif_clean);
++    }
+     for (k=0;k<nf;k++) {
+         /* reset phase-bias if instantaneous AR or expire obs outage counter */
+         for (i=1;i<=MAXSAT;i++) {
+ 
+             reset=++rtk->ssat[i-1].outc[k]>(uint32_t)rtk->opt.maxout;
+-            if (reset&&rtk->opt.ionoopt==IONOOPT_IFLC) reset_mw(rtk->ambc+i-1);
++            if (reset&&rtk->opt.ionoopt==IONOOPT_IFLC) { reset_mw(rtk->ambc+i-1); mw3_reset_sat(i-1); g_mw3.if_mode[i-1]=0; g_mw3.if_f3[i-1]=0.0; }
+ 
+             if (rtk->opt.modear==ARMODE_INST&&rtk->x[IB(i,k,&rtk->opt)]!=0.0) {
+                 initx(rtk,0.0,0.0,IB(i,k,&rtk->opt));
+@@ -908,6 +1252,8 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                 initx(rtk,0.0,0.0,IB(i,k,&rtk->opt));
+                 if (rtk->opt.ionoopt==IONOOPT_IFLC) {
+                     reset_mw(rtk->ambc+i-1);
++                    mw3_reset_sat(i-1);
++                    g_mw3.if_mode[i-1]=0; g_mw3.if_f3[i-1]=0.0;
+                 }
+                 trace(3,"udbias : obs outage counter overflow (sat=%3d L%d n=%d)\n",
+                       i,k+1,rtk->ssat[i-1].outc[k]);
+@@ -924,8 +1270,12 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+             slip=rtk->ssat[sat[i]-1].slip[k];
+             rejc=rtk->ssat[sat[i]-1].rejc[k];
+             if (rtk->opt.ionoopt==IONOOPT_IFLC) {
+-                f2=seliflc(rtk->opt.nf,rtk->ssat[sat[i]-1].sys);
++                f2=iflc_f2(&rtk->opt,rtk->ssat[sat[i]-1].sys);
+                 slip|=rtk->ssat[sat[i]-1].slip[f2];
++                if (rtk->opt.nf>=3&&g_mw3.if_mode[sat[i]-1]==3) {
++                    int faux=(f2==2)?1:2;
++                    slip|=rtk->ssat[sat[i]-1].slip[faux];
++                }
+             }
+             if (!(slip&LLI_SLIP)&&rejc<2) continue;
+             /* reset phase-bias state if detecting cycle slip or outlier */
+@@ -933,17 +1283,41 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+             rtk->ssat[sat[i]-1].rejc[k]=0;
+             rtk->ssat[sat[i]-1].lock[k]=-rtk->opt.minlock;
+             if (rtk->opt.ionoopt==IONOOPT_IFLC) {
+-                rtk->ambc[sat[i]-1].n[0]=0; rtk->ambc[sat[i]-1].LC[0]=0.0; rtk->ambc[sat[i]-1].LCv[0]=0.0;
++                reset_mw_wl(rtk->ambc+sat[i]-1);
++                mw3_reset_wl_codes(sat[i]-1);
++                g_mw3.if_mode[sat[i]-1]=0;
++                g_mw3.if_f3[sat[i]-1]=0.0;
++                if (rtk->opt.nf>=3&&rtk->ssat[sat[i]-1].sys!=SYS_GLO) {
++                    f2=iflc_f2(&rtk->opt,rtk->ssat[sat[i]-1].sys);
++                    if (rtk->ssat[sat[i]-1].slip[f2]&LLI_SLIP) reset_mw_ewl(rtk->ambc+sat[i]-1);
++                }
+             }
+             /* retain icbiases for GLONASS sats */
+             if (rtk->ssat[sat[i]-1].sys!=SYS_GLO) rtk->ssat[sat[i]-1].icbias[k]=0;
+         }
++        if (rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3) {
++            for (i=0;i<ns;i++) {
++                int sys=rtk->ssat[sat[i]-1].sys,faux;
++                if (sys==SYS_GLO) continue;
++                f2=iflc_f2(&rtk->opt,sys);
++                faux=(f2==2)?1:2;
++                if ((rtk->ssat[sat[i]-1].slip[faux]&LLI_SLIP)||
++                    (rtk->ssat[sat[i]-1].slip[f2]&LLI_SLIP))
++                    reset_mw_ewl(rtk->ambc+sat[i]-1);
++            }
++        }
+         bias=zeros(ns,1);
+         mw_ep=zeros(ns,1);
++        ewl_ep=zeros(ns,1);
++        mw_vsc=zeros(ns,1);
++        ewl_vsc=zeros(ns,1);
+         mw_ok=imat(ns,1);
+-        for (i=0;i<ns;i++) mw_ok[i]=0;
++        mw_mode=imat(ns,1);
++        ewl_ok=imat(ns,1);
++        for (i=0;i<ns;i++) { mw_ok[i]=0; mw_mode[i]=0; ewl_ok[i]=0; mw_vsc[i]=1.0; ewl_vsc[i]=0.0; }
+ 
+         /* estimate approximate phase-bias by delta phase - delta code */
++        double offset3=0.0; int j3=0;
+         for (i=j=0,offset=0.0;i<ns;i++) {
+             if (rtk->opt.ionoopt!=IONOOPT_IFLC) {
+                 /* phase diff between rover and base in cycles */
+@@ -956,7 +1330,7 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                 bias[i]=cp-pr*freqi/CLIGHT;
+             }
+             else {  /* use ionosphere free calc with 2 freqs */
+-                f2=seliflc(rtk->opt.nf,rtk->ssat[sat[i]-1].sys);
++                f2=iflc_f2(&rtk->opt,rtk->ssat[sat[i]-1].sys);
+                 cp1=sdobs(obs,iu[i],ir[i],0);
+                 cp2=sdobs(obs,iu[i],ir[i],f2);
+                 pr1=sdobs(obs,iu[i],ir[i],NFREQ);
+@@ -967,17 +1341,33 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+ 
+                 C1= SQR(freq1)/(SQR(freq1)-SQR(freq2));
+                 C2=-SQR(freq2)/(SQR(freq1)-SQR(freq2));
+-                /* estimate bias in meters */
++                /* estimate bias in meters (IF_125 when triple-freq carrier is active) */
+                 bias[i]=(C1*cp1*CLIGHT/freq1+C2*cp2*CLIGHT/freq2)-(C1*pr1+C2*pr2);
++                if (rtk->opt.nf>=3&&g_mw3.rtk==rtk&&g_mw3.if125_ep[sat[i]-1]) {
++                    int faux=(f2==2)?1:2;
++                    double cp3b=sdobs(obs,iu[i],ir[i],faux);
++                    double pr3b=sdobs(obs,iu[i],ir[i],NFREQ+faux);
++                    double fr3b=sat2freq(sat[i],obs[iu[i]].code[faux],nav);
++                    double a125[3];
++                    if (cp3b!=0.0&&pr3b!=0.0&&fr3b>0.0&&
++                        mw3_if125_coeffs(freq1,freq2,fr3b,a125,NULL,NULL,NULL)) {
++                        bias[i]=(a125[0]*cp1*CLIGHT/freq1+a125[1]*cp2*CLIGHT/freq2+
++                                 a125[2]*cp3b*CLIGHT/fr3b)-
++                                (a125[0]*pr1+a125[1]*pr2+a125[2]*pr3b);
++                    }
++                    else bias[i]=0.0;
++                }
+ 
+                 /* single-differenced Melbourne-Wubbena bias in Wide-lane cycles */
+                 mw_ep[i]=(cp1-cp2)-((freq1-freq2)/CLIGHT)*((freq1*pr1+freq2*pr2)/(freq1+freq2));
++                mw_vsc[i]=1.0;
+                 {
+                     ambc_t *a=rtk->ambc+sat[i]-1;
+                     double el_u=rtk->ssat[sat[i]-1].azel[1];
+                     double el_r=(el_base&&el_base[sat[i]-1]>-PI)?el_base[sat[i]-1]:el_u;
+                     double el_min_mw=MAX(rtk->opt.elmin,rtk->opt.elmaskar);
+                     int good=isfinite(mw_ep[i])&&el_u>=el_min_mw&&el_r>=el_min_mw;
++                    int sys=rtk->ssat[sat[i]-1].sys,mode=2;
+                     if (fabs(freq1-sat2freq(sat[i],obs[ir[i]].code[0],nav))>=1.0||
+                         fabs(freq2-sat2freq(sat[i],obs[ir[i]].code[f2],nav))>=1.0) good=0;
+                     for (int q=0;q<2;q++) for (int z=0;z<2;z++) {
+@@ -987,16 +1377,106 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                             (obs[oi].SNR[fi]>0.0&&obs[oi].SNR[fi]<30.0)||
+                             testsnr(q,fi,el_q,obs[oi].SNR[fi],&rtk->opt.snrmask)) good=0;
+                     }
+-                    if (a->n[0]>0&&(fabs(a->LC[1]-freq1)>=1.0||fabs(a->LC[2]-freq2)>=1.0)) reset_mw(a);
++                    if (a->n[0]>0&&(fabs(a->LC[1]-freq1)>=1.0||fabs(a->LC[2]-freq2)>=1.0)) {
++                        reset_mw(a);
++                        mw3_reset_sat(sat[i]-1);
++                    }
++                    if (rtk->opt.nf>=3&&sys!=SYS_GLO&&a->n[0]>0&&g_mw3.code_ok[sat[i]-1]>=2) {
++                        int sidx=sat[i]-1,faux=(f2==2)?1:2;
++                        if (obs[iu[i]].code[0]!=g_mw3.code_u[sidx][0]||
++                            obs[ir[i]].code[0]!=g_mw3.code_r[sidx][0]||
++                            obs[iu[i]].code[f2]!=g_mw3.code_u[sidx][1]||
++                            obs[ir[i]].code[f2]!=g_mw3.code_r[sidx][1]||
++                            (a->n[2]==3&&g_mw3.code_ok[sidx]>=3&&
++                             (obs[iu[i]].code[faux]!=g_mw3.code_u[sidx][2]||
++                              obs[ir[i]].code[faux]!=g_mw3.code_r[sidx][2]))) {
++                            reset_mw(a);
++                            mw3_reset_sat(sidx);
++                            gfif_clean[i]=0;
++                        }
++                    }
+                     if (a->n[0]>0&&(fabs(timediff(obs[iu[i]].time,a->epoch[0]))>120.0||
+-                        timediff(obs[iu[i]].time,a->epoch[0])*tt<0.0)) reset_mw(a);
++                        timediff(obs[iu[i]].time,a->epoch[0])*tt<0.0)) {
++                        reset_mw_wl(a);
++                        mw3_reset_wl_codes(sat[i]-1);
++                    }
++                    if (a->n[1]>0&&(fabs(timediff(obs[iu[i]].time,a->epoch[3]))>120.0||
++                        timediff(obs[iu[i]].time,a->epoch[3])*tt<0.0)) reset_mw_ewl(a);
++
++                    /* Triple-frequency MW: optimal 3-freq code combination for WL + EWL(L2,L5) */
++                    if (rtk->opt.nf>=3&&sys!=SYS_GLO) {
++                        int faux=(f2==2)?1:2;
++                        double pr3=sdobs(obs,iu[i],ir[i],NFREQ+faux);
++                        double cp3=sdobs(obs,iu[i],ir[i],faux);
++                        double freq3=sat2freq(sat[i],obs[iu[i]].code[faux],nav);
++                        double freq3b=sat2freq(sat[i],obs[ir[i]].code[faux],nav);
++                        double w3[3],vsc3=1.0;
++                        int aux_pr_ok=(pr3!=0.0&&freq3>0.0&&fabs(freq3-freq3b)<1.0&&
++                                       mw3_weights(freq1,freq2,freq3,w3,&vsc3));
++                        if (aux_pr_ok) {
++                            for (int q=0;q<2;q++) {
++                                int oi=q?ir[i]:iu[i];
++                                double el_q=q?el_r:el_u;
++                                if ((obs[oi].SNR[faux]>0.0&&obs[oi].SNR[faux]<30.0)||
++                                    testsnr(q,faux,el_q,obs[oi].SNR[faux],&rtk->opt.snrmask)) aux_pr_ok=0;
++                            }
++                        }
++                        if (good&&aux_pr_ok) {
++                            double mw3=(cp1-cp2)-((freq1-freq2)/CLIGHT)*(w3[0]*pr1+w3[1]*pr2+w3[2]*pr3);
++                            if (isfinite(mw3)&&(a->n[0]==0||a->n[2]==3)) {
++                                mw_ep[i]=mw3;
++                                mw_vsc[i]=vsc3;
++                                mode=3;
++                            }
++                            else if (a->n[0]>0&&a->n[2]==2) {
++                                /* Keep existing 2-freq WL arc consistent without mixing modes. */
++                                mode=2;
++                            }
++                        }
++                        else if (good&&a->n[0]>0&&a->n[2]==3) {
++                            /* Never mix 2-freq sample into a 3-freq DCB-locked arc. */
++                            good=0;
++                        }
++                        if (aux_pr_ok&&cp2!=0.0&&cp3!=0.0&&el_u>=el_min_mw&&el_r>=el_min_mw) {
++                            int eok=1;
++                            double fa=freq3,fb=freq2,cpa=cp3,cpb=cp2,pra=pr3,prb=pr2;
++                            double ewl,sc;
++                            if (fa<fb) {
++                                double tmp;
++                                tmp=fa; fa=fb; fb=tmp;
++                                tmp=cpa; cpa=cpb; cpb=tmp;
++                                tmp=pra; pra=prb; prb=tmp;
++                            }
++                            for (int q=0;q<2;q++) {
++                                int oi=q?ir[i]:iu[i];
++                                double el_q=q?el_r:el_u;
++                                if ((obs[oi].LLI[faux]&LLI_HALFC)||(obs[oi].LLI[f2]&LLI_HALFC)||
++                                    (obs[oi].SNR[f2]>0.0&&obs[oi].SNR[f2]<30.0)||
++                                    testsnr(q,f2,el_q,obs[oi].SNR[f2],&rtk->opt.snrmask)) eok=0;
++                            }
++                            ewl=(cpa-cpb)-((fa-fb)/CLIGHT)*((fa*pra+fb*prb)/(fa+fb));
++                            sc=(fa-fb)/(freq1-freq2);
++                            if (eok&&isfinite(ewl)&&isfinite(sc)&&sc>0.0) {
++                                ewl_ep[i]=ewl;
++                                ewl_vsc[i]=sc*sc;
++                                ewl_ok[i]=1;
++                            }
++                        }
++                    }
+                     mw_ok[i]=good;
++                    mw_mode[i]=mode;
+                     a->LC[1]=freq1; a->LC[2]=freq2;
+                 }
+             }
+-            if (rtk->x[IB(sat[i],k,&rtk->opt)]!=0.0) {
+-                offset+=bias[i]-rtk->x[IB(sat[i],k,&rtk->opt)];
+-                j++;
++            if (bias[i]!=0.0&&rtk->x[IB(sat[i],k,&rtk->opt)]!=0.0) {
++                if (rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3&&g_mw3.if_mode[sat[i]-1]==3) {
++                    offset3+=bias[i]-rtk->x[IB(sat[i],k,&rtk->opt)];
++                    j3++;
++                }
++                else {
++                    offset+=bias[i]-rtk->x[IB(sat[i],k,&rtk->opt)];
++                    j++;
++                }
+             }
+         }
+         /* A common phase/code jump invalidates the old arc. Never shift an
+@@ -1007,50 +1487,129 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+                 double jumps[MAXSAT],med;
+                 int nj=0,nagree=0;
+                 for (i=0;i<ns;i++) {
+-                    if (mw_ok[i]&&rtk->ssat[sat[i]-1].sys==syss[m]&&rtk->ambc[sat[i]-1].n[0]>0)
++                    if (mw_ok[i]&&rtk->ssat[sat[i]-1].sys==syss[m]&&rtk->ambc[sat[i]-1].n[0]>0&&rtk->ambc[sat[i]-1].n[2]==mw_mode[i])
+                         jumps[nj++]=mw_ep[i]-rtk->ambc[sat[i]-1].LC[0];
+                 }
+                 if (nj<3) continue;
+                 qsort(jumps,nj,sizeof(double),cmpdop); med=jumps[nj/2];
+                 for (i=0;i<nj;i++) if (fabs(jumps[i]-med)<1.0) nagree++;
+                 if (fabs(med)<=2.0||nagree*3<nj*2) continue;
+-                for (i=0;i<MAXSAT;i++) if (rtk->ssat[i].sys==syss[m]) reset_mw(rtk->ambc+i);
++                for (i=0;i<MAXSAT;i++) if (rtk->ssat[i].sys==syss[m]) { reset_mw(rtk->ambc+i); mw3_reset_wl_codes(i); }
++            }
++            if (rtk->opt.nf>=3) {
++                for (m=0;m<6;m++) {
++                    double jumps[MAXSAT],med;
++                    int nj=0,nagree=0;
++                    if (syss[m]==SYS_GLO) continue;
++                    for (i=0;i<ns;i++) {
++                        if (ewl_ok[i]&&rtk->ssat[sat[i]-1].sys==syss[m]&&rtk->ambc[sat[i]-1].n[1]>0)
++                            jumps[nj++]=ewl_ep[i]-rtk->ambc[sat[i]-1].LCv[2];
++                    }
++                    if (nj<3) continue;
++                    qsort(jumps,nj,sizeof(double),cmpdop); med=jumps[nj/2];
++                    for (i=0;i<nj;i++) if (fabs(jumps[i]-med)<0.5) nagree++;
++                    if (fabs(med)<=1.0||nagree*3<nj*2) continue;
++                    for (i=0;i<MAXSAT;i++) if (rtk->ssat[i].sys==syss[m]) reset_mw_ewl(rtk->ambc+i);
++                }
+             }
+             for (i=0;i<ns;i++) {
+                 ambc_t *a=rtk->ambc+sat[i]-1;
+-                double codevar;
+-                if (!mw_ok[i]) continue;
+-                if (a->n[0]>0&&(fabs(timediff(obs[iu[i]].time,a->epoch[0]))<DTTOL||
+-                    fabs(timediff(obs[ir[i]].time,a->epoch[2]))<DTTOL)) continue;
+-                if (a->n[0]>0&&fabs(mw_ep[i]-a->LC[0])>4.0) reset_mw(a);
+-                f2=seliflc(rtk->opt.nf,rtk->ssat[sat[i]-1].sys);
+-                freq1=sat2freq(sat[i],obs[iu[i]].code[0],nav);
+-                freq2=sat2freq(sat[i],obs[iu[i]].code[f2],nav);
+-                a->LC[1]=freq1; a->LC[2]=freq2;
+-                if (a->n[0]==0) a->epoch[1]=obs[iu[i]].time;
+-                a->epoch[0]=obs[iu[i]].time; a->epoch[2]=obs[ir[i]].time;
+-                n_mw=++a->n[0];
+-                d1=mw_ep[i]-a->LC[0]; a->LC[0]+=d1/n_mw;
+-                d2=mw_ep[i]-a->LC[0]; a->LCv[0]+=d1*d2;
+-                {
+-                    double el_u=rtk->ssat[sat[i]-1].azel[1];
+-                    double el_r=(el_base&&el_base[sat[i]-1]>-PI)?el_base[sat[i]-1]:el_u;
+-                    double se_u=MAX(0.1,sin(el_u)),se_r=MAX(0.1,sin(el_r));
+-                    codevar=SQR(0.25)*(0.5+0.25/SQR(se_u)+0.25/SQR(se_r));
+-                    a->LC[3]+=(codevar-a->LC[3])/n_mw;
++                double el_u=rtk->ssat[sat[i]-1].azel[1];
++                double el_r=(el_base&&el_base[sat[i]-1]>-PI)?el_base[sat[i]-1]:el_u;
++                double se_u=MAX(0.1,sin(el_u)),se_r=MAX(0.1,sin(el_r));
++                double codevar_base=SQR(0.25)*(0.5+0.25/SQR(se_u)+0.25/SQR(se_r));
++                int dup=(a->n[0]>0&&(fabs(timediff(obs[iu[i]].time,a->epoch[0]))<DTTOL||
++                                     fabs(timediff(obs[ir[i]].time,a->epoch[2]))<DTTOL));
++                if (mw_ok[i]&&!dup) {
++                    int sidx=sat[i]-1,skip_wl=0;
++                    if (a->n[0]>0&&fabs(mw_ep[i]-a->LC[0])>4.0) {
++                        if (rtk->opt.nf>=3&&gfif_clean[i]) {
++                            /* Pure code multipath spike: keep converged MW arc intact. */
++                            errmsg(rtk,"MW code multipath skipped via GFIF (sat=%2d dMW=%.2f)\n",
++                                   sat[i],mw_ep[i]-a->LC[0]);
++                            skip_wl=1;
++                        }
++                        else {
++                            reset_mw_wl(a);
++                            mw3_reset_wl_codes(sidx);
++                        }
++                    }
++                    if (!skip_wl) {
++                        f2=iflc_f2(&rtk->opt,rtk->ssat[sidx].sys);
++                        freq1=sat2freq(sat[i],obs[iu[i]].code[0],nav);
++                        freq2=sat2freq(sat[i],obs[iu[i]].code[f2],nav);
++                        a->LC[1]=freq1; a->LC[2]=freq2;
++                        if (a->n[0]==0) {
++                            a->epoch[1]=obs[iu[i]].time;
++                            a->n[2]=mw_mode[i];
++                            if (rtk->opt.nf>=3&&rtk->ssat[sidx].sys!=SYS_GLO) {
++                                int faux=(f2==2)?1:2;
++                                g_mw3.code_u[sidx][0]=obs[iu[i]].code[0];
++                                g_mw3.code_r[sidx][0]=obs[ir[i]].code[0];
++                                g_mw3.code_u[sidx][1]=obs[iu[i]].code[f2];
++                                g_mw3.code_r[sidx][1]=obs[ir[i]].code[f2];
++                                g_mw3.code_u[sidx][2]=(mw_mode[i]==3)?obs[iu[i]].code[faux]:0;
++                                g_mw3.code_r[sidx][2]=(mw_mode[i]==3)?obs[ir[i]].code[faux]:0;
++                                g_mw3.code_ok[sidx]=(uint8_t)mw_mode[i];
++                            }
++                        }
++                        a->epoch[0]=obs[iu[i]].time; a->epoch[2]=obs[ir[i]].time;
++                        n_mw=++a->n[0];
++                        d1=mw_ep[i]-a->LC[0]; a->LC[0]+=d1/n_mw;
++                        d2=mw_ep[i]-a->LC[0]; a->LCv[0]+=d1*d2;
++                        a->LC[3]+=(codevar_base*mw_vsc[i]-a->LC[3])/n_mw;
++                    }
++                }
++                if (ewl_ok[i]&&(a->n[1]==0||fabs(timediff(obs[iu[i]].time,a->epoch[3]))>=DTTOL)) {
++                    int skip_ewl=0;
++                    if (a->n[1]>0&&fabs(ewl_ep[i]-a->LCv[2])>2.0) {
++                        if (rtk->opt.nf>=3&&gfif_clean[i]) {
++                            errmsg(rtk,"EWL code multipath skipped via GFIF (sat=%2d dEWL=%.2f)\n",
++                                   sat[i],ewl_ep[i]-a->LCv[2]);
++                            skip_ewl=1;
++                        }
++                        else {
++                            reset_mw_ewl(a);
++                        }
++                    }
++                    if (!skip_ewl) {
++                        a->epoch[3]=obs[iu[i]].time;
++                        n_mw=++a->n[1];
++                        d1=ewl_ep[i]-a->LCv[2]; a->LCv[2]+=d1/n_mw;
++                        d2=ewl_ep[i]-a->LCv[2]; a->LCv[1]+=d1*d2;
++                        a->LCv[3]+=(codevar_base*ewl_vsc[i]-a->LCv[3])/n_mw;
++                    }
+                 }
+             }
+         }
+-        /* correct phase-bias offset to ensure phase-code coherency */
+-        if (j>0) {
++        /* correct phase-bias offset to ensure phase-code coherency (keep IF_12/IF_125 disjoint) */
++        if (j>0||j3>0) {
+             for (i=1;i<=MAXSAT;i++) {
+-                if (rtk->x[IB(i,k,&rtk->opt)]!=0.0) rtk->x[IB(i,k,&rtk->opt)]+=offset/j;
++                if (rtk->x[IB(i,k,&rtk->opt)]==0.0) continue;
++                if (rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3&&g_mw3.if_mode[i-1]==3) {
++                    if (j3>0) rtk->x[IB(i,k,&rtk->opt)]+=offset3/j3;
++                }
++                else if (j>0) {
++                    rtk->x[IB(i,k,&rtk->opt)]+=offset/j;
++                }
+             }
+         }
+         /* set initial states of phase-bias */
+         for (i=0;i<ns;i++) {
+             if (bias[i]==0.0||rtk->x[IB(sat[i],k,&rtk->opt)]!=0.0) continue;
+             initx(rtk,bias[i],SQR(rtk->opt.std[0]),IB(sat[i],k,&rtk->opt));
++            if (rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3&&g_mw3.rtk==rtk) {
++                if (g_mw3.if125_ep[sat[i]-1]) {
++                    int f2i=iflc_f2(&rtk->opt,rtk->ssat[sat[i]-1].sys),fauxi=(f2i==2)?1:2;
++                    g_mw3.if_mode[sat[i]-1]=3;
++                    g_mw3.if_f3[sat[i]-1]=sat2freq(sat[i],obs[iu[i]].code[fauxi],nav);
++                    trace(3,"     sat=%3d: IF_125 active (f3=%.0f Hz)\n",sat[i],g_mw3.if_f3[sat[i]-1]);
++                }
++                else {
++                    g_mw3.if_mode[sat[i]-1]=2;
++                    g_mw3.if_f3[sat[i]-1]=0.0;
++                }
++            }
+             trace(3,"     sat=%3d, F=%d: init phase=%.3f\n",sat[i],k+1,bias[i]);
+             if (rtk->opt.modear!=ARMODE_INST) {
+                 rtk->ssat[sat[i]-1].lock[k]=-rtk->opt.minlock;
+@@ -1058,7 +1617,12 @@ static void udbias(rtk_t *rtk, double tt, const obsd_t *obs, const int *sat,
+         }
+         free(bias);
+         free(mw_ep);
++        free(ewl_ep);
++        free(mw_vsc);
++        free(ewl_vsc);
+         free(mw_ok);
++        free(mw_mode);
++        free(ewl_ok);
+     }
+ }
+ /* Temporal update of states --------------------------------------------------*/
+@@ -1103,7 +1667,7 @@ static void zdres_sat(int base, double r, const obsd_t *obs, const nav_t *nav,
+ 
+     if (opt->ionoopt==IONOOPT_IFLC) { /* iono-free linear combination */
+         freq1=sat2freq(obs->sat,obs->code[0],nav);
+-        f2=seliflc(opt->nf,satsys(obs->sat,NULL));
++        f2=iflc_f2(opt,satsys(obs->sat,NULL));
+         freq2=sat2freq(obs->sat,obs->code[f2],nav);
+ 
+         if (freq1==0.0||freq2==0.0) return;
+@@ -1111,6 +1675,24 @@ static void zdres_sat(int base, double r, const obsd_t *obs, const nav_t *nav,
+         if (testsnr(base,0,azel[1],obs->SNR[0],&opt->snrmask)||
+             testsnr(base,f2,azel[1],obs->SNR[f2],&opt->snrmask)) return;
+ 
++        if (opt->nf>=3&&obs->sat>=1&&obs->sat<=MAXSAT&&g_mw3.if125_ep[obs->sat-1]) {
++            int faux=(f2==2)?1:2;
++            double freq3=sat2freq(obs->sat,obs->code[faux],nav);
++            double a125[3];
++            if (freq3<=0.0||testsnr(base,faux,azel[1],obs->SNR[faux],&opt->snrmask)||
++                !mw3_if125_coeffs(freq1,freq2,freq3,a125,NULL,NULL,NULL)) return;
++            dant_if=a125[0]*dant[0]+a125[1]*dant[1]+a125[2]*dant[2];
++            if (obs->L[0]!=0.0&&obs->L[f2]!=0.0&&obs->L[faux]!=0.0) {
++                y[0]=a125[0]*obs->L[0]*CLIGHT/freq1+a125[1]*obs->L[f2]*CLIGHT/freq2+
++                     a125[2]*obs->L[faux]*CLIGHT/freq3-r-dant_if;
++            }
++            if (obs->P[0]!=0.0&&obs->P[f2]!=0.0&&obs->P[faux]!=0.0) {
++                y[nf]=a125[0]*obs->P[0]+a125[1]*obs->P[f2]+a125[2]*obs->P[faux]-r-dant_if;
++            }
++            freq[0]=1.0;
++            return;
++        }
++
+         C1= SQR(freq1)/(SQR(freq1)-SQR(freq2));
+         C2=-SQR(freq2)/(SQR(freq1)-SQR(freq2));
+         dant_if=C1*dant[0]+C2*dant[f2];
+@@ -1501,8 +2083,10 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
+     /* step through sat systems: m=0:gps/sbs,1:glo,2:gal,3:bds 4:qzs 5:irn*/
+     for (m=0;m<6;m++) {
+ 
+-        /* step through phases/codes */
+-        for (f=opt->mode>PMODE_DGPS?0:nf;f<nf*2;f++) {
++        /* step through phases/codes; under IFLC with >=3 freqs, keep IF_125 and IF_12 DDs disjoint */
++        for (f=opt->mode>PMODE_DGPS?0:nf;f<nf*2;f++)
++        for (int ifm=0,nim=(opt->ionoopt==IONOOPT_IFLC&&opt->nf>=3)?2:1;ifm<nim;ifm++) {
++            int want_125=(ifm==0)?1:0;
+             frq=f%nf;code=f<nf?0:1;
+ 
+             /* first choose minimum variance satellite without a slip */
+@@ -1511,6 +2095,7 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
+                 sysj=rtk->ssat[sat[j]-1].sys;
+ 
+                 if (!test_sys(sysj,m) || sysj==SYS_SBS) continue;
++                if (nim==2&&(g_mw3.if125_ep[sat[j]-1]?1:0)!=want_125) continue;
+                 if (!validobs(iu[j],ir[j],f,nf,y)) continue;
+                 if (rtk->ssat[sat[j]-1].slip[frq]&LLI_SLIP) continue;
+                 if (rtk->ssat[sat[j]-1].lock[frq]<0) continue;
+@@ -1532,6 +2117,7 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
+                     sysj=rtk->ssat[sat[j]-1].sys;
+ 
+                     if (!test_sys(sysj,m)||sysj==SYS_SBS) continue;
++                    if (nim==2&&(g_mw3.if125_ep[sat[j]-1]?1:0)!=want_125) continue;
+                     if (!validobs(iu[j],ir[j],f,nf,y)) continue;
+             
+                     refvar=varerr(sat[j],sysj,azel[1+iu[j]*2],azel[1+ir[j]*2],
+@@ -1555,6 +2141,7 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
+                 freqj=freq[frq+iu[j]*nf];
+                 if (freqi<=0.0||freqj<=0.0) continue;
+                 if (!test_sys(sysj,m)) continue;
++                if (nim==2&&(g_mw3.if125_ep[sat[j]-1]?1:0)!=want_125) continue;
+                 if (!validobs(iu[j],ir[j],f,nf,y)) continue;
+ 
+                 if (H) {
+@@ -1670,6 +2257,10 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
+                                 rtk->ssat[sat[j]-1].snr_rover[frq],
+                                 rtk->ssat[sat[j]-1].snr_base[frq],
+                                 bl,dt,f,opt,&obs[iu[j]]);
++                if (opt->ionoopt==IONOOPT_IFLC&&opt->nf>=3) {
++                    if (g_mw3.if125_ep[sat[i]-1]) Ri[nv]*=0.72;
++                    if (g_mw3.if125_ep[sat[j]-1]) Rj[nv]*=0.72;
++                }
+                 /* increase variance if half cycle flags set */
+                 if (!code&&(obs[iu[i]].LLI[frq]&LLI_HALFC)) Ri[nv]+=0.01;
+                 if (!code&&(obs[iu[j]].LLI[frq]&LLI_HALFC)) Rj[nv]+=0.01;
+@@ -1793,40 +2384,62 @@ static int ar_sat_ok(const rtk_t *rtk, int s, int f, int m, int sbs, const doubl
+         el_r<rtk->opt.elmaskar||(!sbs&&ss->sys==SYS_SBS)) return 0;
+     if (rtk->opt.ionoopt==IONOOPT_IFLC) {
+         const ambc_t *a=rtk->ambc+s;
+-        int f2=seliflc(rtk->opt.nf,ss->sys);
++        int f2=iflc_f2(&rtk->opt,ss->sys);
+         if ((ss->slip[f2]&LLI_HALFC)||!isfinite(a->LC[0])||!isfinite(a->LC[1])||!isfinite(a->LC[2])||a->LC[1]<=0.0||a->LC[2]<=0.0||
+             fabs(a->LC[1]-a->LC[2])<1.0||mw_meanvar(a)<0.0||
+             fabs(timediff(rtk->sol.time,a->epoch[0]))>120.0) return 0;
++        if (rtk->opt.nf>=3&&g_mw3.rtk==rtk&&g_mw3.if_mode[s]==3) {
++            int faux=(f2==2)?1:2;
++            if ((ss->slip[faux]&LLI_HALFC)||mw_ewl_meanvar(a)<0.0||
++                fabs(timediff(rtk->sol.time,a->epoch[3]))>120.0) return 0;
++        }
+     }
+     return 1;
+ }
+ static int ddidx(rtk_t *rtk, int *ix, int gps, int glo, int sbs, const double *el_base)
+ {
+-    int i,j,m,f,best,count,score,nb=0,nf=NF(&rtk->opt),nofix;
++    int i,j,m,f,md,nmd,best,count,score,nb=0,nf=NF(&rtk->opt),nofix;
+     for (i=0;i<MAXSAT;i++) for (f=0;f<NFREQ;f++) rtk->ssat[i].fix[f]=0;
+     for (m=0;m<6;m++) {
+         nofix=(m==0&&!gps)||(m==1&&!glo)||(m==3&&!rtk->opt.bdsmodear);
+         if (rtk->opt.ionoopt==IONOOPT_IFLC&&m==1) nofix=1;
++        nmd=(rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3)?3:1;
+         for (f=0;f<nf;f++) {
+-            best=-1;score=-1;
+             for (i=0;i<MAXSAT;i++) {
+                 if (!test_sys(rtk->ssat[i].sys,m)||rtk->x[IB(i+1,f,&rtk->opt)]==0.0||!rtk->ssat[i].vsat[f]) continue;
+                 rtk->ssat[i].fix[f]=1;
+-                if (nofix||!ar_sat_ok(rtk,i,f,m,sbs,el_base)) continue;
+-                count=0;
+-                for (j=0;j<MAXSAT;j++) if (j!=i&&ar_sat_ok(rtk,j,f,m,sbs,el_base)&&
+-                    (rtk->opt.ionoopt!=IONOOPT_IFLC||mw_pair(rtk,i,j))) count++;
+-                if (count>score) {best=i;score=count;}
+-                if (rtk->opt.ionoopt!=IONOOPT_IFLC) break; /* retain upstream reference order */
+             }
+-            if (best<0||score<=0) continue;
+-            rtk->ssat[best].fix[f]=2;
+-            for (j=0;j<MAXSAT;j++) {
+-                if (j==best||!ar_sat_ok(rtk,j,f,m,sbs,el_base)||
+-                    (rtk->opt.ionoopt==IONOOPT_IFLC&&!mw_pair(rtk,best,j))) continue;
+-                ix[nb*2]=IB(best+1,f,&rtk->opt);
+-                ix[nb*2+1]=IB(j+1,f,&rtk->opt); nb++;
+-                rtk->ssat[j].fix[f]=2;
++            if (nofix) continue;
++            /* Under IFLC with >=3 freqs, build disjoint DD stars per MW mode (3-freq
++             * and 2-freq) so non-L5 sats remain usable without mixing receiver DCBs. */
++            for (md=0;md<nmd;md++) {
++                int target_mode=(md==2)?2:3;
++                int target_if=(md==0)?3:2;
++                best=-1;score=-1;
++                for (i=0;i<MAXSAT;i++) {
++                    if (!ar_sat_ok(rtk,i,f,m,sbs,el_base)) continue;
++                    if (nmd==3&&(rtk->ambc[i].n[2]!=target_mode||g_mw3.if_mode[i]!=target_if)) continue;
++                    count=0;
++                    for (j=0;j<MAXSAT;j++) {
++                        if (j==i||!ar_sat_ok(rtk,j,f,m,sbs,el_base)) continue;
++                        if (nmd==3&&(rtk->ambc[j].n[2]!=target_mode||g_mw3.if_mode[j]!=target_if)) continue;
++                        if (nmd==3&&target_if==3&&fabs(g_mw3.if_f3[i]-g_mw3.if_f3[j])>=1.0) continue;
++                        if (rtk->opt.ionoopt!=IONOOPT_IFLC||mw_pair(rtk,i,j)) count++;
++                    }
++                    if (count>score) {best=i;score=count;}
++                    if (rtk->opt.ionoopt!=IONOOPT_IFLC) break; /* retain upstream reference order */
++                }
++                if (best<0||score<=0) continue;
++                rtk->ssat[best].fix[f]=2;
++                for (j=0;j<MAXSAT;j++) {
++                    if (j==best||!ar_sat_ok(rtk,j,f,m,sbs,el_base)) continue;
++                    if (nmd==3&&(rtk->ambc[j].n[2]!=target_mode||g_mw3.if_mode[j]!=target_if)) continue;
++                    if (nmd==3&&target_if==3&&fabs(g_mw3.if_f3[best]-g_mw3.if_f3[j])>=1.0) continue;
++                    if (rtk->opt.ionoopt==IONOOPT_IFLC&&!mw_pair(rtk,best,j)) continue;
++                    ix[nb*2]=IB(best+1,f,&rtk->opt);
++                    ix[nb*2+1]=IB(j+1,f,&rtk->opt); nb++;
++                    rtk->ssat[j].fix[f]=2;
++                }
+             }
+         }
+     }
+@@ -1854,13 +2467,19 @@ static void holdamb(rtk_t *rtk, const double *xa, const double *el_base)
+ 
+     v=mat(nb,1); H=zeros(nb,rtk->nx);
+ 
+-    for (m=0;m<6;m++) for (f=0;f<nf;f++) {
++    for (m=0;m<6;m++) for (f=0;f<nf;f++)
++    for (int md=0,nmd=(rtk->opt.ionoopt==IONOOPT_IFLC&&rtk->opt.nf>=3)?3:1;md<nmd;md++) {
++        int target_mode=(md==2)?2:3;
++        int target_if=(md==0)?3:2;
+ 
+         for (n=i=0;i<MAXSAT;i++) {
+             double el_r=(el_base&&el_base[i]>-PI)?el_base[i]:rtk->ssat[i].azel[1];
+             if (!test_sys(rtk->ssat[i].sys,m)||rtk->ssat[i].fix[f]!=2||
+                 rtk->ssat[i].azel[1]<rtk->opt.elmaskhold||
+-                el_r<rtk->opt.elmaskhold) {
++                el_r<rtk->opt.elmaskhold||
++                (nmd==3&&(rtk->ambc[i].n[2]!=target_mode||g_mw3.if_mode[i]!=target_if))||
++                (nmd==3&&n>0&&target_if==3&&fabs(g_mw3.if_f3[sat[0]]-g_mw3.if_f3[i])>=1.0)||
++                (nmd==3&&n>0&&!mw3_codes_match(rtk,sat[0],i,target_mode))) {
+                 continue;
+             }
+             index[n]=IB(i+1,f,&rtk->opt);
+@@ -1886,6 +2505,12 @@ static void holdamb(rtk_t *rtk, const double *xa, const double *el_base)
+             H[index[i]+nv*rtk->nx]=-1.0;
+             if (rtk->opt.ionoopt==IONOOPT_IFLC) {
+                 double scale=(rtk->ambc[sat[0]].LC[1]+rtk->ambc[sat[0]].LC[2])/CLIGHT;
++                if (rtk->opt.nf>=3&&g_mw3.rtk==rtk&&g_mw3.if_mode[sat[0]]==3) {
++                    double a125[3],lnl=0.0;
++                    if (mw3_if125_coeffs(rtk->ambc[sat[0]].LC[1],rtk->ambc[sat[0]].LC[2],
++                                         g_mw3.if_f3[sat[0]],a125,&lnl,NULL,NULL)&&lnl>0.0)
++                        scale=1.0/lnl;
++                }
+                 v[nv]*=scale;
+                 H[index[0]+nv*rtk->nx]*=scale;
+                 H[index[i]+nv*rtk->nx]*=scale;
+@@ -2131,9 +2756,10 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+     /* nx=# of float states, na=# of fixed states, nb=# of double-diff phase biases */
+     y=mat(nb,1); DP=mat(nb,nx-na); b=mat(nb,2); db=mat(nb,1); Qb=mat(nb,nb);
+     Qab=mat(na,nb); QQ=mat(na,nb);
+-    double *lam_nl=NULL,*alpha_wl=NULL,*n_wl=NULL;
++    double *lam_nl=NULL,*alpha_wl=NULL,*n_wl=NULL,*alpha_ewl=NULL,*n_ewl=NULL;
+     if (opt->ionoopt==IONOOPT_IFLC) {
+         lam_nl=mat(nb,1); alpha_wl=mat(nb,1); n_wl=mat(nb,1);
++        alpha_ewl=zeros(nb,1); n_ewl=zeros(nb,1);
+     }
+ 
+     /* phase-bias covariance (Qb) and real-parameters to bias covariance (Qab) */
+@@ -2157,10 +2783,24 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+             int sj=ix[i*2+1]-na;
+             double f1=rtk->ambc[sref].LC[1];
+             double f2=rtk->ambc[sref].LC[2];
+-            lam_nl[i]=CLIGHT/(f1+f2);
+-            alpha_wl[i]=CLIGHT*f2/(SQR(f1)-SQR(f2));
+             n_wl[i]=ROUND(rtk->ambc[sref].LC[0]-rtk->ambc[sj].LC[0]);
+-            y[i]=(y[i]-alpha_wl[i]*n_wl[i])/lam_nl[i];
++            if (opt->nf>=3&&g_mw3.rtk==rtk&&g_mw3.if_mode[sref]==3&&g_mw3.if_mode[sj]==3) {
++                double a125[3];
++                if (!mw3_if125_coeffs(f1,f2,g_mw3.if_f3[sref],a125,&lam_nl[i],&alpha_wl[i],&alpha_ewl[i])) {
++                    lam_nl[i]=CLIGHT/(f1+f2);
++                    alpha_wl[i]=CLIGHT*f2/(SQR(f1)-SQR(f2));
++                    alpha_ewl[i]=0.0; n_ewl[i]=0.0;
++                }
++                else {
++                    n_ewl[i]=ROUND(rtk->ambc[sref].LCv[2]-rtk->ambc[sj].LCv[2]);
++                }
++            }
++            else {
++                lam_nl[i]=CLIGHT/(f1+f2);
++                alpha_wl[i]=CLIGHT*f2/(SQR(f1)-SQR(f2));
++                alpha_ewl[i]=0.0; n_ewl[i]=0.0;
++            }
++            y[i]=(y[i]-alpha_wl[i]*n_wl[i]-alpha_ewl[i]*n_ewl[i])/lam_nl[i];
+         }
+         for (j=0;j<nb;j++) for (i=0;i<nb;i++) {
+             Qb[i+j*nb]/=(lam_nl[i]*lam_nl[j]);
+@@ -2217,7 +2857,7 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+                bias = fixed dd phase-biases   */
+             for (i=0;i<nb;i++) {
+                 if (opt->ionoopt==IONOOPT_IFLC) {
+-                    bias[i]=lam_nl[i]*b[i]+alpha_wl[i]*n_wl[i];
++                    bias[i]=lam_nl[i]*b[i]+alpha_wl[i]*n_wl[i]+alpha_ewl[i]*n_ewl[i];
+                 }
+                 else {
+                     bias[i]=b[i];
+@@ -2257,7 +2897,7 @@ static int resamb_LAMBDA(rtk_t *rtk, double *bias, double *xa,int gps,int glo,in
+     }
+     free(ix);
+     free(y); free(DP); free(b); free(db); free(Qb); free(Qab); free(QQ);
+-    if (lam_nl) { free(lam_nl); free(alpha_wl); free(n_wl); }
++    if (lam_nl) { free(lam_nl); free(alpha_wl); free(n_wl); free(alpha_ewl); free(n_ewl); }
+ 
+     return nb; /* number of ambiguities */
+ }
+@@ -2677,6 +3317,8 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
+     /* compute satellite positions, velocities and clocks for base and rover */
+     satposs(time,obs,n,nav,opt->sateph,rs,dts,var,svh);
+ 
++    mw3_prepare_if125(rtk,obs,nu,nr,nav);
++
+     /* calculate [range - measured pseudorange] for base station (phase and code)
+          output is in y[nu:nu+nr], see call for rover below for more details                                                 */
+     double el_base[MAXSAT];

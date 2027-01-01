@@ -32,15 +32,20 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # In frozen Linux builds (PyInstaller --onefile), host GTK3/GVFS/dconf/IBus
 # modules can resolve against the bundled libglib/libgio and trigger
-# undefined-symbol warnings or segfaults on newer distros (e.g. Linux Mint 27).
+# undefined-symbol errors (e.g. g_variant_builder_init_static) or segfaults on
+# newer distros (e.g. Linux Mint 27). Keep original env for external xdg-open.
+_ORIG_LINUX_ENV: Optional[Dict[str, str]] = None
 if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+    _ORIG_LINUX_ENV = os.environ.copy()
     os.environ["GTK_MODULES"] = ""
-    os.environ.setdefault("GIO_USE_VFS", "local")
-    os.environ.setdefault("GSETTINGS_BACKEND", "memory")
-    if os.environ.get("QT_QPA_PLATFORMTHEME", "").lower() in ("gtk3", "gtk2", "gnome", "cinnamon"):
-        os.environ.pop("QT_QPA_PLATFORMTHEME", None)
-    if os.environ.get("QT_IM_MODULE", "").lower() == "ibus":
-        os.environ.pop("QT_IM_MODULE", None)
+    os.environ["GIO_USE_VFS"] = "local"
+    os.environ["GIO_MODULE_DIR"] = "/nonexistent"
+    os.environ["GSETTINGS_BACKEND"] = "memory"
+    os.environ["QT_QPA_PLATFORMTHEME"] = "generic"
+    os.environ["QT_IM_MODULE"] = "xim"
+    os.environ["QT_IM_MODULES"] = "xim"
+    for _k in ("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "GNOME_DESKTOP_SESSION_ID"):
+        os.environ.pop(_k, None)
 
 from PyQt6.QtCore import QObject, QPointF, QRectF, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import (
@@ -315,21 +320,31 @@ def check_antenna_in_atx(ant_type: str, atx_path: Optional[str]) -> Dict[str, An
     """Check whether an antenna (model + radome) exists in the loaded ANTEX (.atx) file and list its frequencies."""
     norm = " ".join((ant_type or "").split())
     if not norm or norm.upper() in ("*", "NONE", "NONE NONE", "ADVNULLANTENNA"):
-        return {"status": "uncalibrated", "ant": norm or "NONE", "matched": "", "has_g05": True}
+        return {"status": "uncalibrated", "ant": norm or "NONE", "matched": "", "has_g05": True, "has_e05": True, "missing_l5": []}
     if not atx_path or not pathlib.Path(atx_path).is_file():
-        return {"status": "no_atx", "ant": norm, "matched": "", "has_g05": True}
+        return {"status": "no_atx", "ant": norm, "matched": "", "has_g05": True, "has_e05": True, "missing_l5": []}
     ant_freqs = _atx_antennas_freqs(atx_path)
+    def _res(status: str, matched: str, freqs: set[str]) -> Dict[str, Any]:
+        missing_l5 = [f for f in ("G05", "E05") if f not in freqs]
+        return {
+            "status": status,
+            "ant": norm,
+            "matched": matched,
+            "has_g05": "G05" in freqs,
+            "has_e05": "E05" in freqs,
+            "missing_l5": missing_l5,
+        }
     if norm in ant_freqs:
-        return {"status": "exact", "ant": norm, "matched": norm, "has_g05": "G05" in ant_freqs[norm]}
+        return _res("exact", norm, ant_freqs[norm])
     parts = norm.split()
     model = parts[0]
     radome_none = f"{model} NONE"
     if radome_none in ant_freqs:
-        return {"status": "radome_fallback", "ant": norm, "matched": radome_none, "has_g05": "G05" in ant_freqs[radome_none]}
+        return _res("radome_fallback", radome_none, ant_freqs[radome_none])
     for a, freqs in ant_freqs.items():
         if a.startswith(model + " ") or a == model:
-            return {"status": "radome_fallback", "ant": norm, "matched": a, "has_g05": "G05" in freqs}
-    return {"status": "missing", "ant": norm, "matched": "", "has_g05": True}
+            return _res("radome_fallback", a, freqs)
+    return {"status": "missing", "ant": norm, "matched": "", "has_g05": True, "has_e05": True, "missing_l5": []}
 
 
 def _detect_gps_l2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
@@ -4662,10 +4677,16 @@ class _CancelToken:
 class _ConfirmGate:
     """Thread-safe per-job confirmation cache so each warning prompts only once."""
 
-    def __init__(self, callback: Callable[[str, str], bool]) -> None:
+    def __init__(
+        self,
+        callback: Callable[[str, str], bool],
+        choice_callback: Optional[Callable[[str, str, List[str]], int]] = None,
+    ) -> None:
         self._cb = callback
+        self._choice_cb = choice_callback
         self._lock = threading.Lock()
         self._cache: Dict[str, bool] = {}
+        self._choice_cache: Dict[str, int] = {}
 
     def ask(self, key: str, title: str, message: str) -> bool:
         with self._lock:
@@ -4673,6 +4694,16 @@ class _ConfirmGate:
                 return self._cache[key]
             ans = bool(self._cb(title, message))
             self._cache[key] = ans
+            return ans
+
+    def ask_choice(self, key: str, title: str, message: str, options: List[str]) -> int:
+        with self._lock:
+            if key in self._choice_cache:
+                return self._choice_cache[key]
+            if self._choice_cb is None:
+                return -1
+            ans = int(self._choice_cb(title, message, options))
+            self._choice_cache[key] = ans
             return ans
 
 
@@ -5212,12 +5243,19 @@ def _prepare_ppk_inputs(
             )
         elif base_ant_chk["status"] == "no_atx":
             emit("⚠ VAROITUS: Antennikalibrointitiedostoa (.atx) ei löydy! Tukiaseman PCO/PCV jää pois.")
-        if "l5" in freq_opt.lower() and base_ant_chk["status"] in ("exact", "radome_fallback") and not base_ant_chk.get("has_g05", True):
-            emit(
-                f"⚠ VAROITUS: Tukiaseman antennilta '{base_ant_chk['matched']}' puuttuu G05 (L5/E5a) -kalibrointi "
-                f"tiedostosta {pathlib.Path(atx_path).name}! Tilassa {freq_opt} tämä voi aiheuttaa 10–20 cm korkeusvirheen "
-                f"(suositus: käytä l1+l2 tai valitse tukiasema, jolla on G05-kalibrointi)."
-            )
+        l5_missing_items: List[str] = []
+        l5_missing_keys: List[str] = []
+        if "l5" in freq_opt.lower() and base_ant_chk["status"] in ("exact", "radome_fallback"):
+            miss_b = base_ant_chk.get("missing_l5") or ([] if base_ant_chk.get("has_g05", True) else ["G05"])
+            if miss_b:
+                m_str = "/".join(miss_b)
+                emit(
+                    f"⚠ VAROITUS: Tukiaseman antennilta '{base_ant_chk['matched']}' puuttuu {m_str} (L5/E5a) -kalibrointi "
+                    f"tiedostosta {pathlib.Path(atx_path).name}! IF_125-vaihe kytketään automaattisesti pois tälle kaistalle "
+                    f"(turvallinen palautus IF_12 + 3f MW -tilaan tai vaihto l1+l2)."
+                )
+                l5_missing_items.append(f"• Tukiasema ({base_obs.name}): {base_ant_chk['matched']} — puuttuu {m_str}")
+                l5_missing_keys.append(f"B:{base_ant_chk['matched']}:{m_str}")
 
         rov_ant_chk = check_antenna_in_atx(rover_ant_type, atx_path)
         if rov_ant_chk["status"] == "missing":
@@ -5229,11 +5267,43 @@ def _prepare_ppk_inputs(
                 f"⚠ HUOM: Roverin antennikupua '{rov_ant_chk['ant']}' ei löydy .atx-tiedostosta -> "
                 f"käytetään mallia '{rov_ant_chk['matched']}'."
             )
-        if "l5" in freq_opt.lower() and rov_ant_chk["status"] in ("exact", "radome_fallback") and not rov_ant_chk.get("has_g05", True):
-            emit(
-                f"⚠ VAROITUS: Roverin antennilta '{rov_ant_chk['matched']}' puuttuu G05 (L5/E5a) -kalibrointi! "
-                f"Tilassa {freq_opt} tämä voi aiheuttaa merkittävän korkeusvirheen (käytä l1+l2)."
+        if "l5" in freq_opt.lower() and rov_ant_chk["status"] in ("exact", "radome_fallback"):
+            miss_r = rov_ant_chk.get("missing_l5") or ([] if rov_ant_chk.get("has_g05", True) else ["G05"])
+            if miss_r:
+                m_str = "/".join(miss_r)
+                emit(
+                    f"⚠ VAROITUS: Roverin antennilta '{rov_ant_chk['matched']}' puuttuu {m_str} (L5/E5a) -kalibrointi! "
+                    f"IF_125-vaihe kytketään automaattisesti pois tälle kaistalle."
+                )
+                l5_missing_items.append(f"• Rover ({rover_obs.name}): {rov_ant_chk['matched']} — puuttuu {m_str}")
+                l5_missing_keys.append(f"R:{rov_ant_chk['matched']}:{m_str}")
+
+        if l5_missing_items and confirm_gate is not None and not params.get("_suppress_l5_prompt"):
+            atx_lbl = pathlib.Path(atx_path).name if atx_path else ".atx"
+            dlg_msg = (
+                f"Valittu taajuustila on {freq_opt}, mutta L5/E5a-antennikalibrointia ei löytynyt "
+                f"tiedostosta {atx_lbl}:\n\n"
+                + "\n".join(l5_missing_items)
+                + "\n\nIlman G05/E05-kalibrointia suora L5-vaiheratkaisu (IF_125/IF_15) voi aiheuttaa "
+                "10–16 cm korkeusvirheen.\n\nMiten haluat toimia?"
             )
+            choice = confirm_gate.ask_choice(
+                "missing_l5:" + "|".join(sorted(l5_missing_keys)),
+                "L5/E5a-antennikalibrointi puuttuu",
+                dlg_msg,
+                [
+                    "Vaihda tilaan l1+l2 (suositus)",
+                    "Jatka ilman IF_125 (IF_12 + 3f MW)",
+                    "Peruuta",
+                ],
+            )
+            if choice == 0:
+                freq_opt = "l1+l2"
+                emit("→ Käyttäjän valinta: vaihdettiin turvallisesti tilaan l1+l2.")
+            elif choice == 1:
+                emit("→ Käyttäjän valinta: jatketaan tilassa l1+l2+l5 ilman IF_125-vaihetta (IF_12 + 3f MW/EWL/GFIF).")
+            else:
+                raise _UserCancelledError("Laskenta peruutettiin: L5/E5a-antennikalibrointi puuttuu.")
 
     frame_transform: Optional[Dict[str, Any]] = None
     auto_frame = bool(params.get("auto_frame", True))
@@ -8448,13 +8518,14 @@ class _FnThread(QThread):
     cancelled = pyqtSignal(str)
     logged = pyqtSignal(str)
     confirm_requested = pyqtSignal(str, str, object)
+    choice_requested = pyqtSignal(str, str, object, object)
 
     def __init__(self, fn: Callable[..., Any], pass_log: bool = False, pass_confirm: bool = False) -> None:
         super().__init__()
         self._fn = fn
         self._pass_log = pass_log
         self._pass_confirm = pass_confirm
-        self._confirm_gate = _ConfirmGate(self._ask_confirm) if pass_confirm else None
+        self._confirm_gate = _ConfirmGate(self._ask_confirm, self._ask_choice) if pass_confirm else None
 
     def _ask_confirm(self, title: str, msg: str) -> bool:
         ev = threading.Event()
@@ -8462,6 +8533,13 @@ class _FnThread(QThread):
         self.confirm_requested.emit(title, msg, box)
         ev.wait()
         return bool(box[0])
+
+    def _ask_choice(self, title: str, msg: str, options: List[str]) -> int:
+        ev = threading.Event()
+        box: List[Any] = [-1, ev]
+        self.choice_requested.emit(title, msg, options, box)
+        ev.wait()
+        return int(box[0])
 
     def run(self) -> None:
         try:
@@ -11730,6 +11808,36 @@ class PpkStudioWindow(QMainWindow):
         finally:
             res_box[1].set()
 
+    def _on_choice_requested(self, title: str, msg: str, options_obj: object, box: object) -> None:
+        """Display a modal multi-option warning dialog on the main GUI thread."""
+        res_box: List[Any] = box  # type: ignore[assignment]
+        options: List[str] = list(options_obj)  # type: ignore[arg-type]
+        try:
+            mb = QMessageBox(self)
+            mb.setIcon(QMessageBox.Icon.Warning)
+            mb.setWindowTitle(title)
+            mb.setText(msg)
+            buttons = []
+            for idx, lbl in enumerate(options):
+                role = (
+                    QMessageBox.ButtonRole.AcceptRole
+                    if idx == 0
+                    else QMessageBox.ButtonRole.RejectRole
+                    if idx == len(options) - 1
+                    else QMessageBox.ButtonRole.ActionRole
+                )
+                buttons.append(mb.addButton(lbl, role))
+            if buttons:
+                mb.setDefaultButton(buttons[0])
+                mb.setEscapeButton(buttons[-1])
+            mb.exec()
+            clicked = mb.clickedButton()
+            res_box[0] = buttons.index(clicked) if clicked in buttons else -1
+        except Exception:
+            res_box[0] = -1
+        finally:
+            res_box[1].set()
+
     def _run_bg(
         self,
         fn: Callable[..., Any],
@@ -11750,6 +11858,7 @@ class PpkStudioWindow(QMainWindow):
             thread.logged.connect(on_log)
         if pass_confirm:
             thread.confirm_requested.connect(self._on_confirm_requested, Qt.ConnectionType.QueuedConnection)
+            thread.choice_requested.connect(self._on_choice_requested, Qt.ConnectionType.QueuedConnection)
         thread.succeeded.connect(lambda res: (cleanup(), on_ok(res)))
         thread.cancelled.connect(
             lambda msg: (cleanup(), on_cancel(msg) if on_cancel is not None else on_err(msg))
@@ -13828,7 +13937,7 @@ class PpkStudioWindow(QMainWindow):
         elif sys.platform == "darwin":
             subprocess.Popen(["open", target])
         else:
-            subprocess.Popen(["xdg-open", target])
+            subprocess.Popen(["xdg-open", target], env=_ORIG_LINUX_ENV)
 
     def closeEvent(self, event: Any) -> None:
         self._save_ui_to_config()
@@ -13840,6 +13949,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="GNSS PPK Studio (Desktop)")
     parser.parse_args()
     WORK_DIR.mkdir(parents=True, exist_ok=True)
+    if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True)
     app = QApplication(sys.argv)
     app.setStyleSheet(QSS)
     win = PpkStudioWindow()
