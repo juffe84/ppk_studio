@@ -1,0 +1,188 @@
+diff --git a/src/pntpos.c b/src/pntpos.c
+--- a/src/pntpos.c
++++ b/src/pntpos.c
+@@ -106,33 +106,43 @@
+     }
+     return 1;
+ }
++/* True when BDS IFLC lacks B3I (nf>=4) and B2I/B2b, leaving only B1I+B2a
++ * whose TGD_B2a is absent from RINEX 3.04 broadcast nav -> use B1I+BRDC. */
++static int bds_iflc_fallback_l1(const obsd_t *obs, const prcopt_t *opt)
++{
++    if (opt->ionoopt!=IONOOPT_IFLC||satsys(obs->sat,NULL)!=SYS_CMP) return 0;
++    if (opt->nf>=4&&obs->code[0]==CODE_L2I&&obs->P[3]!=0.0) return 0;
++    if (obs->P[1]!=0.0) return 0;
++    return obs->P[2]!=0.0;
++}
+ /* iono-free or "pseudo iono-free" pseudorange with code bias correction -----*/
+ static double prange(const obsd_t *obs, const nav_t *nav, const prcopt_t *opt,
+                      double *var)
+ {
+     double P1,P2,gamma,b1,b2;
+-    int sat,sys,f2;
++    int sat,sys,f2,use_iflc;
+ 
+     sat=obs->sat;
+     sys=satsys(sat,NULL);
+     P1=obs->P[0];
+     f2=seliflc(opt->nf,satsys(obs->sat,NULL));
+-    if (opt->ionoopt==IONOOPT_IFLC&&sys==SYS_CMP) {
++    use_iflc=(opt->ionoopt==IONOOPT_IFLC)&&!bds_iflc_fallback_l1(obs,opt);
++    if (use_iflc&&sys==SYS_CMP) {
+         if      (opt->nf>=4&&obs->code[0]==CODE_L2I&&obs->P[3]!=0.0) f2=3; /* B1I/B3I (TGD_B3I=0) */
+         else if (obs->P[1]!=0.0)                                     f2=1; /* B1I/B2I or B2b */
+     }
+     P2=obs->P[f2];
+     *var=0.0;
+     
+-    if (P1==0.0||(opt->ionoopt==IONOOPT_IFLC&&P2==0.0)) return 0.0;
++    if (P1==0.0||(use_iflc&&P2==0.0)) return 0.0;
+     P1-=code2bias(nav,sys,sat,obs->code[0],0);  /* L1 differential code bias */
+-    if (sys!=SYS_GAL||f2!=1) { /* skip GAL P2 code bias for now to match previous version */
++    if (use_iflc&&(sys!=SYS_GAL||f2!=1)) { /* skip GAL P2 code bias for now to match previous version */
+         P2-=code2bias(nav,sys,sat,obs->code[f2],0); /* L2 or L5 differential code bias */
+     }
+     trace(5,"sys=%d sat=%d frq=%d, P: %.3f->%.3f, dt=%.3f\n",sys,obs->sat,0,obs->P[0],P1,(P1-obs->P[0])/(1E-9*CLIGHT));
+     trace(5,"sys=%d sat=%d frq=%d, P: %.3f->%.3f, dt=%.3f\n",sys,obs->sat,f2,obs->P[f2],P2,(P2-obs->P[f2])/(1E-9*CLIGHT));
+ 
+-    if (opt->ionoopt==IONOOPT_IFLC) { /* dual-frequency */
++    if (use_iflc) { /* dual-frequency */
+         
+         if (sys==SYS_GPS||sys==SYS_QZS) { /* L1-L2 or L1-L5 */
+             gamma=f2==1?SQR(FREQL1/FREQL2):SQR(FREQL1/FREQL5);
+@@ -322,8 +332,9 @@
+             /* test SNR mask */
+             if (!snrmask(obs+i,azel+i*2,opt)) continue;
+         
+-            /* ionospheric correction */
+-            if (!ionocorr(time,nav,sat,pos,azel+i*2,opt->ionoopt,&dion,&vion)) {
++            /* ionospheric correction (use BRDC when BDS B1I/B2a falls back to B1I) */
++            int iono_sat=bds_iflc_fallback_l1(obs+i,opt)?IONOOPT_BRDC:opt->ionoopt;
++            if (!ionocorr(time,nav,sat,pos,azel+i*2,iono_sat,&dion,&vion)) {
+                 continue;
+             }
+             if ((freq=sat2freq(sat,obs[i].code[0],nav))==0.0) continue;
+diff --git a/src/rtkpos.c b/src/rtkpos.c
+--- a/src/rtkpos.c
++++ b/src/rtkpos.c
+@@ -1000,21 +1000,28 @@
+     if (fk<=0.0||fkb<=0.0||fabs(fk-fkb)>=1.0||fabs(fk-f1)<1.0||fabs(fk-f1b)<1.0) return 0;
+     return 1;
+ }
+-static int mw3_has_l5_cal(const pcv_t *pcvr, int sys)
++static int mw3_has_l5_cal(const pcv_t *pcvr, int sys, int f2, int faux)
+ {
+-    /* rtkcmn.c loads receiver ANTEX PCO/NOAZI only for GPS and Galileo. */
++    /* rtkcmn.c loads receiver ANTEX PCO/NOAZI for GPS, Galileo, and BeiDou. */
+     if (sys==SYS_GAL) return (pcvr->has_gal[2]&1)?1:0;
+     if (sys==SYS_GPS) return (pcvr->off[2][0]!=0.0||pcvr->off[2][1]!=0.0||pcvr->off[2][2]!=0.0)?1:0;
++    if (sys==SYS_CMP) {
++        return (f2>0&&f2<NFREQ&&faux>0&&faux<NFREQ&&
++                (pcvr->has_bds[0]&1)&&(pcvr->has_bds[f2]&1)&&(pcvr->has_bds[faux]&1))?1:0;
++    }
+     return 0;
+ }
++static int mw3_if125_coeffs(double f1, double f2, double f3, double a[3],
++                            double *lam_nl, double *alpha_wl, double *alpha_ewl);
+ /* Analytical IFLC noise variance ratio relative to varerr()'s SQR(3.0)=9.0
+- * for BeiDou (B1I/B3I=1.383, B1I/B2b=0.933, B1I/B2a=0.787); GPS/GAL keep their
+- * baseline factors (1.0 for IF_12, 0.72 for IF_125) bit-for-bit unchanged. */
++ * for BeiDou (B1I/B3I=1.383, B1I/B2b=0.933, B1I/B2a=0.787,
++ * B1I/B3I/B2a=0.786, B1I/B3I/B2b=0.912); GPS/GAL keep their baseline factors
++ * (1.0 for IF_12, 0.72 for IF_125) bit-for-bit unchanged. */
+ static double mw3_iflc_var_scale(const prcopt_t *opt, const rtk_t *rtk, int sat,
+                                  const nav_t *nav, const obsd_t *obs)
+ {
+-    int s=sat-1,f2;
+-    double f1,fr2,C1,C2,sc;
++    int s=sat-1,f2,faux;
++    double f1,fr2,fr3,C1,C2,a[3],sc;
+     if (s<0||s>=MAXSAT||opt->ionoopt!=IONOOPT_IFLC) return 1.0;
+     if (rtk->ssat[s].sys!=SYS_CMP) {
+         return (opt->nf>=3&&g_mw3.if125_ep[s])?0.72:1.0;
+@@ -1023,9 +1030,19 @@
+     f1=sat2freq(sat,obs->code[0],nav);
+     fr2=sat2freq(sat,obs->code[f2],nav);
+     if (f1<=0.0||fr2<=0.0||fabs(f1-fr2)<1.0) return 1.0;
+-    C1=SQR(f1)/(SQR(f1)-SQR(fr2));
+-    C2=-SQR(fr2)/(SQR(f1)-SQR(fr2));
+-    sc=(C1*C1+C2*C2)/9.0;
++    if (opt->nf>=3&&g_mw3.if125_ep[s]) {
++        faux=iflc_sat_faux(opt,sat);
++        fr3=faux>0?sat2freq(sat,obs->code[faux],nav):0.0;
++        if (faux>0&&fr3>0.0&&mw3_if125_coeffs(f1,fr2,fr3,a,NULL,NULL,NULL))
++            sc=(a[0]*a[0]+a[1]*a[1]+a[2]*a[2])/9.0;
++        else
++            sc=0.79;
++    }
++    else {
++        C1=SQR(f1)/(SQR(f1)-SQR(fr2));
++        C2=-SQR(fr2)/(SQR(f1)-SQR(fr2));
++        sc=(C1*C1+C2*C2)/9.0;
++    }
+     if (!isfinite(sc)||sc<0.5) sc=0.5;
+     if (sc>2.5) sc=2.5;
+     return sc;
+@@ -1136,8 +1153,8 @@
+             g_mw3.if_faux_ep[s]=(uint8_t)faux;
+         }
+         if (!opt->posopt[1]||g_mw3.if_mode[s]!=0||faux<=0) continue;
+-        if (sys!=SYS_GPS&&sys!=SYS_GAL) continue;
+-        if (!mw3_has_l5_cal(&opt->pcvr[0],sys)||!mw3_has_l5_cal(&opt->pcvr[1],sys)) continue;
++        if (sys!=SYS_GPS&&sys!=SYS_GAL&&sys!=SYS_CMP) continue;
++        if (!mw3_has_l5_cal(&opt->pcvr[0],sys,f2,faux)||!mw3_has_l5_cal(&opt->pcvr[1],sys,f2,faux)) continue;
+         if (obs[i].L[0]==0.0||obs[i].L[f2]==0.0||obs[i].L[faux]==0.0||
+             obs[j].L[0]==0.0||obs[j].L[f2]==0.0||obs[j].L[faux]==0.0||
+             obs[i].P[0]==0.0||obs[i].P[f2]==0.0||obs[i].P[faux]==0.0||
+@@ -2203,7 +2220,7 @@
+     double bl,dr[3],posu[3],posr[3],didxi=0.0,didxj=0.0,*im;
+     double *tropr,*tropu,*dtdxr,*dtdxu,*Ri,*Rj,freqi,freqj,*Hi=NULL,df;
+     double refvar,minvar;
+-    int i,j,k,m,f,nv=0,nb[NFREQ*NSYS*2+2]={0},b=0,sysi,sysj,nf=NF(opt);
++    int i,j,k,m,f,nv=0,nb[NFREQ*NSYS*2+16]={0},b=0,sysi,sysj,nf=NF(opt);
+     int frq,code;
+ 
+     trace(3,"ddres   : dt=%.4f ns=%d\n",dt,ns);
+@@ -2235,13 +2252,16 @@
+     /* step through sat systems: m=0:gps/sbs,1:glo,2:gal,3:bds 4:qzs 5:irn*/
+     for (m=0;m<6;m++) {
+ 
+-        /* step through phases/codes; under IFLC with >=3 freqs, keep IF_125/IF_12 and BDS f2 groups disjoint */
++        /* step through phases/codes; under IFLC with >=3 freqs, keep IF_125/IF_12 and BDS (f2, faux) groups disjoint */
+         for (f=opt->mode>PMODE_DGPS?0:nf;f<nf*2;f++)
+         for (int ifm=0,nim=(opt->ionoopt==IONOOPT_IFLC&&opt->nf>=3)?2:1;ifm<nim;ifm++)
+-        for (int fg=0,nfg=(m==3&&opt->ionoopt==IONOOPT_IFLC&&opt->nf>=3&&ifm==1)?3:1;fg<nfg;fg++) {
++        for (int fg=0,nfg=(m==3&&opt->ionoopt==IONOOPT_IFLC&&opt->nf>=3)?3:1;fg<nfg;fg++)
++        for (int ag=0,nag=(m==3&&opt->ionoopt==IONOOPT_IFLC&&opt->nf>=3&&ifm==0)?2:1;ag<nag;ag++) {
+             static const int bds_f2_grps[3]={3,1,2};
++            static const int bds_aux_grps[2]={2,1};
+             int want_125=(ifm==0)?1:0;
+             int want_f2=(nfg==3)?bds_f2_grps[fg]:0;
++            int want_faux=(nag==2)?bds_aux_grps[ag]:0;
+             frq=f%nf;code=f<nf?0:1;
+ 
+             /* first choose minimum variance satellite without a slip */
+@@ -2252,6 +2272,7 @@
+                 if (!test_sys(sysj,m) || sysj==SYS_SBS) continue;
+                 if (nim==2&&(g_mw3.if125_ep[sat[j]-1]?1:0)!=want_125) continue;
+                 if (want_f2>0&&iflc_sat_f2(opt,sat[j])!=want_f2) continue;
++                if (want_faux>0&&iflc_sat_faux(opt,sat[j])!=want_faux) continue;
+                 if (!validobs(iu[j],ir[j],f,nf,y)) continue;
+                 if (rtk->ssat[sat[j]-1].slip[frq]&LLI_SLIP) continue;
+                 if (rtk->ssat[sat[j]-1].lock[frq]<0) continue;
+@@ -2275,6 +2296,7 @@
+                     if (!test_sys(sysj,m)||sysj==SYS_SBS) continue;
+                     if (nim==2&&(g_mw3.if125_ep[sat[j]-1]?1:0)!=want_125) continue;
+                     if (want_f2>0&&iflc_sat_f2(opt,sat[j])!=want_f2) continue;
++                    if (want_faux>0&&iflc_sat_faux(opt,sat[j])!=want_faux) continue;
+                     if (!validobs(iu[j],ir[j],f,nf,y)) continue;
+             
+                     refvar=varerr(sat[j],sysj,azel[1+iu[j]*2],azel[1+ir[j]*2],
+@@ -2300,6 +2322,7 @@
+                 if (!test_sys(sysj,m)) continue;
+                 if (nim==2&&(g_mw3.if125_ep[sat[j]-1]?1:0)!=want_125) continue;
+                 if (want_f2>0&&iflc_sat_f2(opt,sat[j])!=want_f2) continue;
++                if (want_faux>0&&iflc_sat_faux(opt,sat[j])!=want_faux) continue;
+                 if (!validobs(iu[j],ir[j],f,nf,y)) continue;
+ 
+                 if (H) {

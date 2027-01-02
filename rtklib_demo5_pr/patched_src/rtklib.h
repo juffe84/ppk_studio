@@ -635,6 +635,9 @@ typedef struct {        /* antenna parameter type */
     double off_gal[NFREQ][ 3]; /* Galileo receiver PCO e/n/u (m) */
     double var_gal[NFREQ][19]; /* Galileo receiver PCV (m) */
     uint8_t has_gal[NFREQ];    /* bit0: off_gal valid, bit1: var_gal valid */
+    double off_bds[NFREQ][3];  /* BDS receiver phase center offset e/n/u (m) */
+    double var_bds[NFREQ][19]; /* BDS receiver phase center variations (m) */
+    uint8_t has_bds[NFREQ];    /* bit0: off_bds valid, bit1: var_bds valid */
 } pcv_t;
 
 typedef struct {        /* antenna parameters type */

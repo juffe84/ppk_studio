@@ -249,8 +249,64 @@ Fixes applied after independent review of patches `01`–`07` and `ppk_studio.py
 | 799.3 | -0.0043 | -0.0102 | +0.0010 | 100.00% |
 | 1037.4 | +0.0010 | -0.0062 | -0.0036 | 100.00% |
 
+---
+
+## Patch 9: BeiDou `B1I/B3I`, `B1I/B2a`, `MW3`, and `C01/C02/C05/C06/C07` ANTEX (`09_bds_iflc_b3i_b2a.patch`)
+
+**Modified files:** `src/rtklib.h`, `src/rtkcmn.c`, `src/rtkpos.c`
+
+### Fixes
+- **Dynamic per-satellite BeiDou IFLC pair (`iflc_sat_f2` / `iflc_sat_faux`):** prefers `B1I/B3I` (`C2I/C6I`, slot 3) when `opt->nf >= 4` (official MGEX clock pair, identical tracking code across both BDS-2 and BDS-3 and receivers lacking `C7D` B2b such as `VAA2`, `PIES`, `KRIK`), falling back to `B2I/B2b` (slot 1) then `B2a` (slot 2) when `opt->nf == 3`. Also selects `faux` (`B2a` > `B2I/B2b`) for 3-freq `MW3`/`EWL`/`GFIF`, splits `ddres`/`ddidx`/`holdamb`/`udbias` offsets cleanly by `(if_f2, if_faux)`, fixes `detslp_gf` to ignore unused bands (e.g., `E6` when `nf=4`), fixes `zdres_sat` `dant_if` indexing (`dant[f2]`, `dant[faux]`), and fixes the latent recursion in `iflc_f2`.
+- **BeiDou receiver & satellite ANTEX (`readantex`, `antmodel_sys`):** adds `off_bds` / `var_bds` / `has_bds` to `pcv_t` and maps `C02→slot 0`, `C07→slot 1`, `C05→slot 2`, `C06→slot 3`, `C01→slot 4`, `C08→slot 5` (matching `code2freq_BDS`). Previously `C06` (`B3I`) had `dant[3]=0`, producing a `+205 mm` height bias on `B1I/B3I`; fallback for `B3I` now uses `G02` (`1227.6 MHz`) instead of `0`.
+- **Restricts `IF_125` to `SYS_GPS` and `SYS_GAL`** in `mw3_has_l5_cal()` (preventing `SYS_CMP` from borrowing GPS `G05` calibration flags while keeping full `MW3`/`EWL`/`GFIF` active for BeiDou).
+
+
 - **Total spread (min–max):** dE `0.0073 m` · dN `0.0102 m` · dH `0.0200 m`
 - **Std. deviation:** dE `0.0022 m` · dN `0.0027 m` · dH `0.0067 m`
+
+---
+
+## Patch 10: BeiDou SPP Clock Fix, Analytical `BDS` IFLC Variance Scaling & MW Hub Tie-Break (`10_bds_spp_and_quality_gating.patch`)
+
+**Modified files:** `src/pntpos.c`, `src/rtkpos.c`
+
+### Root Cause & Fixes
+1. **`src/pntpos.c` — relative-mode SPP clock mismatch & `SYS_CMP` `prange()` frequency bug:**
+   - Upstream `pntpos()` switched `opt_.ionoopt = IONOOPT_BRDC` in relative modes while leaving `opt_.sateph = EPHOPT_PREC`, mixing `BRDC` `TGD_B1I` single-frequency pseudoranges with MGEX `SP3` clocks. On 2026-12-31 (`MRAI`, `SHA0MGXRAP.SP3`), this produced **65.8 m** median SPP error on `C` and **25.2 m** on `G,E,C` (`2.22 m` on `G,E`), causing `udpos()` + `pos2-rejphase=2` in kinematic mode to reject valid `G`, `E`, and `C` observations every epoch. Relative modes (`PMODE_DGPS..PMODE_MOVEB`, `PPP` untouched) now use `EPHOPT_BRDC` when `nav->n > 0` (`C`: `1.24 m`, `G,E,C`: `1.27 m`, `G,E`: `1.49 m`).
+   - Standalone `prange()` for `SYS_CMP` under `IONOOPT_IFLC` previously hardcoded `FREQ2_CMP` (`B2b`) even when `seliflc()` returned slot `2` (`B2a`, `1176.45 MHz`). It now prefers `B1I/B3I` (`f2=3`, `TGD_B3I=0`) when `nf >= 4`, else `B1I/B2I/B2b` (`f2=1`, `TGD2`), and always computes `gamma` from `sat2freq()` (`C`: `44.5 → 2.13 m`, `G,E,C`: `16.6 → 1.20 m`).
+2. **`src/rtkpos.c` — exact BeiDou `IFLC` variance scaling (`mw3_iflc_var_scale()`):**
+   - Scales `Ri/Rj` in `ddres()` analytically relative to `varerr()`'s `SQR(3.0)=9.0` for `SYS_CMP` (`B1I/B3I`: `1.383`, `B1I/B2b`: `0.933`, `B1I/B2a`: `0.787`), leaving `GPS`/`GAL` `IF_12` (`1.0`) and `IF_125` (`0.72`) bit-for-bit unchanged.
+3. **`src/rtkpos.c` — `mw_pair_margin()` hub tie-break in `ddidx()`:**
+   - Breaks equal pair-count ties by `sum(0.5 - (frac + 3*sqrt(va+vb))) + 0.01*el_deg` with zero extra rejections.
+
+### Ablation Summary (2026-12-31, 24 h, `-ti 30`, `pos2-rejphase=2`)
+- **Effect of `pntpos.c` fix alone (`base`, calibrated `MRAI` 4-sta `G,E,C` kinematic):** `FIX` jumped from `84.7–89.0%` (`max3 = 42.6 cm`, `>10 cm: 218`) to `98.68–99.93%` (`max3 = 8.2 cm`, **`>10 cm: 0`**), outperforming `G,E` (`95.16–97.42%`, `>10 cm: 6`) on every station.
+- **PAR layer ablation on top of fixed `pntpos.c`:**
+  - *Kept:* `BDS` `IFLC` variance scaling (`>5 cm`: `MRAI 232→211`, `VAA_MSM7 476→426`, `>10 cm` unchanged) and `mw_pair_margin()` hub tie-break (`VAA_MSM7 >10 cm: 16→4 (-75%)`, `max3: 25.1→10.5 cm`, `MKOR >10 cm: 12→0`).
+  - *Pruned:* `χ²_{nb,0.999}` gate (rejected good long-baseline fixes: `-3.1%` static, `-5.1%` kin, `>10 cm` rose `2→11` / `8→13`), bootstrap PAR (tripled `VAA_MSM7 MKOR >10 cm`: `12→36`), `G+E→+C` conditional fallback (redundant after `pntpos.c`, added a `14.7 cm` fix on `VAA_MSM7 VAA2`), `SNR >= 30 dB-Hz` gate (zero effect), and `GAL IF_125 0.72→0.699` (caused `MRAI-KRIK G,E kin >10 cm: 1→15`).
+
+---
+
+## Patch 11: BeiDou `IF_125` & `B1I/B2a` Standalone SPP Fallback (`11_bds_if125_and_b2a_spp.patch`)
+
+**Modified files:** `src/pntpos.c`, `src/rtkpos.c`
+
+### Changes
+1. **BeiDou triple-frequency `IF_125` (`B1I/B3I/B2a` / `B1I/B3I/B2b`):**
+   - Extends `mw3_has_l5_cal()` / `mw3_prepare_if125()` to accept `SYS_CMP` when both rover and base antennas carry exact receiver ANTEX calibration for all three bands (`has_bds[0]`, `has_bds[f2]`, `has_bds[faux]`). Uncalibrated antennas (e.g., `GPPNULLANTENNA`) remain safely on fallback.
+   - Computes exact analytical `IF_125` variance scaling in `mw3_iflc_var_scale()` for `SYS_CMP` (`B1I/B3I/B2a`: `0.786` vs `B1I/B3I` `1.383`, `-43%` variance; `B1I/B3I/B2b`: `0.912`, `-34%`). Keeps `GPS`/`GAL` factors bit-for-bit unchanged.
+   - Splits `ddres()` by `(if_mode, f2, faux)` for `SYS_CMP` so distinct triple-frequency combinations never mix in double differences, and widens `nb[]` from `NFREQ*NSYS*2+2` to `+16`.
+2. **`B1I/B2a` standalone `dual-freq` SPP fallback (`bds_iflc_fallback_l1()` in `src/pntpos.c`):**
+   - When `SYS_CMP` under `IONOOPT_IFLC` lacks both `B3I` (`nf >= 4`) and `B2I/B2b` (leaving only `B1I+B2a`, whose `TGD_B2a` is absent from RINEX 3.04 `BRDC`), falls back cleanly to single-frequency `B1I - TGD1` with `IONOOPT_BRDC` Klobuchar iono correction (`16.97 m → 1.30 m` median on synthetic `B1I/B2a`-only test).
+
+### Verification (2026-12-31, 24 h, `-ti 30`, `pos2-rejphase=2`)
+- **Calibrated `MRAI` 4-sta `G,E,C` kinematic (`p10 → p11`):**
+  - `VAA2`: `FIX 97.67→99.86%`, `stdH 15.00→13.76 mm`, `rms3 1.83→1.70 cm`, `>5 cm: 13→6`, `>10 cm: 0`
+  - `MKOR`: `rp10 10.6→18.3`, `stdH 14.12→13.20 mm`, `rms3 1.75→1.63 cm`, `>5 cm: 34→19`, `>10 cm: 0`
+  - `PIES`: `stdH 14.31→13.36 mm`, `rms3 1.85→1.75 cm`, `max3 7.6→5.5 cm`, `>5 cm: 10→2`, `>10 cm: 0`
+  - `KRIK`: `rmed 9.6→15.2`, `stdH 17.79→17.52 mm`, `rms3 2.43→2.33 cm`, `>5 cm: 190→188`, `>10 cm: 0`
+- **Calibrated `MRAI` `static`:** `MKOR C-only`: `rmed 74.2→118.2`, `stdH 1.72→1.24 mm`, `max3 2.0→1.0 cm`; `VAA2 C-only`: `rmed 34.3→48.9`, `dh -7.3→-8.5 mm` (`Δ = -1.2 mm`).
+- **Bit-for-bit unchanged safety checks:** `VAA_MSM7` (`GPPNULLANTENNA`) `MKOR/VAA2/KRIK` and `MRAI-VAA2 G,E kin`.
 
 ---
 
@@ -263,7 +319,7 @@ cd RTKLIB
 # Apply either combined:
 git apply /path/to/ppk_studio/rtklib_demo5_pr/all_rtklib_changes.patch
 
-# Or individually as seven separate PRs (apply in order):
+# Or individually as eleven separate PRs (apply in order):
 git apply /path/to/ppk_studio/rtklib_demo5_pr/01_mw_iflc_ar.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/02_vmf3_v3gr_tropo.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/03_galileo_rec_antex.patch
@@ -272,8 +328,12 @@ git apply /path/to/ppk_studio/rtklib_demo5_pr/05_orbex_attitude.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/06_fix_consistency.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/07_ar_leave_out.patch
 git apply /path/to/ppk_studio/rtklib_demo5_pr/08_mw_triple_freq.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/09_bds_iflc_b3i_b2a.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/10_bds_spp_and_quality_gating.patch
+git apply /path/to/ppk_studio/rtklib_demo5_pr/11_bds_if125_and_b2a_spp.patch
 
-# Build rnx2rtkp
+# Build rnx2rtkp (unified NFREQ=6 across Linux, macOS, and Windows)
+sed -i.bak 's/-DNFREQ=4/-DNFREQ=6/g' app/consapp/*/gcc/makefile
 cd app/consapp/rnx2rtkp/gcc
 make LDLIBS="-lm -lpthread" -j4
 ```

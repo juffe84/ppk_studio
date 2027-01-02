@@ -1,0 +1,179 @@
+diff --git a/src/pntpos.c b/src/pntpos.c
+--- a/src/pntpos.c
++++ b/src/pntpos.c
+@@ -117,6 +117,10 @@
+     sys=satsys(sat,NULL);
+     P1=obs->P[0];
+     f2=seliflc(opt->nf,satsys(obs->sat,NULL));
++    if (opt->ionoopt==IONOOPT_IFLC&&sys==SYS_CMP) {
++        if      (opt->nf>=4&&obs->code[0]==CODE_L2I&&obs->P[3]!=0.0) f2=3; /* B1I/B3I (TGD_B3I=0) */
++        else if (obs->P[1]!=0.0)                                     f2=1; /* B1I/B2I or B2b */
++    }
+     P2=obs->P[f2];
+     *var=0.0;
+     
+@@ -145,12 +149,16 @@
+             }
+             return (P2-gamma*P1)/(1.0-gamma);
+         }
+-        else if (sys==SYS_CMP) { /* B1-B2 */
+-            gamma=SQR(((obs->code[0]==CODE_L2I)?FREQ1_CMP:FREQL1)/FREQ2_CMP);
+-            if      (obs->code[0]==CODE_L2I) b1=gettgd(sat,nav,0); /* TGD_B1I */
++        else if (sys==SYS_CMP) { /* B1-B3I / B1-B2I / B1-B2a using actual signal frequencies */
++            double f1_hz=sat2freq(sat,obs->code[0],nav);
++            double f2_hz=sat2freq(sat,obs->code[f2],nav);
++            if (f1_hz<=0.0||f2_hz<=0.0||fabs(f1_hz-f2_hz)<1.0) return 0.0;
++            gamma=SQR(f1_hz/f2_hz);
++            if      (obs->code[0]==CODE_L2I) b1=gettgd(sat,nav,0); /* TGD_B1I (wrt B3I) */
+             else if (obs->code[0]==CODE_L1P) b1=gettgd(sat,nav,2); /* TGD_B1Cp */
+             else b1=gettgd(sat,nav,2)+gettgd(sat,nav,4); /* TGD_B1Cp+ISC_B1Cd */
+-            b2=gettgd(sat,nav,1); /* TGD_B2I/B2bI (m) */
++            /* B3I is the BDS clock reference (TGD=0); only B2I/B2b maps to tgd[1] (TGD2). */
++            b2=(f2==1)?gettgd(sat,nav,1):0.0;
+             return ((P2-gamma*P1)-(b2-gamma*b1))/(1.0-gamma);
+         }
+         else if (sys==SYS_IRN) { /* L5-S */
+@@ -678,6 +686,12 @@
+     if (opt_.mode!=PMODE_SINGLE) { /* for precise positioning */
+         opt_.ionoopt=IONOOPT_BRDC;
+         opt_.tropopt=TROPOPT_SAAS;
++        /* Avoid mixing BRDC TGD single-freq pseudoranges with MGEX/SP3 IFLC clocks
++         * (e.g. BeiDou B1I/TGD vs SP3 clock causes 25-65m SPP jumps in kinematic). */
++        if (opt_.mode>=PMODE_DGPS&&opt_.mode<=PMODE_MOVEB&&
++            opt_.sateph==EPHOPT_PREC&&nav->n>0) {
++            opt_.sateph=EPHOPT_BRDC;
++        }
+     }
+     /* satellite positions, velocities and clocks */
+     satposs(sol->time,obs,n,nav,opt_.sateph,rs,dts,var,svh);
+diff --git a/src/rtkpos.c b/src/rtkpos.c
+--- a/src/rtkpos.c
++++ b/src/rtkpos.c
+@@ -1007,6 +1007,29 @@
+     if (sys==SYS_GPS) return (pcvr->off[2][0]!=0.0||pcvr->off[2][1]!=0.0||pcvr->off[2][2]!=0.0)?1:0;
+     return 0;
+ }
++/* Analytical IFLC noise variance ratio relative to varerr()'s SQR(3.0)=9.0
++ * for BeiDou (B1I/B3I=1.383, B1I/B2b=0.933, B1I/B2a=0.787); GPS/GAL keep their
++ * baseline factors (1.0 for IF_12, 0.72 for IF_125) bit-for-bit unchanged. */
++static double mw3_iflc_var_scale(const prcopt_t *opt, const rtk_t *rtk, int sat,
++                                 const nav_t *nav, const obsd_t *obs)
++{
++    int s=sat-1,f2;
++    double f1,fr2,C1,C2,sc;
++    if (s<0||s>=MAXSAT||opt->ionoopt!=IONOOPT_IFLC) return 1.0;
++    if (rtk->ssat[s].sys!=SYS_CMP) {
++        return (opt->nf>=3&&g_mw3.if125_ep[s])?0.72:1.0;
++    }
++    f2=iflc_sat_f2(opt,sat);
++    f1=sat2freq(sat,obs->code[0],nav);
++    fr2=sat2freq(sat,obs->code[f2],nav);
++    if (f1<=0.0||fr2<=0.0||fabs(f1-fr2)<1.0) return 1.0;
++    C1=SQR(f1)/(SQR(f1)-SQR(fr2));
++    C2=-SQR(fr2)/(SQR(f1)-SQR(fr2));
++    sc=(C1*C1+C2*C2)/9.0;
++    if (!isfinite(sc)||sc<0.5) sc=0.5;
++    if (sc>2.5) sc=2.5;
++    return sc;
++}
+ /* Minimum-variance triple-frequency ionosphere-free phase coefficients (a0,a1,a2)
+  * for (f1,f2,f3) plus ambiguity decomposition:
+  *   B_125 = lam_nl*N1 + alpha_wl*(N1-N2) + alpha_ewl*(N2-N3). */
+@@ -1273,6 +1296,20 @@
+     frac=fabs(dd-ROUND(dd));
+     return frac<=0.25&&frac+3.0*sqrt(va+vb)<0.5;
+ }
++static double mw_pair_margin(const rtk_t *rtk, int i, int j)
++{
++    const ambc_t *a=rtk->ambc+i,*b=rtk->ambc+j;
++    double va=mw_meanvar(a),vb=mw_meanvar(b),dd=a->LC[0]-b->LC[0],frac,m;
++    if (va<0.0||vb<0.0||!isfinite(dd)||fabs(dd)>1E8||
++        a->n[2]!=b->n[2]||
++        fabs(a->LC[1]-b->LC[1])>=1.0||fabs(a->LC[2]-b->LC[2])>=1.0) return -1.0;
++    if (a->n[2]==3&&!mw_ewl_pair(rtk,i,j)) return -1.0;
++    if (!mw3_codes_match(rtk,i,j,a->n[2])) return -1.0;
++    frac=fabs(dd-ROUND(dd));
++    if (frac>0.25) return -1.0;
++    m=0.5-(frac+3.0*sqrt(va+vb));
++    return m>0.0?m:-1.0;
++}
+ static int mw_pair(const rtk_t *rtk, int i, int j)
+ {
+     const ambc_t *a=rtk->ambc+i,*b=rtk->ambc+j;
+@@ -2157,7 +2194,7 @@
+         O H = linearized translation from innovations to states (az/el to sats)
+         O R = measurement error covariances
+         O vflg = bit encoded list of sats used for each double diff  */
+-static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
++static int ddres(rtk_t *rtk, const nav_t *nav, const obsd_t *obs, double dt, const double *x,
+                  const double *P, const int *sat, double *y, double *e,
+                  double *azel, double *freq, const int *iu, const int *ir,
+                  int ns, double *v, double *H, double *R, int *vflg)
+@@ -2378,9 +2415,9 @@
+                                 rtk->ssat[sat[j]-1].snr_rover[frq],
+                                 rtk->ssat[sat[j]-1].snr_base[frq],
+                                 bl,dt,f,opt,&obs[iu[j]]);
+-                if (opt->ionoopt==IONOOPT_IFLC&&opt->nf>=3) {
+-                    if (g_mw3.if125_ep[sat[i]-1]) Ri[nv]*=0.72;
+-                    if (g_mw3.if125_ep[sat[j]-1]) Rj[nv]*=0.72;
++                if (opt->ionoopt==IONOOPT_IFLC) {
++                    Ri[nv]*=mw3_iflc_var_scale(opt,rtk,sat[i],nav,&obs[iu[i]]);
++                    Rj[nv]*=mw3_iflc_var_scale(opt,rtk,sat[j],nav,&obs[iu[j]]);
+                 }
+                 /* increase variance if half cycle flags set */
+                 if (!code&&(obs[iu[i]].LLI[frq]&LLI_HALFC)) Ri[nv]+=0.01;
+@@ -2542,8 +2579,10 @@
+                 int target_if=(md==0)?3:2;
+                 int target_f2=(nfg==3)?bds_f2_grps[fg]:0;
+                 int target_faux=(nag==2)?bds_aux_grps[ag]:-1;
++                double best_tie=-1e9;
+                 best=-1;score=-1;
+                 for (i=0;i<MAXSAT;i++) {
++                    double tie=0.0;
+                     if (!ar_sat_ok(rtk,i,f,m,sbs,el_base)) continue;
+                     if (nmd==3&&(rtk->ambc[i].n[2]!=target_mode||g_mw3.if_mode[i]!=target_if)) continue;
+                     if (target_f2>0&&g_mw3.if_f2[i]!=target_f2) continue;
+@@ -2555,9 +2594,14 @@
+                         if (target_f2>0&&g_mw3.if_f2[j]!=target_f2) continue;
+                         if (target_faux>0&&g_mw3.if_faux[j]!=target_faux) continue;
+                         if (nmd==3&&target_if==3&&fabs(g_mw3.if_f3[i]-g_mw3.if_f3[j])>=1.0) continue;
+-                        if (rtk->opt.ionoopt!=IONOOPT_IFLC||mw_pair(rtk,i,j)) count++;
++                        if (rtk->opt.ionoopt!=IONOOPT_IFLC) count++;
++                        else {
++                            double mm=mw_pair_margin(rtk,i,j);
++                            if (mm>0.0) { count++; tie+=mm; }
++                        }
+                     }
+-                    if (count>score) {best=i;score=count;}
++                    tie+=0.01*rtk->ssat[i].azel[1]*R2D;
++                    if (count>score||(count==score&&tie>best_tie)) { best=i; score=count; best_tie=tie; }
+                     if (rtk->opt.ionoopt!=IONOOPT_IFLC) break; /* retain upstream reference order */
+                 }
+                 if (best<0||score<=0) continue;
+@@ -3551,7 +3595,7 @@
+                 O H = partial derivatives
+                 O R = double diff measurement error covariances
+                 O vflg = list of sats used for dd  */
+-        if ((nv=ddres(rtk,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,H,R,vflg))<4) {
++        if ((nv=ddres(rtk,nav,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,H,R,vflg))<4) {
+             errmsg(rtk,"not enough double-differenced residual, n=%d\n", nv);
+             stat=SOLQ_NONE;
+             break;
+@@ -3573,7 +3617,7 @@
+     if (stat!=SOLQ_NONE&&zdres(0,obs,nu,rs,dts,var,svh,nav,xp,opt,y,e,azel,freq)) {
+ 
+         /* calc double diff residuals again after kalman filter update for float solution */
+-        nv=ddres(rtk,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
++        nv=ddres(rtk,nav,obs,dt,xp,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
+         
+         /* validation of float solution: reject empty/non-finite updates, warn on large finite residuals */
+         if (valpos(rtk,v,R,vflg,nv,4.0,0)) {
+@@ -3619,7 +3663,7 @@
+                 for (i=0;i<MAXSAT;i++) for (f=0;f<nf;f++) rejc_bak[i][f]=rtk->ssat[i].rejc[f];
+ 
+                 /* post-fit residuals for fixed solution (xa includes fixed phase biases, rtk->xa does not) */
+-                nv=ddres(rtk,obs,dt,xa,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
++                nv=ddres(rtk,nav,obs,dt,xa,Pp,sat,y,e,azel,freq,iu,ir,ns,v,NULL,R,vflg);
+ 
+                 /* ensure no locked phase observation was dropped or outlier-rejected by ddres() */
+                 for (i=0;i<MAXSAT;i++) for (f=0;f<nf;f++) {

@@ -75,8 +75,14 @@ jobs:
                git -C rtklib_src apply --check "$PATCH_DIR/07_ar_leave_out.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/08_mw_triple_freq.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/08_mw_triple_freq.patch"; then
-              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 + 08 patches cleanly onto latest upstream HEAD."
+               git -C rtklib_src apply "$PATCH_DIR/08_mw_triple_freq.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/09_bds_iflc_b3i_b2a.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/09_bds_iflc_b3i_b2a.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/10_bds_spp_and_quality_gating.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/10_bds_spp_and_quality_gating.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/11_bds_if125_and_b2a_spp.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/11_bds_if125_and_b2a_spp.patch"; then
+              echo "Applied 01..11 patches cleanly onto latest upstream HEAD."
             else
               echo "::warning::Patches conflicted with latest upstream HEAD; falling back to pinned $BASE_SHA..."
               rm -rf rtklib_src
@@ -100,8 +106,14 @@ jobs:
                git -C rtklib_src apply --check "$PATCH_DIR/07_ar_leave_out.patch" && \
                git -C rtklib_src apply "$PATCH_DIR/07_ar_leave_out.patch" && \
                git -C rtklib_src apply --check "$PATCH_DIR/08_mw_triple_freq.patch" && \
-               git -C rtklib_src apply "$PATCH_DIR/08_mw_triple_freq.patch"; then
-              echo "Applied 01 + 02 + 03 + 04 + 05 + 06 + 07 + 08 patches cleanly onto pinned $BASE_SHA."
+               git -C rtklib_src apply "$PATCH_DIR/08_mw_triple_freq.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/09_bds_iflc_b3i_b2a.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/09_bds_iflc_b3i_b2a.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/10_bds_spp_and_quality_gating.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/10_bds_spp_and_quality_gating.patch" && \
+               git -C rtklib_src apply --check "$PATCH_DIR/11_bds_if125_and_b2a_spp.patch" && \
+               git -C rtklib_src apply "$PATCH_DIR/11_bds_if125_and_b2a_spp.patch"; then
+              echo "Applied 01..11 patches cleanly onto pinned $BASE_SHA."
             else
               echo "::warning::Patch application failed on pinned $BASE_SHA; using vendored patched_src backup files..."
               git -C rtklib_src checkout -- .
@@ -123,12 +135,21 @@ jobs:
           grep -q "mw3_weights" rtklib_src/src/rtkpos.c
           grep -q "detslp_gfif" rtklib_src/src/rtkpos.c
           grep -q "mw3_if125_coeffs" rtklib_src/src/rtkpos.c
+          grep -q "off_bds" rtklib_src/src/rtklib.h
+          grep -q "iflc_sat_f2" rtklib_src/src/rtkpos.c
+          grep -q "iflc_sat_faux" rtklib_src/src/rtkpos.c
+          grep -q "mw3_iflc_var_scale" rtklib_src/src/rtkpos.c
+          grep -q "mw_pair_margin" rtklib_src/src/rtkpos.c
+          grep -q "EPHOPT_BRDC" rtklib_src/src/pntpos.c
+          grep -q "bds_iflc_fallback_l1" rtklib_src/src/pntpos.c
           test -f rtklib_src/src/vmf3_coeffs.h
 
       - name: Build RTKLIB binaries (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p rtklib_bin
+          sed -i.bak 's/-DNFREQ=4/-DNFREQ=6/g' rtklib_src/app/consapp/*/gcc/makefile
+          grep -q -- '-DNFREQ=6' rtklib_src/app/consapp/rnx2rtkp/gcc/makefile
           for app in rnx2rtkp convbin str2str; do
             make -C "rtklib_src/app/consapp/${app}/gcc" -j4 LDLIBS="-lm -lpthread"
             cp "rtklib_src/app/consapp/${app}/gcc/${app}" "rtklib_bin/"
@@ -138,6 +159,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p rtklib_bin
+          sed -i.bak 's/-DNFREQ=4/-DNFREQ=6/g' rtklib_src/app/consapp/*/gcc/makefile
+          grep -q -- '-DNFREQ=6' rtklib_src/app/consapp/rnx2rtkp/gcc/makefile
           for app in rnx2rtkp convbin str2str; do
             make -C "rtklib_src/app/consapp/${app}/gcc" -j4 CC=clang LDLIBS="-lm -lpthread"
             cp "rtklib_src/app/consapp/${app}/gcc/${app}" "rtklib_bin/"

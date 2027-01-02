@@ -347,19 +347,57 @@ def check_antenna_in_atx(ant_type: str, atx_path: Optional[str]) -> Dict[str, An
     return {"status": "missing", "ant": norm, "matched": "", "has_g05": True, "has_e05": True, "missing_l5": []}
 
 
-def _detect_gps_l2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
+def _parse_sys_set(systems: str) -> set[str]:
+    return {s.strip().upper() for s in str(systems or "").split(",") if s.strip()}
+
+
+def _compute_navsys_bitmask(systems: str) -> int:
+    """Map comma-separated GNSS codes (G,S,R,E,J,C,I) to RTKLIB pos1-navsys bitmask."""
+    bits = {"G": 1, "S": 2, "R": 4, "E": 8, "J": 16, "C": 32, "I": 64}
+    mask = 0
+    for code in _parse_sys_set(systems):
+        mask |= bits.get(code, 0)
+    return mask or 9
+
+
+def _detect_sp3_constellations(sp3_path: pathlib.Path) -> set[str]:
+    """Read constellation letters (e.g. {'G','R','E','C'}) from SP3 header '+ ' lines."""
+    sats: set[str] = set()
+    try:
+        with pathlib.Path(sp3_path).open("r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                if ln.startswith("+ "):
+                    chunk = ln[9:60]
+                    for i in range(0, len(chunk), 3):
+                        tok = chunk[i : i + 3]
+                        if len(tok) == 3 and tok[0].isalpha() and tok[1:].strip().isdigit():
+                            sats.add(tok[0].upper())
+                elif ln.startswith("*"):
+                    break
+    except Exception:
+        return set()
+    return sats
+
+
+def _detect_rinex_band_rnxopt(
+    obs_path: Optional[pathlib.Path],
+    sys_ch: str,
+    band_ch: str,
+    rtklib_pri: str,
+    prefer_code: str = "",
+    max_epochs: int = 40,
+) -> str:
     """
-    Detect when a RINEX 3.x OBS file lists a higher-priority GPS L2 signal (e.g. C2P)
-    that is mostly empty while another L2 signal (e.g. C2W/C2X) is populated, and
-    return '-GL2<code>' (e.g. '-GL2W') so RTKLIB reads actual L2 observations.
+    Detect when a RINEX 3.x OBS file lists a higher-priority signal code (e.g. G C2P or C C7I)
+    that is empty or sparse while another code in the same band (e.g. C2W or C7D) is populated.
+    Returns '-<sys>L<band><code>' (e.g. '-GL2W' or '-CL7D') or ''.
     """
     if not obs_path or not pathlib.Path(obs_path).is_file():
         return ""
-    rtklib_l2_pri = "CPYWMNDLSX"
     try:
         with pathlib.Path(obs_path).open("r", encoding="utf-8", errors="ignore") as f:
             ver = 3.0
-            g_types: List[str] = []
+            sys_types: List[str] = []
             cur_sys = ""
             n_expected = 0
             in_body = False
@@ -367,7 +405,9 @@ def _detect_gps_l2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
             counts: Dict[str, int] = {}
             c_idx: Dict[str, int] = {}
             l_idx: Dict[str, int] = {}
-            l2_codes: List[str] = []
+            codes: List[str] = []
+            c_pfx = f"C{band_ch}"
+            l_pfx = f"L{band_ch}"
 
             for line in f:
                 if not in_body:
@@ -385,48 +425,57 @@ def _detect_gps_l2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
                                 n_expected = int(line[3:6].strip())
                             except ValueError:
                                 n_expected = 0
-                        if cur_sys == "G":
-                            tokens = line[7:60].split()
-                            g_types.extend(tokens)
-                            if len(g_types) >= n_expected:
+                        if cur_sys == sys_ch:
+                            sys_types.extend(line[7:60].split())
+                            if len(sys_types) >= n_expected:
                                 cur_sys = ""
                     elif "END OF HEADER" in lbl:
-                        if ver < 3.0 or not g_types:
+                        if ver < 3.0 or not sys_types:
                             return ""
-                        c_idx = {t[2]: i for i, t in enumerate(g_types) if len(t) == 3 and t[:2] == "C2"}
-                        l_idx = {t[2]: i for i, t in enumerate(g_types) if len(t) == 3 and t[:2] == "L2"}
-                        l2_codes = [ch for ch in rtklib_l2_pri if ch in c_idx and ch in l_idx]
-                        if len(l2_codes) < 2:
+                        c_idx = {t[2]: i for i, t in enumerate(sys_types) if len(t) == 3 and t[:2] == c_pfx}
+                        l_idx = {t[2]: i for i, t in enumerate(sys_types) if len(t) == 3 and t[:2] == l_pfx}
+                        codes = [ch for ch in rtklib_pri if ch in c_idx and ch in l_idx]
+                        if len(codes) < 2:
                             return ""
-                        counts = {ch: 0 for ch in l2_codes}
+                        counts = {ch: 0 for ch in codes}
                         in_body = True
                     continue
 
                 if line.startswith(">"):
                     epochs += 1
-                    if epochs > 15:
+                    if epochs > max_epochs:
                         break
                     continue
-                if not line.startswith("G"):
+                if not line.startswith(sys_ch):
                     continue
-                for ch in l2_codes:
+                for ch in codes:
                     ic, il = c_idx[ch], l_idx[ch]
                     sc = line[3 + ic * 16 : 3 + ic * 16 + 14].strip()
                     sl = line[3 + il * 16 : 3 + il * 16 + 14].strip()
                     if sc and sl:
                         counts[ch] += 1
 
-            if not l2_codes:
+            if not codes:
                 return ""
-            top_hdr = l2_codes[0]  # highest RTKLIB priority in header
+            top_hdr = codes[0]  # highest RTKLIB priority in header
             top_cnt = counts.get(top_hdr, 0)
-            best_code = max(l2_codes, key=lambda ch: (counts.get(ch, 0), ch == "W"))
+            best_code = max(codes, key=lambda ch: (counts.get(ch, 0), bool(prefer_code and ch == prefer_code)))
             best_cnt = counts.get(best_code, 0)
             if best_code != top_hdr and best_cnt > 0 and (top_cnt == 0 or top_cnt < 0.5 * best_cnt):
-                return f"-GL2{best_code}"
+                return f"-{sys_ch}L{band_ch}{best_code}"
     except Exception:
         return ""
     return ""
+
+
+def _detect_gps_l2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
+    """Detect sparse primary GPS L2 code and return '-GL2<code>' (e.g. '-GL2W')."""
+    return _detect_rinex_band_rnxopt(obs_path, "G", "2", "CPYWMNDLSX", prefer_code="W", max_epochs=15)
+
+
+def _detect_bds_b2_rnxopt(obs_path: Optional[pathlib.Path]) -> str:
+    """Detect BDS-3 B2b (7D) dominating over BDS-2 B2I (7I) and return '-CL7D'."""
+    return _detect_rinex_band_rnxopt(obs_path, "C", "7", "IQXDPZ", prefer_code="D", max_epochs=40)
 
 
 def _detect_local_frame(base_obs: pathlib.Path, base_hdr: Dict[str, Any]) -> Optional[str]:
@@ -2767,25 +2816,39 @@ def download_precise_products(
     target_date: dt.date,
     mode: str,
     log_cb: Optional[Callable[[str], None]] = None,
+    need_bds: bool = False,
 ) -> Dict[str, List[str]]:
     """
-    Download and cache SP3 precise orbits and IONEX GIM ionosphere maps for target_date.
-    mode: 'Rapid' or 'Final'.
+    Download and cache SP3 precise orbits, IONEX GIM maps, and ORBEX attitudes for target_date.
+    mode: 'Rapid' or 'Final'. When need_bds=True, prefers MGEX products carrying BeiDou (C).
     """
     is_final = mode.strip().lower().startswith("final")
     tag = "final" if is_final else "rapid"
+    tag_lbl = f"{tag.upper()} MGEX" if need_bds else tag.upper()
     yyyyddd = f"{target_date.year}{target_date.timetuple().tm_yday:03d}"
     gps_week = (target_date - dt.date(1980, 1, 6)).days // 7
-    dest_dir = WORK_DIR / "products" / f"{yyyyddd}_{tag}"
+    dir_name = f"{yyyyddd}_{tag}_mgex" if need_bds else f"{yyyyddd}_{tag}"
+    dest_dir = WORK_DIR / "products" / dir_name
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    cached_sp3 = sorted(p for p in dest_dir.iterdir() if p.is_file() and is_precise_orbit_file(p) and p.stat().st_size > 1000)
+    cached_sp3 = sorted(
+        p for p in dest_dir.iterdir()
+        if p.is_file()
+        and is_precise_orbit_file(p)
+        and p.stat().st_size > 1000
+        and (not need_bds or "C" in _detect_sp3_constellations(p))
+    )
     cached_inx = sorted(p for p in dest_dir.iterdir() if p.is_file() and is_ionex_file(p) and p.stat().st_size > 1000)
-    cached_obx = sorted(p for p in dest_dir.iterdir() if p.is_file() and is_orbex_file(p) and p.stat().st_size > 1000)
+    cached_obx_all = sorted(p for p in dest_dir.iterdir() if p.is_file() and is_orbex_file(p) and p.stat().st_size > 1000)
+    cached_obx = (
+        [p for p in cached_obx_all if p.name[:10] == cached_sp3[0].name[:10]]
+        if (need_bds and cached_sp3)
+        else cached_obx_all
+    )
     if cached_sp3 and cached_inx and cached_obx:
         if log_cb:
             log_cb(
-                f"[Tuotteet] Käytetään välimuistia ({tag.upper()}): "
+                f"[Tuotteet] Käytetään välimuistia ({tag_lbl}): "
                 f"{cached_sp3[0].name}, {cached_inx[0].name}, {cached_obx[0].name}"
             )
         return {
@@ -2795,14 +2858,41 @@ def download_precise_products(
         }
 
     if log_cb:
-        log_cb(f"[Tuotteet] Ladataan {tag.upper()} .sp3 + IONEX + ORBEX päivälle {target_date.isoformat()} (DOY {yyyyddd}, W{gps_week})...")
+        log_cb(f"[Tuotteet] Ladataan {tag_lbl} .sp3 + IONEX + ORBEX päivälle {target_date.isoformat()} (DOY {yyyyddd}, W{gps_week})...")
 
     sp3_out: Optional[pathlib.Path] = cached_sp3[0] if cached_sp3 else None
     inx_out: Optional[pathlib.Path] = cached_inx[0] if cached_inx else None
     obx_out: Optional[pathlib.Path] = cached_obx[0] if cached_obx else None
 
     if not sp3_out:
-        if is_final:
+        if need_bds:
+            mgex_sp3_cands = (
+                [
+                    f"COD0MGXFIN_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                    f"WUM0MGXFIN_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                    f"HUS0MGXFIN_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                    f"GRG0MGXFIN_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                    f"GFZ0MGXFIN_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                ]
+                if is_final
+                else [
+                    # SHA0MGXRAP has full GPS(32)+GAL(30)+BDS(30)+GLO(22) in IGS20 frame.
+                    f"SHA0MGXRAP_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                    f"HUS0MGXRAP_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                    f"WUM0MGXRAP_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                    f"GFZ0MGXRAP_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
+                ]
+            )
+            got_mgx = _try_ftp_download("igs.ign.fr", f"/pub/igs/products/{gps_week}", mgex_sp3_cands, dest_dir)
+            if not got_mgx and is_final:
+                for fname in mgex_sp3_cands:
+                    cand_p = dest_dir / fname
+                    if _try_http_download(f"https://igs.bkg.bund.de/root_ftp/IGS/products/{gps_week}/{fname}", cand_p):
+                        got_mgx = cand_p
+                        break
+            if got_mgx:
+                sp3_out = _unpack_product_file(got_mgx, dest_dir)
+        elif is_final:
             sp3_ftp_cands = [
                 f"COD0MGXFIN_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
                 f"COD0OPSFIN_{yyyyddd}0000_01D_05M_ORB.SP3.gz",
@@ -2884,37 +2974,49 @@ def download_precise_products(
             if got_inx:
                 inx_out = _unpack_product_file(got_inx, dest_dir)
 
-    # Optional CODE ORBEX satellite attitude file (Rapid is uncompressed .OBX; Final is .OBX.gz).
+    # Optional ORBEX satellite attitude file matching the SP3 agency in MGEX mode,
+    # or CODE ORBEX otherwise (Rapid is uncompressed .OBX; Final is .OBX.gz).
     if not obx_out:
-        obx_cands = (
-            [
-                (f"COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz", f"https://www.aiub.unibe.ch/download/CODE/{target_date.year}/COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz"),
-                (f"COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX", f"https://www.aiub.unibe.ch/download/CODE/COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX"),
-            ]
-            if is_final
-            else [
-                (f"COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX", f"https://www.aiub.unibe.ch/download/CODE/COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX"),
-                (f"COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz", f"https://www.aiub.unibe.ch/download/CODE/{target_date.year}/COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz"),
-            ]
-        )
         got_obx: Optional[pathlib.Path] = None
-        for fname, url in obx_cands:
-            cand_p = dest_dir / fname
-            if _try_http_download(url, cand_p, timeout=25):
-                got_obx = cand_p
-                break
+        if need_bds and sp3_out:
+            pfx = sp3_out.name[:10]
+            mgx_obx_cands = [
+                f"{pfx}_{yyyyddd}0000_01D_05M_ATT.OBX.gz",
+                f"{pfx}_{yyyyddd}0000_01D_30S_ATT.OBX.gz",
+            ]
+            got_obx = _try_ftp_download("igs.ign.fr", f"/pub/igs/products/{gps_week}", mgx_obx_cands, dest_dir, timeout=30)
+        else:
+            obx_cands = (
+                [
+                    (f"COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz", f"https://www.aiub.unibe.ch/download/CODE/{target_date.year}/COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz"),
+                    (f"COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX", f"https://www.aiub.unibe.ch/download/CODE/COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX"),
+                ]
+                if is_final
+                else [
+                    (f"COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX", f"https://www.aiub.unibe.ch/download/CODE/COD0OPSRAP_{yyyyddd}0000_01D_30S_ATT.OBX"),
+                    (f"COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz", f"https://www.aiub.unibe.ch/download/CODE/{target_date.year}/COD0OPSFIN_{yyyyddd}0000_01D_30S_ATT.OBX.gz"),
+                ]
+            )
+            for fname, url in obx_cands:
+                cand_p = dest_dir / fname
+                if _try_http_download(url, cand_p, timeout=25):
+                    got_obx = cand_p
+                    break
         if got_obx:
             obx_out = _unpack_product_file(got_obx, dest_dir) if got_obx.suffix.lower() == ".gz" else got_obx
 
     if not sp3_out or not sp3_out.is_file():
         hint = " (Final-tuotteiden viive on ~1–2 viikkoa; kokeile Rapid-tilaa.)" if is_final else ""
-        raise FileNotFoundError(f"{tag.upper()} .sp3-ratatiedostoa ei löytynyt päivälle {target_date.isoformat()}.{hint}")
+        raise FileNotFoundError(f"{tag_lbl} .sp3-ratatiedostoa ei löytynyt päivälle {target_date.isoformat()}.{hint}")
 
     sp3_res = [str(sp3_out)]
     inx_res = [str(inx_out)] if inx_out and inx_out.is_file() else []
     obx_res = [str(obx_out)] if obx_out and obx_out.is_file() else []
     if log_cb:
-        msg = f"[Tuotteet] Valmis ({tag.upper()}): SP3={sp3_out.name}"
+        msg = f"[Tuotteet] Valmis ({tag_lbl}): SP3={sp3_out.name}"
+        if need_bds:
+            const_s = ",".join(sorted(_detect_sp3_constellations(sp3_out))) or "?"
+            msg += f" [{const_s}]"
         if inx_res:
             msg += f", IONEX={inx_out.name}"
         else:
@@ -4717,19 +4819,21 @@ def _download_precise_with_confirm(
     raise_without_gate: bool = True,
     has_inx_already: bool = False,
     for_ho_only: bool = False,
+    need_bds: bool = False,
 ) -> Tuple[Optional[Dict[str, List[str]]], bool]:
-    """Download Rapid/Final products with optional GUI confirmation on missing SP3/IONEX.
+    """Download Rapid/Final (or MGEX when need_bds=True) products with optional GUI confirmation on missing SP3/IONEX.
 
     Returns (dl_res_or_none, ionex_missing_confirmed).
     Raises _UserCancelledError if the user cancels, or the original exception when gate is None
     and raise_without_gate is True.
     """
+    tag_lbl = f"{req_tag} MGEX" if need_bds else req_tag
     tag_key = "ho_products" if for_ho_only else f"products_{req_tag.lower()}"
     inx_key = "ionex_ho" if for_ho_only else f"ionex_{req_tag.lower()}"
     try:
-        dl_res = download_precise_products(prod_date, req_tag, log_cb=emit)
+        dl_res = download_precise_products(prod_date, req_tag, log_cb=emit, need_bds=need_bds)
     except Exception as exc:
-        emit(f"⚠ [Tuotteet] {req_tag}-tuotteiden lataus epäonnistui ({exc})")
+        emit(f"⚠ [Tuotteet] {tag_lbl}-tuotteiden lataus epäonnistui ({exc})")
         if not allow_prompt:
             return None, False
         if gate is None:
@@ -4746,14 +4850,14 @@ def _download_precise_with_confirm(
             cancel_msg = "Laskenta peruutettu: I2/PHW-tuotteet puuttuivat."
             cont_msg = "-> Jatketaan käyttäjän valinnan mukaan ilman I2/PHW-esikorjauksia."
         else:
-            title = f"{req_tag}-tuotteet puuttuvat"
+            title = f"{tag_lbl}-tuotteet puuttuvat"
             msg = (
-                f"{req_tag}-ratatietoja (SP3/IONEX) ei voitu ladata päivälle {prod_date.isoformat()}:\n"
+                f"{tag_lbl}-ratatietoja (SP3/IONEX) ei voitu ladata päivälle {prod_date.isoformat()}:\n"
                 f"{exc}\n\n"
-                f"Haluatko jatkaa ilman {req_tag}-tuotteita (käytetään Broadcast-efemeridejä)?"
+                f"Haluatko jatkaa ilman {tag_lbl}-tuotteita (käytetään Broadcast-efemeridejä)?"
             )
-            cancel_msg = f"Laskenta peruutettu: {req_tag}-tuotteet puuttuivat."
-            cont_msg = f"-> Jatketaan käyttäjän valinnan mukaan ilman {req_tag}-tuotteita (Broadcast)."
+            cancel_msg = f"Laskenta peruutettu: {tag_lbl}-tuotteet puuttuivat."
+            cont_msg = f"-> Jatketaan käyttäjän valinnan mukaan ilman {tag_lbl}-tuotteita (Broadcast)."
         ok = gate.ask(tag_key, title, msg)
         if not ok:
             raise _UserCancelledError(cancel_msg)
@@ -5088,6 +5192,8 @@ def _prepare_ppk_inputs(
     confirm_gate: Optional[_ConfirmGate] = params.get("_confirm_gate")
     skip_prod_dl_tags = {str(t).lower() for t in (params.get("_skip_prod_dl_tags") or ())}
     failed_prod_tags: set[str] = set(skip_prod_dl_tags)
+    sys_set_req = _parse_sys_set(str(params.get("systems") or "G,E"))
+    need_bds = "C" in sys_set_req
     products_mode = str(params.get("products_mode") or "Broadcast (vakio)")
     if products_mode.startswith("Rapid") or products_mode.startswith("Final"):
         req_tag = "Final" if products_mode.startswith("Final") else "Rapid"
@@ -5097,7 +5203,10 @@ def _prepare_ppk_inputs(
             prod_dt = (r_t1 + (r_t2 - r_t1) / 2).date()
         else:
             prod_dt = (ov_t1 or r_t1 or dt.datetime.now(dt.timezone.utc)).date()
-        has_sp3_already = any(is_precise_orbit_file(p) for p in nav_list)
+        has_sp3_already = any(
+            is_precise_orbit_file(p) and (not need_bds or "C" in _detect_sp3_constellations(p))
+            for p in nav_list
+        )
         has_inx_already = any(is_ionex_file(p) for p in nav_list)
         if not (has_sp3_already and has_inx_already) and req_tag.lower() not in skip_prod_dl_tags:
             dl_res, inx_missing_ok = _download_precise_with_confirm(
@@ -5107,6 +5216,7 @@ def _prepare_ppk_inputs(
                 emit,
                 allow_prompt=True,
                 has_inx_already=has_inx_already,
+                need_bds=need_bds,
             )
             if dl_res is None:
                 failed_prod_tags.add(req_tag.lower())
@@ -5152,6 +5262,9 @@ def _prepare_ppk_inputs(
 
     freq_raw = str(params.get("frequency") or "l1+l2").strip().lower()
     freq_opt = freq_raw if freq_raw in ("l1", "l1+l2", "l1+l2+l5", "l1+l2+l5+l6") else "l1+l2"
+    if need_bds and freq_opt == "l1+l2+l5":
+        freq_opt = "l1+l2+l5+l6"
+        emit("[RINEX] BeiDou (C): käytetään taajuusvalintaa l1+l2+l5+l6 (B1I/B3I + B2a/B2b/B2I kaikille tukiasemille).")
     pos_raw = str(params.get("posmode") or "static").strip().lower()
     pos_opt = pos_raw if pos_raw in ("static", "kinematic") else "static"
 
@@ -5582,6 +5695,7 @@ def _prepare_ppk_inputs(
                     raise_without_gate=False,
                     has_inx_already=bool(inx_for_ho) or (not use_iono2),
                     for_ho_only=True,
+                    need_bds=need_bds,
                 )
                 if ho_dl is None:
                     failed_prod_tags.add(ho_mode.lower())
@@ -5635,13 +5749,30 @@ def _prepare_ppk_inputs(
         tide_parts.append("spole")
     tidecorr_str = "+".join(tide_parts)
 
-    rov_rnxopt = _detect_gps_l2_rnxopt(rover_obs)
-    base_rnxopt = _detect_gps_l2_rnxopt(base_obs)
-    if rov_rnxopt:
-        emit(f"[RINEX] Rover GPS L2: ensisijainen L2-koodi tyhjä -> asetetaan misc-rnxopt1={rov_rnxopt}")
-    if base_rnxopt:
-        emit(f"[RINEX] Tukiasema GPS L2: ensisijainen L2-koodi tyhjä -> asetetaan misc-rnxopt2={base_rnxopt}")
+    rov_rnxopts: List[str] = []
+    base_rnxopts: List[str] = []
+    rov_g2 = _detect_gps_l2_rnxopt(rover_obs)
+    base_g2 = _detect_gps_l2_rnxopt(base_obs)
+    if rov_g2:
+        rov_rnxopts.append(rov_g2)
+        emit(f"[RINEX] Rover GPS L2: ensisijainen L2-koodi tyhjä -> asetetaan misc-rnxopt1+={rov_g2}")
+    if base_g2:
+        base_rnxopts.append(base_g2)
+        emit(f"[RINEX] Tukiasema GPS L2: ensisijainen L2-koodi tyhjä -> asetetaan misc-rnxopt2+={base_g2}")
+    if need_bds and freq_opt == "l1+l2":
+        rov_b2 = _detect_bds_b2_rnxopt(rover_obs)
+        base_b2 = _detect_bds_b2_rnxopt(base_obs)
+        if rov_b2 and base_b2 and rov_b2 == base_b2:
+            rov_rnxopts.append(rov_b2)
+            base_rnxopts.append(base_b2)
+            emit(f"[RINEX] BeiDou B2 (BDS-3): molemmissa tiedostoissa {rov_b2[3:]} hallitsee -> asetetaan misc-rnxopt1/2+={rov_b2}")
+        elif rov_b2 != base_b2:
+            emit("[RINEX] BeiDou B2: rover ja tukiasema eivät jaa samaa B2b (C7D) -signaalia -> käytetään B2I (C7I, BDS-2).")
+    rov_rnxopt = " ".join(rov_rnxopts)
+    base_rnxopt = " ".join(base_rnxopts)
 
+    navsys_mask = _compute_navsys_bitmask(systems)
+    niter_opt = "3" if pos_opt == "kinematic" else "1"
     conf_path = job_dir / "ppk.conf"
     conf_lines = [
         f"pos1-posmode       ={pos_opt}",
@@ -5653,12 +5784,12 @@ def _prepare_ppk_inputs(
         f"pos1-ionoopt       ={ionoopt}",
         f"pos1-tropopt       ={tropopt}",
         f"pos1-sateph        ={sateph_opt}",
-        "pos1-navsys        =9",
+        f"pos1-navsys        ={navsys_mask}",
         f"pos1-posopt1       ={'on' if sat_atx_path else 'off'}",
         f"pos1-posopt2       ={'on' if atx_path else 'off'}",
         "pos2-armode        =continuous",
         "pos2-gloarmode     =off",
-        "pos2-bdsarmode     =off",
+        f"pos2-bdsarmode     ={'on' if need_bds else 'off'}",
         "pos2-arfilter      =on",
         "pos2-arthres       =3.0",
         "pos2-arlockcnt     =5",
@@ -5670,7 +5801,7 @@ def _prepare_ppk_inputs(
         "pos2-maxage        =30",
         "pos2-rejphase      =2",
         "pos2-rejcode       =10",
-        "pos2-niter         =1",
+        f"pos2-niter         ={niter_opt}",
         "out-solformat      =llh",
         "out-outhead        =on",
         "out-outopt         =on",
@@ -7074,6 +7205,8 @@ def run_multibase_network_job(
     use_phw = bool(params.get("use_phw", False))
     use_l1l2_avg = bool(params.get("use_l1l2_avg", False))
     all_prod_modes = [products_req] + [str(sc.get("products_mode") or "") for sc in station_cfgs]
+    all_sys_modes = [sys_req] + [str(sc.get("systems") or "") for sc in station_cfgs]
+    need_bds_mb = any("C" in _parse_sys_set(s) for s in all_sys_modes if s)
     need_rapid = any(m.startswith("Rapid") for m in all_prod_modes if m)
     need_final = any(m.startswith("Final") for m in all_prod_modes if m)
     need_any_vmf3 = use_vmf3 or any(sc.get("use_vmf3") is True for sc in station_cfgs)
@@ -7111,6 +7244,7 @@ def run_multibase_network_job(
                 raise_without_gate=need_rapid,
                 has_inx_already=(not need_rapid) and (not need_any_i2_mb),
                 for_ho_only=not need_rapid,
+                need_bds=need_bds_mb,
             )
             if dl_prod is None:
                 disabled_prod_tags.add("rapid")
@@ -7120,7 +7254,7 @@ def run_multibase_network_job(
                     skip_prod_dl_tags.add("rapid")
         if need_final:
             dl_prod, inx_missing_ok = _download_precise_with_confirm(
-                prod_date, "Final", confirm_gate, emit, allow_prompt=True
+                prod_date, "Final", confirm_gate, emit, allow_prompt=True, need_bds=need_bds_mb
             )
             if dl_prod is None:
                 disabled_prod_tags.add("final")

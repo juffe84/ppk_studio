@@ -2541,7 +2541,7 @@ static int readantex(const char *file, pcvs_t *pcvs)
     static const pcv_t pcv0={0};
     pcv_t pcv;
     double neu[3];
-    int i,f,freq=0,is_gal=0,state=0,freqs[]={1,2,5,0};
+    int i,f,freq=0,rec_sys=0,state=0,freqs[]={1,2,5,0}; /* rec_sys: 0=GPS 1=GAL 2=BDS */
     char buff[256];
 
     trace(3,"readantex: file=%s\n",file);
@@ -2557,7 +2557,7 @@ static int readantex(const char *file, pcvs_t *pcvs)
         if (strstr(buff+60,"START OF ANTENNA")) {
             pcv=pcv0;
             freq=0;
-            is_gal=0;
+            rec_sys=0;
             state=1;
         }
         if (strstr(buff+60,"END OF ANTENNA")) {
@@ -2581,32 +2581,50 @@ static int readantex(const char *file, pcvs_t *pcvs)
         }
         else if (strstr(buff+60,"START OF FREQUENCY")) {
             freq=0;
-            is_gal=0;
+            rec_sys=0;
             if (!pcv.sat) {
-                if (buff[3]=='G') is_gal=0;
-                else if (buff[3]=='E') is_gal=1;
-                else continue; /* only read rec ant for GPS and Galileo */
+                if (buff[3]=='G') rec_sys=0;
+                else if (buff[3]=='E') rec_sys=1;
+                else if (buff[3]=='C') rec_sys=2;
+                else continue; /* read rec ant for GPS, Galileo and BeiDou */
             }
             if (sscanf(buff+4,"%d",&f)<1) continue;
-            for (i=0;freqs[i];i++) if (freqs[i]==f) break;
-            if (freqs[i]) freq=i+1;
-            /* for Galileo E5b: save to E2 (slot 1), not E7 */
-            if ((is_gal||satsys(pcv.sat,NULL)==SYS_GAL)&&f==7) freq=2;
-            /* for Galileo E6: save to slot 3 when NFREQ>=4 */
-            if (is_gal&&f==6&&NFREQ>=4) freq=4;
+            if (rec_sys==2||(pcv.sat&&satsys(pcv.sat,NULL)==SYS_CMP)) {
+                /* BDS slot order matching code2freq_BDS: 0=B1I(2),1=B2I/B2b(7),2=B2a(5),3=B3I(6),4=B1C(1),5=B2ab(8) */
+                if      (f==2) freq=1;
+                else if (f==7) freq=2;
+                else if (f==5) freq=3;
+                else if (f==6&&NFREQ>=4) freq=4;
+                else if (f==1&&NFREQ>=5) freq=5;
+                else if (f==8&&NFREQ>=6) freq=6;
+            }
+            else {
+                for (i=0;freqs[i];i++) if (freqs[i]==f) break;
+                if (freqs[i]) freq=i+1;
+                /* for Galileo E5b: save to E2 (slot 1), not E7 */
+                if ((rec_sys==1||satsys(pcv.sat,NULL)==SYS_GAL)&&f==7) freq=2;
+                /* for Galileo E6: save to slot 3 when NFREQ>=4 */
+                if (rec_sys==1&&f==6&&NFREQ>=4) freq=4;
+            }
         }
         else if (strstr(buff+60,"END OF FREQUENCY")) {
             freq=0;
-            is_gal=0;
+            rec_sys=0;
         }
         else if (strstr(buff+60,"NORTH / EAST / UP")) {
             if (freq<1||NFREQ<freq) continue;
             if (decodef(buff,3,neu)<3) continue;
-            if (is_gal) {
+            if (rec_sys==1) {
                 pcv.off_gal[freq-1][0]=neu[1]; /* e */
                 pcv.off_gal[freq-1][1]=neu[0]; /* n */
                 pcv.off_gal[freq-1][2]=neu[2]; /* u */
                 pcv.has_gal[freq-1]|=1;
+            }
+            else if (rec_sys==2) {
+                pcv.off_bds[freq-1][0]=neu[1]; /* e */
+                pcv.off_bds[freq-1][1]=neu[0]; /* n */
+                pcv.off_bds[freq-1][2]=neu[2]; /* u */
+                pcv.has_bds[freq-1]|=1;
             }
             else {
                 pcv.off[freq-1][0]=neu[pcv.sat?0:1]; /* x or e */
@@ -2616,10 +2634,15 @@ static int readantex(const char *file, pcvs_t *pcvs)
         }
         else if (strstr(buff,"NOAZI")) {
             if (freq<1||NFREQ<freq) continue;
-            if (is_gal) {
+            if (rec_sys==1) {
                 if ((i=decodef(buff+8,19,pcv.var_gal[freq-1]))<=0) continue;
                 for (;i<19;i++) pcv.var_gal[freq-1][i]=pcv.var_gal[freq-1][i-1];
                 pcv.has_gal[freq-1]|=2;
+            }
+            else if (rec_sys==2) {
+                if ((i=decodef(buff+8,19,pcv.var_bds[freq-1]))<=0) continue;
+                for (;i<19;i++) pcv.var_bds[freq-1][i]=pcv.var_bds[freq-1][i-1];
+                pcv.has_bds[freq-1]|=2;
             }
             else {
                 if ((i=decodef(buff+8,19,pcv.var[freq-1]))<=0) continue;
@@ -3960,7 +3983,7 @@ extern void antmodel_sys(const pcv_t *pcv, const double *del, const double *azel
                          int opt, int sys, double *dant)
 {
     double e[3],off[3],cosel=cos(azel[1]);
-    int i,j,use_gal=(sys==SYS_GAL);
+    int i,j,use_gal=(sys==SYS_GAL),use_bds=(sys==SYS_CMP);
 
     trace(4,"antmodel_sys: sys=%d azel=%6.1f %4.1f opt=%d\n",
           sys,azel[0]*R2D,azel[1]*R2D,opt);
@@ -3970,8 +3993,11 @@ extern void antmodel_sys(const pcv_t *pcv, const double *del, const double *azel
     e[2]=sin(azel[1]);
 
     for (i=0;i<NFREQ;i++) {
-        const double *off_i=(use_gal&&(pcv->has_gal[i]&1))?pcv->off_gal[i]:pcv->off[i];
-        const double *var_i=(use_gal&&(pcv->has_gal[i]&2))?pcv->var_gal[i]:pcv->var[i];
+        int fb=(use_bds&&i==3)?1:i; /* B3I (1268.5 MHz) falls back to G02 (1227.6 MHz), not 0 */
+        const double *off_i=(use_gal&&(pcv->has_gal[i]&1))?pcv->off_gal[i]:
+                            ((use_bds&&(pcv->has_bds[i]&1))?pcv->off_bds[i]:pcv->off[fb]);
+        const double *var_i=(use_gal&&(pcv->has_gal[i]&2))?pcv->var_gal[i]:
+                            ((use_bds&&(pcv->has_bds[i]&2))?pcv->var_bds[i]:pcv->var[fb]);
         for (j=0;j<3;j++) off[j]=off_i[j]+del[j];
 
         dant[i]=-dot3(off,e)+(opt?interpvar(90.0-azel[1]*R2D,var_i):0.0);
