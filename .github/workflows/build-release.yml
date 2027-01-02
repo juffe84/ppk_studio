@@ -46,10 +46,12 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install PyInstaller, PyQt6, and pyproj
-        run: python -m pip install pyinstaller PyQt6 pyproj
+        run: |
+          python -m pip install pyinstaller PyQt6 "pyproj>=3.7.2"
+          python -c "import pyproj; print('pyproj', pyproj.__version__, 'PROJ', pyproj.proj_version_str); [pyproj.CRS.from_user_input(c) for c in ('EPSG:4976','EPSG:10688','EPSG:10873','EPSG:10890','EPSG:9988')]; print('All NKG2020 CRS codes OK')"
 
       - name: Clone rtklibexplorer/RTKLIB & apply PPK Studio patches
         shell: bash
@@ -348,6 +350,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon0 libxkbcommon-x11-0
             # Exclude Qt6 GTK3/portal/IBus plugins that dlopen host modules against bundled GLib
             python - << 'PY'
           import pathlib, PyQt6
@@ -362,12 +365,25 @@ jobs:
                   p.unlink()
                   print(f"Excluded {p} from Linux bundle")
           PY
+            # Keep libxkbcommon.so.0 and libxkbcommon-x11.so.0 strictly matched (prevents
+            # SIGSEGV when bundled libxkbcommon meets a newer host libxkbcommon-x11)
+            XKB_ARGS=(
+              --add-binary "/usr/lib/x86_64-linux-gnu/libxkbcommon.so.0:."
+              --add-binary "/usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0:."
+            )
+            pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
+              "${XKB_ARGS[@]}" \
+              --add-data "rtklib_bin:bin" \
+              --add-data "pride_bundle:pride_pppar" \
+              --collect-data pyproj \
+              ppk_studio.py
+          else
+            pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
+              --add-data "rtklib_bin:bin" \
+              --add-data "pride_bundle:pride_pppar" \
+              --collect-data pyproj \
+              ppk_studio.py
           fi
-          pyinstaller --noconfirm --onefile --windowed --name PPKStudio \
-            --add-data "rtklib_bin:bin" \
-            --add-data "pride_bundle:pride_pppar" \
-            --collect-data pyproj \
-            ppk_studio.py
 
       - name: Build Single-File Desktop App with PyInstaller (Windows)
         if: runner.os == 'Windows'
